@@ -2,6 +2,11 @@
 
 <img src="extras/banner.png" alt="Need for Speed: Most Wanted" width="60%">
 
+![Nintendo Switch](https://img.shields.io/badge/Nintendo%20Switch-homebrew-E60012)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/aCaza7xDZH)
+
+### [Download](https://stevensnd.github.io/nfsmw-nx-installer/) · [Report a problem](https://github.com/StevensND/nfsmw-nx/issues) · [Discord](https://discord.gg/aCaza7xDZH)
+
 </div>
 <h1 align=center>Need for Speed: Most Wanted — Nintendo Switch port</h1>
 
