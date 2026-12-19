@@ -1,0 +1,4 @@
+# nfsmw-nx (2026-12-01, the rebase on the ultimate base): the localized native copies (tools/localize_native.py --list;
+# docs/optimising-functions.md). Beautiful Katamari's list was taken out; this game's comes from its own profiles
+# (the rebase plan's step 7: the PC profiler as a census machine, the console profiles of builds up to 287).
+# A line is "<address> [options] <what>".

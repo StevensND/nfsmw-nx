@@ -1,0 +1,2 @@
+# Prefetch rules (tools/prefetch_ahead.py), found by tools/prefetch_tune.py on a trace of this game.
+# NFSMW (2026-12-15): empty; the base's rules are Katamari's addresses. A census of NFSMW's own would go here.

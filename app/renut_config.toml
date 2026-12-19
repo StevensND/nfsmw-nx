@@ -1,0 +1,58 @@
+# nfsmw-nx (Need for Speed: Most Wanted, title 454107D9, XDK 2.0.2135) - ReXGlue codegen configuration, from the
+# rebase on the ultimate base (docs/ultimate-rebase-plan.md, 2026-12-01). The project keeps the base's internal name
+# "renut" (generated/renut_*.h, the renut / renut_recomp targets, out/renut_image.bin) so the base's CMake,
+# post-codegen passes and renderer glue work unchanged; the NRO and the SD folder are nfsmw-nx.
+
+includes = [
+"config/renut_funcs.toml",
+"config/renut_hooks.toml",
+"overrides.toml",
+]
+
+# The base's optimised codegen keys that need no per-game audit (they change how the C++ is written, not what the
+# guest sees; the base's renut_config.toml at 9dde1bde carries the reasoning and the console measurements for each).
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+skip_msr = true
+dform_disp_split = true
+fctiwz_inline = true
+fcti_inline = true
+dcbt_prefetch = true
+rotate_word_shifts = true
+fp_compares_modeless = true
+fp_mode_lookahead = true
+fp_mode_lookahead_past_branch = true
+fp_copy_pairs = true
+fp_copy_forwarding = true
+div_inline = true
+fp_moves_modeless = true
+
+# Fidelity: the three Xenon vector instructions with a single rounding (vmaddfp, vmaddcfp128, vnmsubfp) asked fused
+# explicitly (the original project's 08/10 decision, with -ffp-contract=off: the picture 1:1 with the Xbox 360).
+vmx_fused_madd = true
+
+# The register diet, as far as NFSMW's own audit goes.
+#   - non_volatile_as_local: on in the original project since build 150 (23/09), with its evidence: tools/lee_antes4.py
+#     (reads before writes in the generated code) found the split pieces that read registers their parent set up, and
+#     each has share_registers in config/renut_funcs.toml; without the key the codegen gave the earlier code byte for
+#     byte. To check again with the base's tools/read_before_write.py on this tree's first generated code (the rebase
+#     plan's step 3) before any build is trusted.
+#   - elide_lr_stores and non_argument_as_local: OFF until NFSMW's own audit (tools/non_argument_audit.py, the base's
+#     method in its renut_config.toml at 9dde1bde). The original project kept non_argument_as_local off: it would make
+#     r12 local, and __savevmx_N takes it as its base.
+non_volatile_as_local = true
+non_volatile_as_local_keep = ["v64-v127"]
+
+# The CRT's setjmp / longjmp (Lua's error handling), checked in the disassembly on 2026-12-01 (tools/ppc_dis.py
+# --base 0x82000000): sub_826BF370 stores f14-f31, r13-r31, LR and CR into the buffer at r3 (after a `bnectr` to an
+# optional hook at 0x82C85080); sub_826BCF20 calls the unwinder (0x826C6BD0) and loads the same back. The original
+# project never declared them (its notes: the longjmp returned to its own caller instead of to the setjmp); the base's
+# generator turns every setjmp call into ppc_setjmp with the C++-local registers kept in env (context.cpp).
+setjmp_address = 0x826BF370
+longjmp_address = 0x826BCF20
+
+project_name = "renut"
+file_path = "assets/default.xex"
+out_directory_path = "generated"

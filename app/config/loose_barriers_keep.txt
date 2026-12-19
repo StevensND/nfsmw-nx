@@ -1,0 +1,33 @@
+# NFSMW-NX (2026-12-05): functions whose loops keep the plain barrier with REX_SSASR_LOOSE_BARRIERS.
+# tools/find_self_loops.py on the Switch ELF built with SSASR_NON_EXACT (app/out/switch-loose) found a branch to
+# itself in each that the exact build (out/prueba_musica1_20261204/renut.elf) does not have: a poll turned into a spin.
+# The four the exact build has too (821BDE68, 82220FA8, 82697ED8, 826BDD90) are the game's own endless loops.
+8216E9A8
+8216F5C8
+821D9198
+8220E068
+8220F108
+822278A8
+8227F180
+822A97B0
+8239F118
+824AB430
+824F99C0
+825017A8
+82563A20
+825E9A58
+82622528
+826D1AF0
+826F2B88
+826F4E30
+826F5FC8
+82703970
+82704AB8
+82713B20
+82715D58
+827177E0
+8271D098
+8271D5C8
+8271DB08
+8271DDF0
+8271E228

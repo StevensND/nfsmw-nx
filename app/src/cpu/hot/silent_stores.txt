@@ -1,0 +1,2 @@
+# Stores that mostly find their value in place (tools/silent_stores.py), from a cache census of this game.
+# NFSMW (2026-12-15): empty; the base's rules are Katamari's addresses. A census of NFSMW's own would go here.

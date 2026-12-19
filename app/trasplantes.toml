@@ -1,0 +1,124 @@
+# Made by tools/editions/trasplantes_todos.py: the code of the other editions that the PAL Spanish one does not have,
+# relocated to its layout (docs/editions.md). assets/trasplantes.bin comes from the discs and is not published.
+
+[[extra_code]]
+address = 0x82CA1000
+file = "assets/trasplantes.bin"
+
+[functions]
+0x82CA1000 = { size = 0x138 }  # PAL English 82259408, PAL Spanish 82259408
+0x82CA1140 = { size = 0x30C }  # PAL English 8253C7D8, PAL Spanish 8253C7B0
+0x82CA1500 = { size = 0x13C }  # USA 82259408, PAL Spanish 82259408
+0x82CA1640 = { size = 0x5C }  # USA 8225B4F0, PAL Spanish 8225B4D8
+0x82CA16A0 = { size = 0x358 }  # USA 822B7EB8, PAL Spanish 822B7ED0
+0x82CA1A00 = { size = 0x298 }  # USA 822B8500, PAL Spanish 822B8528
+0x82CA1CA0 = { size = 0x64 }  # USA 822E57E8, PAL Spanish 822E57F0
+0x82CA1D10 = { size = 0x78 }  # USA 823B55A0, PAL Spanish 823B5700
+0x82CA1D90 = { size = 0x14FC }  # USA 824DB5A8, PAL Spanish 824DB718
+0x82CA3290 = { size = 0x2F4 }  # USA 8253C5F8, PAL Spanish 8253C7B0
+0x82CA3590 = { size = 0x594 }  # USA 8254CF30, PAL Spanish 8254D0E0
+0x82CA3B30 = { size = 0x18C }  # USA 8254D4C8, PAL Spanish 8254D690
+0x82CA3CC0 = { size = 0x18C }  # USA 8254D658, PAL Spanish 8254D838
+0x82CA3F00 = { size = 0x54 }  # Japanese 82233210, PAL Spanish 82233210
+0x82CA3F60 = { size = 0x4A0 }  # Japanese 822374A0, PAL Spanish 82237498
+0x82CA4400 = { size = 0x408 }  # Japanese 82258CE8, PAL Spanish 82258C78
+0x82CA4810 = { size = 0x128 }  # Japanese 82259478, PAL Spanish 82259408
+0x82CA4940 = { size = 0xE4 }  # Japanese 822596D0, PAL Spanish 82259660
+0x82CA4A30 = { size = 0x51C }  # Japanese 822684B0, PAL Spanish 822685C8
+0x82CA4F50 = { size = 0x210 }  # Japanese 82280560, PAL Spanish 82280700
+0x82CA5160 = { size = 0x208 }  # Japanese 82280938, PAL Spanish 82280AD8
+0x82CA5370 = { size = 0x208 }  # Japanese 82280C00, PAL Spanish 82280DA0
+0x82CA5580 = { size = 0x74 }  # Japanese 82282530, PAL Spanish 822826D0
+0x82CA5600 = { size = 0x43C }  # Japanese 822ADAF8, PAL Spanish 822ADC98
+0x82CA5A40 = { size = 0x358 }  # Japanese 822B7D38, PAL Spanish 822B7ED0
+0x82CA5DA0 = { size = 0x4C }  # Japanese 822BCC70, PAL Spanish 822BCE18
+0x82CA5DF0 = { size = 0x24C }  # Japanese 822D31F8, PAL Spanish 822D3398
+0x82CA6040 = { size = 0x64 }  # Japanese 822E5658, PAL Spanish 822E57F0
+0x82CA60B0 = { size = 0x94 }  # Japanese 8230AEA8, PAL Spanish 8230B010
+0x82CA6150 = { size = 0x110 }  # Japanese 8230B3E0, PAL Spanish 8230B540
+0x82CA6260 = { size = 0x90 }  # Japanese 823B57E8, PAL Spanish 823B5AC8
+0x82CA62F0 = { size = 0x194 }  # Japanese 823B7A78, PAL Spanish 823B7D58
+0x82CA6490 = { size = 0xBE0 }  # Japanese 8245E6D0, PAL Spanish 8245E9B8
+0x82CA7070 = { size = 0x14FC }  # Japanese 824DB658, PAL Spanish 824DB718
+0x82CA8570 = { size = 0x2D8 }  # Japanese 8253C6A8, PAL Spanish 8253C7B0
+0x82CA8850 = { size = 0x474 }  # Japanese 8254B4C8, PAL Spanish 8254B5E8
+0x82CA8CD0 = { size = 0x258 }  # Japanese 8254C2A8, PAL Spanish 8254C3C0
+0x82CA8F30 = { size = 0x594 }  # Japanese 8254CFC8, PAL Spanish 8254D0E0
+0x82CA94D0 = { size = 0x18C }  # Japanese 8254D560, PAL Spanish 8254D690
+0x82CA9660 = { size = 0x18C }  # Japanese 8254D6F0, PAL Spanish 8254D838
+0x82CA97F0 = { size = 0x1A1C }  # Japanese 82570C30, PAL Spanish 82570D90
+0x82CAB210 = { size = 0x13C }  # Japanese 8257DD98, PAL Spanish 8257DEE0
+0x82CAB350 = { size = 0x20C }  # Japanese 82626240, PAL Spanish 82626370
+0x82CAB560 = { size = 0x80 }  # Japanese 826265A8, PAL Spanish 826266D8
+0x82CAB5E0 = { size = 0xA0 }  # Japanese 82626628, PAL Spanish 82626758
+0x82CAB680 = { size = 0x94 }  # Japanese 82626710, PAL Spanish 82626840
+0x82CAB800 = { size = 0x54 }  # Coreana 82233210, PAL Spanish 82233210
+0x82CAB860 = { size = 0x4A0 }  # Coreana 822374A0, PAL Spanish 82237498
+0x82CABD00 = { size = 0x408 }  # Coreana 82258CE8, PAL Spanish 82258C78
+0x82CAC110 = { size = 0x128 }  # Coreana 82259478, PAL Spanish 82259408
+0x82CAC240 = { size = 0x210 }  # Coreana 82280770, PAL Spanish 82280700
+0x82CAC450 = { size = 0x208 }  # Coreana 82280B48, PAL Spanish 82280AD8
+0x82CAC660 = { size = 0x208 }  # Coreana 82280E10, PAL Spanish 82280DA0
+0x82CAC870 = { size = 0x74 }  # Coreana 82282740, PAL Spanish 822826D0
+0x82CAC8F0 = { size = 0x43C }  # Coreana 822ADD08, PAL Spanish 822ADC98
+0x82CACD30 = { size = 0x358 }  # Coreana 822B7F48, PAL Spanish 822B7ED0
+0x82CAD090 = { size = 0x188 }  # Coreana 822BA228, PAL Spanish 822BA1C0
+0x82CAD220 = { size = 0x4C }  # Coreana 822BCEE0, PAL Spanish 822BCE18
+0x82CAD270 = { size = 0x24C }  # Coreana 822D3468, PAL Spanish 822D3398
+0x82CAD4C0 = { size = 0x64 }  # Coreana 822E58C8, PAL Spanish 822E57F0
+0x82CAD530 = { size = 0x94 }  # Coreana 8230B118, PAL Spanish 8230B010
+0x82CAD5D0 = { size = 0x110 }  # Coreana 8230B650, PAL Spanish 8230B540
+0x82CAD6E0 = { size = 0x500 }  # Coreana 823B4820, PAL Spanish 823B48A0
+0x82CADBE0 = { size = 0x90 }  # Coreana 823B5A68, PAL Spanish 823B5AC8
+0x82CADC70 = { size = 0x194 }  # Coreana 823B7CF8, PAL Spanish 823B7D58
+0x82CADE10 = { size = 0xBE0 }  # Coreana 8245E950, PAL Spanish 8245E9B8
+0x82CAE9F0 = { size = 0x14FC }  # Coreana 824DB900, PAL Spanish 824DB718
+0x82CAFEF0 = { size = 0x2D8 }  # Coreana 8253C950, PAL Spanish 8253C7B0
+0x82CB01D0 = { size = 0x474 }  # Coreana 8254B770, PAL Spanish 8254B5E8
+0x82CB0650 = { size = 0x258 }  # Coreana 8254C550, PAL Spanish 8254C3C0
+0x82CB08B0 = { size = 0x594 }  # Coreana 8254D270, PAL Spanish 8254D0E0
+0x82CB0E50 = { size = 0x18C }  # Coreana 8254D808, PAL Spanish 8254D690
+0x82CB0FE0 = { size = 0x18C }  # Coreana 8254D998, PAL Spanish 8254D838
+0x82CB1170 = { size = 0x1A1C }  # Coreana 82570ED8, PAL Spanish 82570D90
+0x82CB2B90 = { size = 0x13C }  # Coreana 8257E040, PAL Spanish 8257DEE0
+0x82CB2CD0 = { size = 0x20C }  # Coreana 826264E8, PAL Spanish 82626370
+0x82CB2EE0 = { size = 0x80 }  # Coreana 82626850, PAL Spanish 826266D8
+0x82CB2F60 = { size = 0xA0 }  # Coreana 826268D0, PAL Spanish 82626758
+0x82CB3000 = { size = 0x94 }  # Coreana 826269B8, PAL Spanish 82626840
+0x82CB3100 = { size = 0x54 }  # China tradicional 82233210, PAL Spanish 82233210
+0x82CB3160 = { size = 0x4A0 }  # China tradicional 822374A0, PAL Spanish 82237498
+0x82CB3600 = { size = 0x408 }  # China tradicional 82258CE8, PAL Spanish 82258C78
+0x82CB3A10 = { size = 0x128 }  # China tradicional 82259478, PAL Spanish 82259408
+0x82CB3B40 = { size = 0x210 }  # China tradicional 82280770, PAL Spanish 82280700
+0x82CB3D50 = { size = 0x208 }  # China tradicional 82280B48, PAL Spanish 82280AD8
+0x82CB3F60 = { size = 0x208 }  # China tradicional 82280E10, PAL Spanish 82280DA0
+0x82CB4170 = { size = 0x74 }  # China tradicional 82282740, PAL Spanish 822826D0
+0x82CB41F0 = { size = 0x43C }  # China tradicional 822ADD08, PAL Spanish 822ADC98
+0x82CB4630 = { size = 0x358 }  # China tradicional 822B7F48, PAL Spanish 822B7ED0
+0x82CB4990 = { size = 0x188 }  # China tradicional 822BA228, PAL Spanish 822BA1C0
+0x82CB4B20 = { size = 0x4C }  # China tradicional 822BA518, PAL Spanish 00000000
+0x82CB4B70 = { size = 0x50 }  # China tradicional 822BA568, PAL Spanish 00000000
+0x82CB4BC0 = { size = 0x48 }  # China tradicional 822BA5B8, PAL Spanish 00000000
+0x82CB4C10 = { size = 0x1BC }  # China tradicional 822BA610, PAL Spanish 00000000
+0x82CB4DD0 = { size = 0x4C }  # China tradicional 822BD100, PAL Spanish 822BCE18
+0x82CB4E20 = { size = 0x24C }  # China tradicional 822D3688, PAL Spanish 822D3398
+0x82CB5070 = { size = 0x64 }  # China tradicional 822E5AE8, PAL Spanish 822E57F0
+0x82CB50E0 = { size = 0x94 }  # China tradicional 8230B338, PAL Spanish 8230B010
+0x82CB5180 = { size = 0x110 }  # China tradicional 8230B870, PAL Spanish 8230B540
+0x82CB5290 = { size = 0x500 }  # China tradicional 823B4A40, PAL Spanish 823B48A0
+0x82CB5790 = { size = 0x90 }  # China tradicional 823B5C88, PAL Spanish 823B5AC8
+0x82CB5820 = { size = 0x194 }  # China tradicional 823B7F18, PAL Spanish 823B7D58
+0x82CB59C0 = { size = 0xBE0 }  # China tradicional 8245EB70, PAL Spanish 8245E9B8
+0x82CB65A0 = { size = 0x14FC }  # China tradicional 824DBB20, PAL Spanish 824DB718
+0x82CB7AA0 = { size = 0x2D8 }  # China tradicional 8253CB70, PAL Spanish 8253C7B0
+0x82CB7D80 = { size = 0x474 }  # China tradicional 8254B990, PAL Spanish 8254B5E8
+0x82CB8200 = { size = 0x258 }  # China tradicional 8254C770, PAL Spanish 8254C3C0
+0x82CB8460 = { size = 0x594 }  # China tradicional 8254D490, PAL Spanish 8254D0E0
+0x82CB8A00 = { size = 0x18C }  # China tradicional 8254DA28, PAL Spanish 8254D690
+0x82CB8B90 = { size = 0x18C }  # China tradicional 8254DBB8, PAL Spanish 8254D838
+0x82CB8D20 = { size = 0x1A1C }  # China tradicional 825710F8, PAL Spanish 82570D90
+0x82CBA740 = { size = 0x13C }  # China tradicional 8257E260, PAL Spanish 8257DEE0
+0x82CBA880 = { size = 0x20C }  # China tradicional 82626708, PAL Spanish 82626370
+0x82CBAA90 = { size = 0x80 }  # China tradicional 82626A70, PAL Spanish 826266D8
+0x82CBAB10 = { size = 0xA0 }  # China tradicional 82626AF0, PAL Spanish 82626758
+0x82CBABB0 = { size = 0x94 }  # China tradicional 82626BD8, PAL Spanish 82626840

@@ -1,0 +1,16 @@
+# nfsmw-nx: the game's CRT functions mapped to native ones (read by tools/post_codegen.py). Each identified by reading
+# the generated PowerPC.
+[rexcrt]
+# The game's memcpy: copies forward only, without overlap detection, r3 intact as the return value.
+memcpy = 0x826BE1B0
+# The rest of the hot CRT.
+#   memset  0x826BE610: 1,109 sites. Bytes up to the alignment, words with the byte repeated, bytes at the end; size 0
+#           does not write and r3 intact = std::memset.
+#   memmove 0x826BDD90: the CRT's REAL memcpy (950 sites; 128-byte blocks with ld/std, forward only, returns r3). Hooked
+#           with memmove semantics on purpose: it is a superset, and the game's memmove (0x826B9BA0) jumps to it with
+#           dst < src.
+#   strncpy 0x826B9660: 57 sites. Up to the zero, pads with zeros up to n, returns dst.
+# Left out for risk against gain: memmove_s (differs in its errors), strstr/strchr/strrchr/strncmp/_stricmp.
+memset = 0x826BE610
+memmove = 0x826BDD90
+strncpy = 0x826B9660

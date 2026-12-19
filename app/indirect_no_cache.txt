@@ -1,0 +1,6 @@
+# renut-ultimate (game-code idea 72, tools/indirect_no_cache.py): the polymorphic indirect call sites of a PC
+# census (indirect_census.txt; at least 100000 calls, the busiest target under 0.5 of them): tools/indirect_calls.py writes them
+# without the one-entry site cache. <function> <site>  # calls, busiest target's share
+# Game-code idea 74 (2026-12-09): the union with the polymorphic sites of the b1attract census (600 s of title and attract
+# demos; for a promoted site, the calls its guards do not catch).
+# nfsmw-nx (2026-12-11, merge of port 708): no entries: the sites above were Beautiful Katamari's; NFSMW has no census yet.
