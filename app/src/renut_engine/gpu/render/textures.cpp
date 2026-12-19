@@ -755,7 +755,12 @@ REXCVAR_DEFINE_BOOL(mw3_untile_fused, true, "Renut",
 // Whether a texture's check hashes it whole although its caller asked for the sampled hash (port 529).
 bool WholeHash3D(const TextureFetch &fetch, const HostTexture &t) {
   static const bool on = REXCVAR_GET(mw3_texture_3d_whole_hash);
-  return on && fetch.Dimension() == TextureDimension::Tex3D && !t.gpu_written && t.mip_levels == 1;
+  // nfsmw-nx (2026-12-19): with the store cards, every other texture too: the hash is taken only when a page of its
+  // extent was written (about 120 checks a second in NFSMW), so the whole bytes cost little. The sampled hash kept the
+  // previous course's route on the track selection map: 214 of the game's 297 track maps (1024x1024 DXT1, loaded one
+  // after another into the same memory) have the same ends and probes.
+  return on && !t.gpu_written &&
+         (banjo::renut_gpu::StoreCardsOn() || (fetch.Dimension() == TextureDimension::Tex3D && t.mip_levels == 1));
 }
 
 // The content check's hash (SampleHash of a tiled texture, ContentHash of a linear one), or the last one taken when
