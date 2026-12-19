@@ -1,0 +1,13 @@
+{
+ "parejas": {
+  "822689D0": "82268BE0",
+  "822BA170": "822BA3B0"
+ },
+ "nuevas": {
+  "822680A8": 112,
+  "822681A0": 112,
+  "822681E8": 112,
+  "822681F8": 112
+ },
+ "nota": "Coreana (02/10) desde app_jpn: 2 funciones emparejadas por la funcion entera (comparar_reparto_desde_jpn.py); 4 funciones que solo tiene la coreana, en el fichero 112 donde las puso el codegen; ninguna perdida"
+}

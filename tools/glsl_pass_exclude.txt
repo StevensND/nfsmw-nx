@@ -1,0 +1,2 @@
+# Port 538 (pgr3-nx): `pass HASH` a line (the shader's 16-hex hash): that pass is left out for that shader.
+# tools/shader_equiv.py finds a console variant whose bits a pass changes. The base's list is empty: a port keeps its own.
