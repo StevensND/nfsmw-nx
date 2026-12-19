@@ -3,6 +3,7 @@
 <img src="extras/banner.png" alt="Need for Speed: Most Wanted" width="60%">
 
 ![Nintendo Switch](https://img.shields.io/badge/Nintendo%20Switch-homebrew-E60012)
+![deko3d](https://img.shields.io/badge/graphics-deko3d-5E5E5E)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/aCaza7xDZH)
 
 ### [Download](https://stevensnd.github.io/nfsmw-nx-installer/) · [Report a problem](https://github.com/StevensND/nfsmw-nx/issues) · [Discord](https://discord.gg/aCaza7xDZH)
@@ -231,12 +232,14 @@ the game for the code generator. The whole process is in [docs/building.md](docs
 - **[ChanseyIsTheBest](https://github.com/ChanseyIsTheBest)** — renut_nx_ultimate_base, the Switch base version 2.0.0 is
   built on: the deko3d renderer, the SDK and the tools.
 - **[masterspike52](https://github.com/masterspike52/reNut)** — reNut, the renderer it comes from.
+- **[depende3000](https://github.com/depende3000)** — help with the [first versions of the deko3d renderer](https://github.com/StevensND/nfsmw-nx/pull/27).
+- **[soaresden](https://github.com/soaresden)** — the [scripts that turn the game into French](https://github.com/StevensND/nfsmw-nx/pull/28): texts, movies and voices.
+- **[RandomTask-1](https://github.com/RandomTask-1)** — the [left stick settings](https://github.com/StevensND/nfsmw-nx/pulls?q=is%3Apr+state%3Aclosed+author%3ARandomTask-1): dead zone and steering response.
 - **[Tom Clay](https://github.com/rexglue/rexglue-sdk)** — the ReXGlue SDK, built on the work of the
   **[Xenia](https://xenia.jp)** team.
 - **[hedge-dev](https://github.com/hedge-dev/XenosRecomp)** — XenosRecomp, the Xenos shader translator.
 - **[devkitPro](https://devkitpro.org) and [switchbrew](https://github.com/switchbrew/libnx)** — devkitA64, libnx and deko3d.
 - **[danfromtico](https://github.com/danfromtico/mesa-switch)** and **[NaGaa95](https://github.com/NaGaa95/mesa-switch)** — mesa-switch, the driver of version 1.0.0.
-- **[RandomTask-1](https://github.com/RandomTask-1)**, **[soaresden](https://github.com/soaresden)** and **[depende3000](https://github.com/depende3000)** — contributions to the port.
 - The other libraries listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Support
