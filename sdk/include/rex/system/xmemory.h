@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,7 +19,9 @@
 #include <vector>
 
 #include <rex/memory/utils.h>
+#include <rex/platform.h>  // port 655: REX_PLATFORM_SWITCH (the card groups)
 #include <rex/ppc/func.h>  // PPCFunc type
+#include <rex/system/access_gen_rule.h>  // port 863
 #include <rex/system/mmio_handler.h>
 #include <rex/thread/mutex.h>
 
@@ -33,7 +36,7 @@ namespace rex::memory::detail {
 /// 0xE0 heap at a 0x1000-byte offset that the mapping API rounds away (Windows
 /// MapViewOfFileEx rounds down to 64KB; macOS arm64 uses 16KB pages), so guest
 /// accesses must add it back. This must agree with Memory::MapViews, which only
-/// sets host_address_offset when allocation_granularity() > 0x1000:
+/// sets host_address_offset when allocation_granularity > 0x1000:
 ///   - Windows:        64KB granularity  -> offset
 ///   - macOS arm64:    16KB granularity  -> offset
 ///   - macOS x86_64:    4KB granularity  -> no offset
@@ -59,6 +62,148 @@ inline T GuestPtr(u8* base, u32 guest_address) noexcept {
 }
 
 class Memory;
+
+// banjo-nx (2026-10-19, CPU proposal 1): the store cards (tools/store_cards.py). A byte per 4 KB guest page at the guest
+// address of its page number (the first MB of the guest window, which Memory::Initialize keeps for them): every guest
+// store outside the stack zeroes its page's card, and so do the host writers of guest memory (MarkStoreCards: the CRT
+// memory hooks, PhysicalHeap::TriggerCallbacks for file reads, decommits and releases). Renut sets the cards of the pages
+// it checks to 1 and proves its cached vertex and index copies by them (banjo_renut_store_cards). The guest window's
+// base: nullptr before Memory::Initialize. Data of the runtime: code outside it (the app; on Windows the runtime is a
+// DLL) passes the guest window's base (Memory::virtual_membase) to MarkStoreCardsAt instead.
+extern u8* g_store_cards;
+
+// pgr4-nx (2026-12-08, the user's 24.4 ms goal; the card groups): a byte for each 64 cards (one 64-byte card line),
+// indexed by the card's offset >> 6 (the cards end at 0xFFFFF: 0x4000 groups). A writer that zeroes a card zeroes its
+// group after it, behind a store barrier (the card's zero is visible before the group's); Renut reads a group instead of
+// its line's cards (render/draw.cpp, renut_card_groups): non-zero, no card of the line was written since Renut set the
+// group back to 1, which it does before it reads and sets the line's cards (a full barrier in between). Zero (written)
+// at start: Renut sets a group only after reading its cards.
+// Port 655 (the base): the Switch's only. On Windows the runtime is a DLL, whose data the app's code (the generated
+// tree's card marks, the hot copies, Renut) cannot name; there every writer marks its card as before and
+// renut_card_groups stays off (app/src/cpu/banjo_hot_guest.cpp: g_banjo_card_groups).
+#if REX_PLATFORM_SWITCH
+extern "C" u8 rex_card_groups[0x4000];
+
+// The groups of cards first..last (card offsets), after the cards' zeros: the barrier, then each group's zero.
+inline void MarkCardGroupsAfterCards(u32 first, u32 last) noexcept {
+#if defined(__aarch64__)
+  __asm__ volatile("dmb ishst" ::: "memory");
+#else
+  std::atomic_thread_fence(std::memory_order_release);
+#endif
+  for (u32 g = first >> 6; g <= (last >> 6); ++g) rex_card_groups[g] = 0;
+}
+#endif  // REX_PLATFORM_SWITCH
+
+inline void MarkStoreCardsAt(u8* cards, u32 guest_address, u32 length) noexcept {
+  if (!cards || !length) return;
+  const uint64_t end = uint64_t(guest_address) + length - 1;
+  const u32 last = end > 0xFFFFFFFFull ? 0xFFFFFu : u32(end >> 12);
+  // pgr4-nx (the card groups): a card written only when it is not zero yet (the result is the same zero), and the
+  // groups only when one was (a page Renut set back to 1 since): most calls write pages whose cards are zero already.
+  bool any = false;
+  for (u32 page = guest_address >> 12; page <= last; ++page) {
+    if (cards[page]) {
+      cards[page] = 0;
+      any = true;
+    }
+  }
+#if REX_PLATFORM_SWITCH
+  if (any) MarkCardGroupsAfterCards(guest_address >> 12, last);
+#else
+  (void)any;
+#endif
+}
+
+#if !REX_PLATFORM_SWITCH
+// PC diagnostics (banjo_renut_store_cards_verify): bytes the host writers marked, [0] in the physical views
+// (0x7F000000 up), [1] elsewhere; [2] calls. Read and reset by RexStoreCardsHostBytes.
+void NoteHostStoreCards(u32 guest_address, u32 length) noexcept;
+#endif
+
+inline void MarkStoreCards(u32 guest_address, u32 length) noexcept {
+#if !REX_PLATFORM_SWITCH
+  NoteHostStoreCards(guest_address, length);
+#endif
+  MarkStoreCardsAt(g_store_cards, guest_address, length);
+}
+
+// The same for a host pointer into the guest window (a hook's argument); anything outside it is left alone.
+inline void MarkStoreCardsHost(const void* host, size_t length) noexcept {
+  u8* cards = g_store_cards;
+  if (!cards || !length) return;
+  const uint64_t offset = uint64_t(reinterpret_cast<const u8*>(host) - cards);
+  if (offset >= 0x100000000ull) return;
+  u32 guest = u32(offset);
+  if (detail::PhysicalHostOffset(guest) && guest >= 0xE0001000u) guest -= 0x1000u;
+  MarkStoreCards(guest, length > 0xFFFFFFFFull ? 0xFFFFFFFFu : u32(length));  // (counted on the PC)
+}
+
+}  // namespace rex::memory
+
+// nfsmw-nx (2026-12-02, rebase): the C interface of NFSMW's own store cards (its SDK's "phase 1",
+// rexglue-sdk-sw8/resources/storecards_fase1.md), which the 287's renderer and app (app/nfsmw_render,
+// app/src/nfsmw) call, on the base's cards. The format is the same (a byte per 4 KB guest page at its page number, 0 =
+// written, 1 = checked; the generated code marks the address it stores to as it is); only the table's place differs
+// (NFSMW's: a view of its own; the base's: the first MB of the guest window, g_store_cards).
+extern "C" {
+inline uint8_t* RexStoreCardsData() { return rex::memory::g_store_cards; }
+inline bool RexStoreCardsEnabled() { return rex::memory::g_store_cards != nullptr; }
+inline bool RexStoreCardsVerifyEnabled() { return false; }
+inline void RexStoreCardsMarkGuest(uint32_t address, size_t size) {
+  rex::memory::MarkStoreCards(address, size > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(size));
+}
+// The physical offset (0 to 512 MB) of a host pointer, as NFSMW's SDK computed it: the raw physical view (the base maps
+// it 4 GB after the guest window, Memory::physical_membase), the guest views 0xA0/0xC0/0xE0 (0xE0's pages are one page
+// further on: 0x1000 added back, less the host offset) and 0x7F; UINT32_MAX for anything else.
+inline uint32_t RexStoreCardsPhysicalOf(const void* address) {
+  uint8_t* cards = rex::memory::g_store_cards;  // the guest window's base
+  if (!cards) return UINT32_MAX;
+  const uint64_t offset = uint64_t(reinterpret_cast<const uint8_t*>(address) - cards);
+  if (offset >= 0x100000000ull) {
+    const uint64_t raw = offset - 0x100000000ull;
+    return raw < 0x20000000u ? uint32_t(raw) : UINT32_MAX;
+  }
+  const uint32_t va = uint32_t(offset);
+  if (va >= 0xA0000000u) {
+    const uint64_t physical =
+        (va & 0x1FFFFFFFu) + (va >= 0xE0000000u ? 0x1000u - rex::memory::detail::PhysicalHostOffset(va) : 0u);
+    return physical < 0x20000000u ? uint32_t(physical) : UINT32_MAX;
+  }
+  if (va >= 0x7F000000u && va < 0x80000000u) return va - 0x7F000000u;
+  return UINT32_MAX;
+}
+// A physical write: the 0xA0 view's card, as NFSMW's SDK (its renderer reads the cards of all four views).
+inline void RexStoreCardsMarkPhysical(uint32_t address, size_t size) {
+  if (address >= 0x20000000u) return;
+  const size_t room = 0x20000000u - address;
+  rex::memory::MarkStoreCards(0xA0000000u + address, uint32_t(size < room ? size : room));
+}
+// nfsmw-nx (2026-12-02, the console's black rectangle): a host write, as NFSMW's SDK: the guest window first (the card
+// the generated code would mark), else the raw physical view and the other physical views. The first form of this
+// left the raw physical view's writes unmarked, and NFSMW's renderer drew stale data.
+inline void RexStoreCardsMarkHost(const void* address, size_t size) {
+  uint8_t* cards = rex::memory::g_store_cards;
+  if (!cards || !size) return;
+  const uint64_t va = uint64_t(reinterpret_cast<const uint8_t*>(address) - cards);
+  if (va < 0x100000000ull) {
+    const uint64_t room = 0x100000000ull - va;
+    rex::memory::MarkStoreCards(uint32_t(va), uint32_t(size < room ? size : room));
+    return;
+  }
+  const uint32_t physical = RexStoreCardsPhysicalOf(address);
+  if (physical == UINT32_MAX) return;
+  RexStoreCardsMarkPhysical(physical, size);
+}
+#if REX_PLATFORM_SWITCH
+inline uint64_t RexStoreCardsHostBytes(int) { return 0; }
+#else
+uint64_t RexStoreCardsHostBytes(int which);  // xmemory.cpp: the base's PC diagnostics
+#endif
+inline void RexStoreCardsReportMiss(const void*, size_t) {}
+}
+
+namespace rex::memory {
 
 enum SystemHeapFlag : uint32_t {
   kSystemHeapVirtual = 1 << 0,
@@ -129,6 +274,12 @@ union PageEntry {
   };
 };
 
+// sasrt-nx (2026-11-20, sasrt_rt2_readable_memo): raised at the start and the end (base port 260) of every heap
+// operation that can take read access from a page (Decommit, Release, Protect, Reset, Restore, AllocFixed without
+// read access): an answer that a range was readable holds while it is unchanged (the renderer's vertex fills keep
+// such answers instead of walking the page table).
+extern std::atomic<uint64_t> g_page_access_generation;
+
 // Heap abstraction for page-based allocation.
 class BaseHeap {
  public:
@@ -146,6 +297,26 @@ class BaseHeap {
 
   // Type of specified heap
   HeapType heap_type() const { return heap_type_; }
+
+  // Port 863 (rex/system/access_gen_rule.h): this heap's page-access generation, raised by every operation on the heap
+  // that can take read access from a page, and one for each 16 MiB of it (the chunks the operation's pages lie in). The
+  // generation an answer "the bytes [lo, hi] of this heap are readable" is kept under: the chunk's when both ends are in
+  // one chunk of the heap (*chunk = its number), else the heap's (*chunk = kAccessGenNone). Raised at the start and the
+  // end of the operation, as g_page_access_generation is.
+  uint64_t page_access_generation() const { return page_access_generation_.load(std::memory_order_acquire); }
+  uint64_t access_generation_for(uint32_t lo, uint32_t hi, uint32_t* chunk) const {
+    *chunk = kAccessGenNone;
+    if (lo >= heap_base_ && hi >= lo && uint64_t(hi) - heap_base_ < heap_size_) {
+      *chunk = AccessGenChunkOf(uint64_t(lo) - heap_base_, uint64_t(hi) - heap_base_);
+    }
+    return *chunk == kAccessGenNone ? page_access_generation()
+                                    : chunk_access_gen_[*chunk].load(std::memory_order_acquire);
+  }
+  void RaiseAccessGenerations(uint32_t first_chunk, uint32_t last_chunk) {
+    page_access_generation_.fetch_add(1, std::memory_order_acq_rel);
+    for (uint32_t c = first_chunk; c <= last_chunk && c < kAccessGenChunks; ++c)
+      chunk_access_gen_[c].fetch_add(1, std::memory_order_acq_rel);
+  }
 
   // Offset added to the virtual addresses to convert them to host addresses
   // (not including membase).
@@ -270,6 +441,12 @@ class BaseHeap {
   rex::thread::global_critical_region global_critical_region_;
   std::recursive_mutex heap_mutex_;
   std::vector<PageEntry> page_table_;
+  // Port 474 (heap_used_bitmap): a bit per page of page_table_, set while its state is not 0 (rex/system/page_bits.h),
+  // kept wherever a state goes to or from 0 (AllocFixed, AllocRange, Release, Restore, Reset); AllocRange searches it.
+  std::vector<uint64_t> used_bits_;
+  void RebuildUsedBits();
+  std::atomic<uint64_t> page_access_generation_{1};  // port 863
+  std::atomic<uint64_t> chunk_access_gen_[kAccessGenChunks];
 };
 
 // Normal heap allowing allocations from guest virtual address ranges.
@@ -385,12 +562,20 @@ class Memory {
   // Note that the contents at the specified host address are big-endian.
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) const {
+#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
     uint8_t* host_address = virtual_membase_ + guest_address;
     const auto heap = LookupHeap(guest_address);
     if (heap) {
       host_address += heap->host_address_offset();
     }
     return reinterpret_cast<T>(host_address);
+#else
+    // sa2-nx (2026-10-12): no heap has a host offset on this platform (detail::PhysicalHostOffset, the constant the
+    // recompiled code adds for the same translation, is 0; PhysicalHeap::Initialize checks that every heap agrees
+    // with it). So this is the plain sum, without the out-of-line heap lookup every kernel call that takes a
+    // pointer paid for (318 call sites in the runtime).
+    return reinterpret_cast<T>(virtual_membase_ + guest_address);
+#endif
   }
 
   // Base address of physical memory in the host address space.
@@ -550,12 +735,19 @@ class Memory {
   // Per-module function dispatch table at IMAGE_BASE + IMAGE_SIZE, indexed by
   // (guest_addr - code_base) * 2. Internally locked: callers may invoke from
   // any thread.
+  // Port 690 (Street12-NX): table_base 0 = image_base + image_size (the generator may move it: PPCImageInfo).
   bool InitializeFunctionTable(uint32_t code_base, uint32_t code_size, uint32_t image_base,
-                               uint32_t image_size);
+                               uint32_t image_size, uint32_t table_base = 0);
   bool DestroyFunctionTable(uint32_t code_base);
   // Returns false if guest_address is outside every registered module range.
   bool SetFunction(uint32_t guest_address, PPCFunc* host_function);
   bool HasAnyFunctionTable() const;
+  // banjo-nx (2026-10-29): the lowest table base inside [address, address + size), 0 if none. A title update's
+  // image can be smaller than the base game's, whose image then covers the start of the table that follows the
+  // update's image (XexModule::ApplyPatch must not decommit it).
+  uint32_t FunctionTableBaseIn(uint32_t address, uint32_t size) const;
+  // banjo-nx (2026-10-29): the entry a table holds for guest_address (nullptr outside every table).
+  PPCFunc* TableFunction(uint32_t guest_address) const;
 
  private:
 #if REX_PLATFORM_MAC

@@ -83,7 +83,7 @@ static void FiberEntryPoint(void* raw_arg) {
   ctx.r3.u64 = static_cast<uint32_t>(fiber->fiber_data);
 
   // Call the fiber function
-  args->start_fn(ctx, mem->virtual_membase());
+  rex::ppc::CallGuest(args->start_fn, ctx, mem->virtual_membase());
 
   // Fiber returned (shouldn't per XDK) -- safe fallback
   if (thread->main_fiber()) {

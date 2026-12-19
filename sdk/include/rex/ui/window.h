@@ -184,12 +184,12 @@ class Window {
   // called only for a newly opened platform window - and the listeners may
   // close or even destroy the window, in which case this function will still
   // return `true` to differentiate from an actual error - if it's really
-  // necessary that the platform window is open after the call, check phase()
+  // necessary that the platform window is open after the call, check phase
   // after calling.
   bool Open();
   // The call may or may not close the window immediately, depending on the
-  // platform (phase() may still return an open phase, and events may still be
-  // sent after the call). Use phase() to check if closing has actually
+  // platform (phase may still return an open phase, and events may still be
+  // sent after the call). Use phase to check if closing has actually
   // happened immediately.
   void RequestClose() {
     // Don't allow external close requests during opening for state consistency
@@ -287,7 +287,7 @@ class Window {
   void ResetIcon() { SetIcon(nullptr, 0); }
 
   /// Returns the platform-native window handle (HWND on Windows), or nullptr.
-  /// Valid after Open() returns successfully.
+  /// Valid after Open returns successfully.
   virtual void* GetNativeWindowHandle() const { return nullptr; }
 
   // Desired state stored by the common Window, externally modifiable, read-only
@@ -401,7 +401,7 @@ class Window {
     ~WindowDestructionReceiver() {
       // If the window is not null, removal from the stack must happen
       // regardless of `phase_ == Phase::kDeleting`, because the window
-      // destructor iterates the receivers after EnterDestructor(), and if the
+      // destructor iterates the receivers after EnterDestructor, and if the
       // receiver is not removed in this case, the destructor will do
       // use-after-free.
       if (window_) {
@@ -468,24 +468,24 @@ class Window {
   // The implementation must apply the following desired state if it needs it,
   // directly (not via Set* methods as they will be dropped during OpenImpl
   // since the window is not fully open yet):
-  // - Title (GetTitle()).
+  // - Title (GetTitle).
   // - Icon (from the last LoadAndApplyIcon call).
-  // - Main menu (GetMainMenu()) and its enablement.
-  // - Desired logical size (GetDesiredLogicalWidth() / Height(), taking into
+  // - Main menu (GetMainMenu) and its enablement.
+  // - Desired logical size (GetDesiredLogicalWidth / Height, taking into
   //   account that the main menu, during the initial opening, should not be
   //   included in this size - it specifies the client area that painting will
   //   be done to), within the capabilities of the platform (may be clamped by
   //   the OS, for instance - in this case, OnDesiredLogicalSizeUpdate may be
   //   called from within OpenImpl to store the clamped size for later).
-  // - Fullscreen (GetFullscreen()) - however, if possible, the calculations
+  // - Fullscreen (GetFullscreen) - however, if possible, the calculations
   //   that would normally be done for a non-fullscreen window in OpenImpl
   //   should also be done if entering fullscreen, including the menu-related
   //   ones - first, the usual windowed geometry calculations should be done,
   //   and then fullscreen should be entered; but preferably still entering
   //   fullscreen before actually showing a visible window to the user for a
   //   seamless transition.
-  // - Mouse capture (IsMouseCaptureRequested()).
-  // - Cursor visibility (GetCursorVisibility()).
+  // - Mouse capture (IsMouseCaptureRequested).
+  // - Cursor visibility (GetCursorVisibility).
   // Also, as a result of the OpenImpl call, these function should be called
   // (immediately from within OpenImpl directly or indirectly through the native
   // event handling, or shortly after during the UI main loop) to provide the
@@ -508,7 +508,7 @@ class Window {
   virtual bool OpenImpl() = 0;
   virtual void RequestCloseImpl() = 0;
 
-  // Apply* are called only if CanApplyState() is true (unless the function
+  // Apply* are called only if CanApplyState is true (unless the function
   // should do more than just applying, such as also updating the desired state
   // in a platform-dependent way - see each individual function).
   // ApplyNew* means that the value has actually been changed to something

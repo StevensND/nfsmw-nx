@@ -9,7 +9,17 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
+#include <atomic>  // port 568
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <string>
+
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
+#include <rex/filesystem/devices/host_path_device.h>
+#include <rex/filesystem/vfs.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -22,6 +32,13 @@
 #include <rex/system/xtypes.h>
 
 REXCVAR_DEFINE_UINT32(license_mask, 0, "Kernel", "Set license mask for activated content");
+// Port 912 (evil_within-nx dbd9f88a, 2d6dd2be): XamContentResolve answers with a path.
+REXCVAR_DEFINE_BOOL(xam_content_resolve, false, "Kernel",
+                    "XamContentResolve answers for content that exists in the content folder (the package's .header "
+                    "file, or the first file in its folder) with a VFS path under \\Device\\ContentResolve (a "
+                    "view of the content root, registered on first use) that the game can open. "
+                    "false, or content not found: 'not found', as before (port 568). Off by default: a game that asks "
+                    "for DLC it has installed takes its 'DLC present' path once this answers");
 
 namespace rex {
 namespace kernel {
@@ -44,15 +61,84 @@ u32 XamContentGetLicenseMask_entry(mapped_u32 mask_ptr, mapped_void overlapped_p
   }
 }
 
+// Port 912: the answer of XamContentResolve for content on the host, or X_ERROR_NOT_FOUND-like codes; 'path' is the VFS path.
+static u32 ResolveContentPath(const XCONTENT_DATA& content, uint32_t buffer_size, char* out) {
+  XCONTENT_AGGREGATE_DATA data(content);
+  auto* state = REX_KERNEL_STATE();
+  auto* content_manager = state ? state->content_manager() : nullptr;
+  auto* fs = state ? state->file_system() : nullptr;
+  if (!content_manager || !fs || !state->user_profile())
+    return X_ERROR_NOT_FOUND;
+  uint64_t xuid = (data.content_type == XContentType::kMarketplaceContent) ? 0 : state->user_profile()->xuid();
+  if (!content_manager->ContentExists(xuid, data)) {
+    if (xuid == 0 || !content_manager->ContentExists(0, data))
+      return X_ERROR_FILE_NOT_FOUND;
+    xuid = 0;
+  }
+  {
+    static std::mutex s_mutex;
+    static rex::filesystem::VirtualFileSystem* s_registered = nullptr;
+    std::lock_guard lock(s_mutex);
+    if (s_registered != fs) {
+      auto dev = std::make_unique<rex::filesystem::HostPathDevice>(
+          "\\Device\\ContentResolve", content_manager->root_path(), false, /*allow_share_delete=*/true);
+      if (!dev->Initialize() || !fs->RegisterDevice(std::move(dev)))
+        return X_ERROR_FILE_NOT_FOUND;
+      s_registered = fs;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::path host_file =
+      content_manager->ResolvePackageHeaderPath(data.file_name(), xuid, data.title_id, data.content_type);
+  if (!std::filesystem::is_regular_file(host_file, ec))
+    content_manager->WriteContentHeaderFile(xuid, data);
+  if (!std::filesystem::is_regular_file(host_file, ec)) {
+    const auto pkg_dir = content_manager->ResolvePackagePath(xuid, data);
+    for (const auto& entry : std::filesystem::directory_iterator(pkg_dir, ec)) {
+      if (entry.is_regular_file(ec)) {
+        host_file = entry.path();
+        break;
+      }
+    }
+  }
+  if (!std::filesystem::is_regular_file(host_file, ec))
+    return X_ERROR_FILE_NOT_FOUND;
+  std::filesystem::path rel = std::filesystem::relative(host_file, content_manager->root_path(), ec);
+  if (ec || rel.empty())
+    return X_ERROR_FILE_NOT_FOUND;
+  std::string rel_str = rex::path_to_utf8(rel);
+  std::replace(rel_str.begin(), rel_str.end(), '/', '\\');
+  const std::string vfs_path = "\\Device\\ContentResolve\\" + rel_str;
+  if (vfs_path.size() + 1 > buffer_size)
+    return X_ERROR_INSUFFICIENT_BUFFER;
+  fs->ResolvePath(vfs_path);
+  std::memcpy(out, vfs_path.c_str(), vfs_path.size() + 1);
+  REXKRNL_DEBUG("XamContentResolve: '{}' -> '{}'", data.file_name(), vfs_path);
+  return X_ERROR_SUCCESS;
+}
+
 u32 XamContentResolve_entry(u32 user_index, mapped_void content_data_ptr, mapped_void buffer_ptr,
                             u32 buffer_size, u32 unk1, u32 unk2, u32 unk3) {
   auto content_data = content_data_ptr.as<XCONTENT_DATA*>();
+  // Port 912: with xam_content_resolve on, content that exists is answered with its VFS path; else (and when it does not
+  // exist) the answer below, as before.
+  static const bool resolve_on = REXCVAR_GET(xam_content_resolve);
+  if (resolve_on && content_data && buffer_ptr && buffer_size != 0) {
+    const u32 result = ResolveContentPath(*content_data, buffer_size, buffer_ptr.as<char*>());
+    if (result == X_ERROR_SUCCESS || result == X_ERROR_INSUFFICIENT_BUFFER)
+      return result;
+  }
 
   // Result of buffer_ptr is sent to RtlInitAnsiString.
   // buffer_size is usually 260 (max path).
   // Games expect zero if resolve was successful.
-  assert_always();
-  REXKRNL_WARN("XamContentResolve unimplemented!");
+  // Port 568 (fnv-nx): no assert (a debug build stopped here; Fallout: New Vegas calls it for its DLC), the content
+  // named in the warning, the first 8 times.
+  static std::atomic<uint32_t> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 8)
+    REXKRNL_WARN("XamContentResolve unimplemented (user {}, '{}', type {:08X}): not found", uint32_t(user_index),
+                 content_data ? content_data->file_name() : std::string("?"),
+                 content_data ? uint32_t(content_data->content_type.get()) : 0u);
   return X_ERROR_NOT_FOUND;
 }
 
@@ -141,8 +227,8 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     *disposition_ptr = 0;
   }
 
-  auto run = [content_manager, xuid, root_name = root_name.value(), flags, content_data,
-              disposition_ptr,
+  auto run = [content_manager, xuid, root_name = std::string(root_name.value()), flags,
+              content_data, disposition_ptr,
               license_mask_ptr](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     X_RESULT result = X_ERROR_INVALID_PARAMETER;
     kDispositionState disposition = kDispositionState::Unknown;
@@ -161,7 +247,9 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
         // Games may reuse the same root without explicitly closing.
         content_manager->CloseContent(root_name);
         if (content_manager->ContentExists(xuid, content_data)) {
-          content_manager->DeleteContent(xuid, content_data);
+          // blur-nx 1.0.2 (2026-11-26, GitHub issue #9): set aside until the new one is closed, not deleted (a game
+          // closed while writing it left the save empty); ContentManager::SetAsideContent.
+          content_manager->SetAsideContent(xuid, content_data);
         }
         // Check filesystem state after deletion attempt to decide
         // whether to create fresh or open existing.
@@ -193,7 +281,7 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
           result = X_ERROR_PATH_NOT_FOUND;
         } else {
           content_manager->CloseContent(root_name);
-          content_manager->DeleteContent(xuid, content_data);
+          content_manager->SetAsideContent(xuid, content_data);  // blur-nx 1.0.2 (issue #9), as CREATE_ALWAYS
           if (content_manager->ContentExists(xuid, content_data)) {
             disposition = kDispositionState::Open;
           } else {
@@ -209,7 +297,9 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     uint32_t content_license = 0;
     if (disposition == kDispositionState::Create) {
       result = content_manager->CreateContent(root_name, xuid, content_data);
-      if (XSUCCEEDED(result)) {
+      // mk9-nx (2026-10-29; port 56): == X_ERROR_SUCCESS (CreateContent returns Win32 errors, which pass XSUCCEEDED):
+      // a create that failed (ALREADY_EXISTS, ACCESS_DENIED) wrote the header anyway, over another package's or for none.
+      if (result == X_ERROR_SUCCESS) {
         content_manager->WriteContentHeaderFile(xuid, content_data);
       }
     } else if (disposition == kDispositionState::Open) {
@@ -227,11 +317,11 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     // What the game asks for and what we answer, in one line. It is the only place where both paths
     // are visible: the one that gets to create or open (which also leaves its own trace) and the one
     // cut short because the content "does not exist", which used to be silent.
-    REXKRNL_INFO("[guardado] XamContentCreate raiz «{}» contenido «{}» tipo {:08X} modo {} -> {} (resultado {:08X})",
+    REXKRNL_INFO("[save] XamContentCreate root '{}' content '{}' type {:08X} mode {} -> {} (result {:08X})",
                  root_name, content_data.file_name(), static_cast<uint32_t>(content_data.content_type.get()), flags & 0xF,
-                 disposition == kDispositionState::Create  ? "crear"
-                 : disposition == kDispositionState::Open  ? "abrir"
-                                                           : "nada",
+                 disposition == kDispositionState::Create  ? "create"
+                 : disposition == kDispositionState::Open  ? "open"
+                                                           : "none",
                  uint32_t(result));
 
     extended_error = X_HRESULT_FROM_WIN32(result);
@@ -292,7 +382,7 @@ u32 XamContentClose_entry(mapped_string root_name, mapped_void overlapped_ptr) {
   // Closes a previously opened root from XamContentCreate*.
   auto result = REX_KERNEL_STATE()->content_manager()->CloseContent(root_name.value());
   if (result != X_ERROR_SUCCESS) {
-    REXKRNL_WARN("[guardado] XamContentClose raiz «{}»: no estaba abierta (resultado {:08X})",
+    REXKRNL_WARN("[save] XamContentClose root '{}': was not open (result {:08X})",
                  root_name.value(), uint32_t(result));
   }
 

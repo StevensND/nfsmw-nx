@@ -24,6 +24,16 @@ struct ImGuiIO;
 namespace rex {
 namespace ui {
 
+// blur-nx (2026-11-18, the game menu): while set, the game reads untouched controllers (ReXApp's input gate), whatever
+// the menus' focus: an application's full-screen menu owns every button. Any thread.
+void SetGameInputBlocked(bool blocked);
+bool GameInputBlocked();
+// Port 524 (lp3-nx, 2026-11-25): the blocking menu says it was drawn (each OnDraw). The block holds only while that was
+// within lp3_menu_input_block_ms (500): a menu left open but not drawn (its UI thread stuck) no longer keeps every pad
+// from the game unseen. Until a menu has called it once, the block holds as before (a port's own menu that does not
+// call it keeps its controllers). Any thread.
+void NoteGameInputBlockDrawn();
+
 class ImGuiDialog {
  public:
   virtual ~ImGuiDialog();
@@ -38,6 +48,11 @@ class ImGuiDialog {
   void Then(rex::thread::Fence* fence);
 
   void Draw();
+
+  // blur-nx (2026-11-18, the Renut host batch's #27, ui_skip_hidden_dialogs): whether the dialog draws anything now. While
+  // no dialog does, ImGuiDrawer::Draw builds no ImGui frame (the overlays attached for good, hidden, built an empty one
+  // at every present: ~0.2 ms a frame of the UI thread). A dialog that draws only sometimes answers false otherwise.
+  virtual bool WantsFrame() const { return true; }
 
  protected:
   ImGuiDialog(ImGuiDrawer* imgui_drawer);

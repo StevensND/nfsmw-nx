@@ -11,6 +11,7 @@
  */
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include <rex/input/device.h>
@@ -48,5 +49,10 @@ class SharedAssignment final : public DeviceAssignment {
  private:
   std::vector<DeviceId> user0_;
 };
+
+/// Port 552 (vivapinata-nx's input_single_player, 2026-12-04): the policy InputSystem uses. single_player: every
+/// device feeds guest user 0 (SharedAssignment, for single-player games: whichever controller presses START is player 1
+/// with the profile); otherwise one guest user per controller (SlotAssignment, as before).
+std::unique_ptr<DeviceAssignment> MakeDeviceAssignment(bool single_player);
 
 }  // namespace rex::input

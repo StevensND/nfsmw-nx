@@ -499,6 +499,11 @@ void SpirvShaderTranslator::StartTranslation() {
     var_main_vfetch_address_ =
         builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_int_,
                                  "xe_var_vfetch_address", const_int_0_);
+    var_main_vfetch_bound_ =
+        builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_int_,
+                                 "xe_var_vfetch_bound", const_int_0_);
+    // Port 634 (nier-nx 839bae8f): the texture LOD's own float variable. The assignment had joined the vertex fetch
+    // bound's line, so the LOD was that integer variable and the float one was made and dropped.
     var_main_tfetch_lod_ =
         builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_float_,
                                  "xe_var_tfetch_lod", const_float_0_);
@@ -2520,7 +2525,7 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
     // Position with W format handled, but before guest-to-host NDC transform.
     spv::Id guest_position_formatted;
     {
-      // Bypass the `getNumTypeConstituents(typeId) == (int)constituents.size()`
+      // Bypass the `getNumTypeConstituents(typeId) == (int)constituents.size`
       // assertion in createCompositeConstruct, OpCompositeConstruct can
       // construct vectors not only from scalars, but also from other vectors.
       std::unique_ptr<spv::Instruction> composite_construct_op = std::make_unique<spv::Instruction>(
@@ -2717,7 +2722,7 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
     // Store the position.
     spv::Id position;
     {
-      // Bypass the `getNumTypeConstituents(typeId) == (int)constituents.size()`
+      // Bypass the `getNumTypeConstituents(typeId) == (int)constituents.size`
       // assertion in createCompositeConstruct, OpCompositeConstruct can
       // construct vectors not only from scalars, but also from other vectors.
       std::unique_ptr<spv::Instruction> composite_construct_op = std::make_unique<spv::Instruction>(
@@ -2802,7 +2807,7 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
     // Store the position converted to the host.
     spv::Id position;
     {
-      // Bypass the `getNumTypeConstituents(typeId) == (int)constituents.size()`
+      // Bypass the `getNumTypeConstituents(typeId) == (int)constituents.size`
       // assertion in createCompositeConstruct, OpCompositeConstruct can
       // construct vectors not only from scalars, but also from other vectors.
       std::unique_ptr<spv::Instruction> composite_construct_op = std::make_unique<spv::Instruction>(
@@ -3727,7 +3732,7 @@ void SpirvShaderTranslator::StoreResult(const InstructionResult& result, spv::Id
                                            const_float_vectors_1_[value_num_components - 1]);
   }
 
-  // The value contains either result.GetUsedResultComponents() in a condensed
+  // The value contains either result.GetUsedResultComponents in a condensed
   // way, or a scalar to be replicated. Decompress them to create a mapping from
   // guest result components to the ones in the value vector.
   uint32_t used_result_components = result.GetUsedResultComponents();

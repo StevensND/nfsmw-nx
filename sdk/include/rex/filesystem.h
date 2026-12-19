@@ -125,6 +125,9 @@ struct FileInfo {
 };
 bool GetInfo(const std::filesystem::path& path, FileInfo* out_info);
 std::vector<FileInfo> ListFiles(const std::filesystem::path& path);
+// Port 548 (fnxf_xiii-2, 2026-11-18; filesystem_quick_listing): names, types and sizes only (the timestamps 0). On the
+// Switch an SD folder in one fsDirRead loop, not a stat per entry; anywhere else, or on any failure, ListFiles.
+std::vector<FileInfo> ListFilesQuick(const std::filesystem::path& path);
 
 #if REX_PLATFORM_ANDROID
 void AndroidInitialize();

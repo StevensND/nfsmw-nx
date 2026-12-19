@@ -13,11 +13,11 @@ assets/
 *.nfsp
 
 # --- Generated from the game --------------------------------------------------
-generated/
-app*/generated/
-app*/src/copias_literales/
-app*/src/nfsmw_nativo_resplandor_*_spirv.h
-app_*/
+/app/generated/
+/pgo-inplace*/
+pipeline_list*.bin
+*.dksh
+*.ucode
 
 # --- Build output -------------------------------------------------------------
 out/
@@ -37,3 +37,4 @@ __pycache__/
 *.pyc
 .vs/
 .vscode/
+tools/switch/icon/

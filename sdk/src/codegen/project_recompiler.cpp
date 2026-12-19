@@ -12,9 +12,9 @@
 #include <rex/codegen/project_recompiler.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <span>
 #include <unordered_map>
 
@@ -26,6 +26,7 @@
 #include <rex/codegen/binary_view.h>
 #include <rex/codegen/codegen.h>
 #include <rex/codegen/codegen_context.h>
+#include <rex/codegen/function_table_layout.h>  // port 690
 #include <rex/codegen/codegen_writer.h>
 #include <rex/codegen/config.h>
 #include <rex/codegen/output_stamp.h>
@@ -87,6 +88,7 @@ std::string FingerprintModule(const RecompilerConfig& cfg,
       fmt::format("max_jump_extension={}", cfg.maxJumpExtension),
       fmt::format("data_region_threshold={}", cfg.dataRegionThreshold),
       fmt::format("max_file_size_bytes={}", REXCVAR_GET(max_file_size_bytes)),
+      fmt::format("register_shard_span_bytes={}", REXCVAR_GET(register_shard_span_bytes)),
       fmt::format("max_discovery_iterations={}", REXCVAR_GET(max_discovery_iterations)),
       fmt::format("max_vtable_iterations={}", REXCVAR_GET(max_vtable_iterations)),
       fmt::format("max_resolve_iterations={}", REXCVAR_GET(max_resolve_iterations)),
@@ -263,16 +265,16 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
   ReportBinaryInfo(opts.reporter, entry_display_name,
                    *runtime->kernel_state()->GetExecutableModule()->xex_module());
 
-  // REXGLUE_VOLCAR_IMAGEN=<file>: only write the loaded PE image there, headers included, and stop. It is
-  // the input of tools/editions/emparejar.py (docs/building-linux.md).
-  if (const char* volcar = std::getenv("REXGLUE_VOLCAR_IMAGEN")) {
+  // Analysis aid: with REXGLUE_DUMP_IMAGE=<file>, write the loaded (decrypted, decompressed) entrypoint image,
+  // base..base+size, for tools that read the game's data (strings, tables) without an XEX parser of their own.
+  if (const char* dump_path = std::getenv("REXGLUE_DUMP_IMAGE"); dump_path && *dump_path) {
     const auto* xex = runtime->kernel_state()->GetExecutableModule()->xex_module();
-    const auto* imagen = runtime->memory()->TranslateVirtual<const char*>(xex->base_address());
-    std::ofstream salida(volcar, std::ios::binary);
-    if (!salida.write(imagen, xex->image_size())) {
-      return Err<void>(ErrorCategory::IO, fmt::format("Failed to write the image to {}", volcar));
+    const auto* image = runtime->memory()->TranslateVirtual<const uint8_t*>(xex->base_address());
+    if (std::FILE* f = std::fopen(dump_path, "wb")) {
+      std::fwrite(image, 1, xex->image_size(), f);
+      std::fclose(f);
+      REXLOG_INFO("image {:08X}+{:X} written to {}", xex->base_address(), xex->image_size(), dump_path);
     }
-    return Ok();
   }
 
   std::vector<rex::system::object_ref<rex::system::UserModule>> dllModules;
@@ -303,6 +305,22 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
                      userMod->xex_module()->base_address());
     auto dll_display_name = std::filesystem::path(targeted[i].config.filePath).filename().string();
     ReportBinaryInfo(opts.reporter, dll_display_name, *userMod->xex_module());
+    // Same analysis aid for each DLL module: REXGLUE_DUMP_IMAGE=out/default_image.bin also writes
+    // out/default_image.<dll file stem>.bin (Data_DLL.xex -> default_image.Data_DLL.bin).
+    if (const char* dump_path = std::getenv("REXGLUE_DUMP_IMAGE"); dump_path && *dump_path) {
+      const auto* xex = userMod->xex_module();
+      const auto* image = runtime->memory()->TranslateVirtual<const uint8_t*>(xex->base_address());
+      fs::path p(dump_path);
+      p.replace_filename(p.stem().string() + "." +
+                         std::filesystem::path(dll_display_name).stem().string() +
+                         p.extension().string());
+      if (std::FILE* f = std::fopen(p.string().c_str(), "wb")) {
+        std::fwrite(image, 1, xex->image_size(), f);
+        std::fclose(f);
+        REXLOG_INFO("image {:08X}+{:X} written to {}", xex->base_address(), xex->image_size(),
+                    p.string());
+      }
+    }
     dllModules.push_back(std::move(userMod));
   }
 
@@ -322,6 +340,17 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
   {
     auto execMod = runtime->kernel_state()->GetExecutableModule();
     auto bv = BinaryView::fromModule(*execMod->xex_module());
+    // nfsmw (2026-12-17): [[extra_code]], code that is not in the XEX (the single NRO's other editions)
+    for (const auto& [address, file] : targeted[0].config.extraCode) {
+      std::ifstream in(file, std::ios::binary);
+      std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (!in.good() && !in.eof()) {
+        REXLOG_ERROR("[[extra_code]] {}: cannot read", file);
+        continue;
+      }
+      REXLOG_INFO("[[extra_code]] 0x{:08X}+0x{:X} from {}", address, bytes.size(), file);
+      bv.addSection(".extra", address, std::move(bytes), true);
+    }
 
     auto entry_display = make_display_name(targeted[0].config.filePath);
     RecompilerConfig cfg = std::move(targeted[0].config);
@@ -362,6 +391,50 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
     ctx.setHasDllModules(true);
 
     contexts.push_back({std::move(ctx), &targeted[i + 1], std::move(dll_display)});
+  }
+
+  // street12-nx (2026-11-28; the original Street12-NX's fifa-function-tables patch, made general): each module's dispatch
+  // table (two bytes per code byte plus the thunk reserve, FunctionDispatcher / Memory::InitializeFunctionTable) sits
+  // at its image end. When that range would run into another module's image (FIFA Street: default.xex ends at
+  // 0x821C0000 and its 2.3 MB table reaches fifadllzf.xex.dll's image at 0x82300000, so the game module could not
+  // load), the table goes after every image and every table that stays in place, 64 KB aligned. The address is written
+  // into the module's pch (REX_FUNCTION_TABLE_BASE, the fast lookup's base) and its PPCImageInfo
+  // (function_table_base), so the runtime allocates it there. A project whose tables fit changes nothing.
+  // Port 690: REXGLUE_FUNCTION_TABLE_MOVE=0 (environment of the generator run) leaves every table at its image end, as
+  // before (a project that overlaps then stops at the runtime's overlap check, as before); anything else moves.
+  const char* const table_move_env = std::getenv("REXGLUE_FUNCTION_TABLE_MOVE");
+  const bool table_move = !(table_move_env && table_move_env[0] == '0' && table_move_env[1] == 0);
+  if (table_move) {
+    constexpr uint32_t kThunkReserve = 0x10000;
+    std::vector<TableModule> layouts;  // rex/codegen/function_table_layout.h
+    for (auto& entry : contexts) {
+      uint32_t code_min = ~0u, code_max = 0;
+      for (const auto& section : entry.ctx.binary().sections()) {
+        if (!section.executable) continue;
+        code_min = std::min(code_min, section.baseAddress);
+        code_max = std::max(code_max, section.baseAddress + section.size);
+      }
+      const uint32_t code_size = code_max > code_min ? code_max - code_min : 0;
+      const uint32_t base = entry.ctx.binary().baseAddress();
+      // renut-ultimate (game-code idea 56 with port 690): the table the runtime allocates covers the whole checked range,
+      // code_size + the thunk reserve rounded up to 4 KB (FunctionDispatcher::DispatchCheckSize), twice it in bytes.
+      layouts.push_back({base, base + entry.ctx.binary().imageSize(),
+                         ((code_size + kThunkReserve + 0xFFFu) & ~0xFFFu) * 2});
+    }
+    const TablePlacement placed = PlaceFunctionTables(layouts);
+    if (placed.failed != SIZE_MAX) {
+      // Audit: a guess that can be wrong falls back to the old behaviour (every table at its image end; the runtime's
+      // overlap check still decides), not a generator error: the module may never be loaded together with the others.
+      REXLOG_WARN("No room to move the dispatch table of '{}' ({:X} bytes after {:08X}); every table stays at its image end",
+                  contexts[placed.failed].display_name, layouts[placed.failed].table_size, placed.failed_base);
+    } else {
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      if (!placed.base[i]) continue;
+      contexts[i].ctx.setFunctionTableBase(placed.base[i]);
+      REXLOG_INFO("Dispatch table of '{}' at {:08X}+{:X}: its image end {:08X} would run into another module's image",
+                  contexts[i].display_name, placed.base[i], layouts[i].table_size, layouts[i].image_end);
+    }
+    }
   }
 
   skippedModules_.clear();

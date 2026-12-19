@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -16,6 +17,7 @@
 
 #include <fmt/format.h>
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/image_info.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -27,6 +29,10 @@
 #include <rex/kernel/xboxkrnl/threading.h>
 #include <rex/system/kernel_module.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/module_name_rule.h>  // port 547 (tested)
+#include <rex/system/achievement_names_rule.h>  // port 553 (tested)
+#include <fstream>  // port 553: names.toml
+#include <sstream>
 #include <rex/system/function_dispatcher.h>
 #include <chrono>
 #include <thread>
@@ -41,20 +47,89 @@
 #include <rex/system/xobject.h>
 #include <rex/system/xsemaphore.h>
 #include <rex/system/xthread.h>
+#include <rex/kernel/guest_block_hook.h>  // game-code batch 4, idea 256
 #include <rex/system/xtimer.h>
+#include <rex/sys_counters.h>
+
+// blur-nx (2026-11-11): which notification listeners of the system area get the startup notifications
+// (KernelState::RegisterNotifyListener).
+REXCVAR_DEFINE_STRING(notify_startup_listeners, "first", "Kernel",
+                      "Which XNotify listeners of the system area get the startup notifications (XN_SYS_UI, "
+                      "SIGNINCHANGED, INPUTDEVICESCHANGED, INPUTDEVICECONFIGCHANGED): first = only the first made "
+                      "(Xenia's rule; a race when a game makes several on different threads: Blur's boot then waits "
+                      "forever under load), all = every one once when it is made, second = only the second (a test "
+                      "that reproduces the bad order)")
+    .allowed({"first", "all", "second"})
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+
+// renut-ultimate (2026-11-16, port 143; tw2de_nx's kernel fixes, off by default: the user's word, "make sure its off by
+// default"; the speed-up, the deferred delay of 0 with the event reset it needs, ON: "port the speed ups as on by
+// default"). rex/ppc/function.h g_u64_args_whole.
+REXCVAR_DEFINE_BOOL(kernel_u64_args_whole, false, "Kernel",
+                    "tw2de_nx (exact): an export's 64-bit integer argument (u64) read whole, not only its low word "
+                    "(XamFormatDateString / XamFormatTimeString's FILETIME, XamNotifyCreateListener's mask, an XUID). "
+                    "false: the low word, as before");
+// Port 553 (2026-12-04, GitHub issue 2 of renut_nx_ultimate_base: PortZone's names.toml; fnxf_xiii's form): the game's
+// achievements, from its XDBF, written to <user data>/achievements/names.toml beside the unlock file at each start (only
+// when the text differs: no SD write at an ordinary start). rex/system/achievement_names_rule.h.
+REXCVAR_DEFINE_BOOL(achievements_names_file, true, "Kernel",
+                    "Write the game's achievements (names, descriptions, locked texts and gamerscore in its languages, "
+                    "from default.xex) to achievements/names.toml beside the unlock file at each start, for launchers "
+                    "and stores (PortZone). false: not written (one already there is left as it is)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 547 (fnxf_xiii-2, 2026-11-10; rex/system/module_name_rule.h): a DLL asked for under another spelling of its path.
+REXCVAR_DEFINE_BOOL(kernel_module_same_name, true, "Kernel",
+                    "XexLoadImage of a DLL whose file name equals a loaded DLL's (another folder or case) gives that "
+                    "module, as the console's loader does. false: only the same whole path (loading the file again "
+                    "fails when it takes the first one's addresses)");
+// tw2de_nx (2026-10-31): the overlapped's event reset as the deferred operation starts, as the console (and Windows) do.
+// deadpool-nx (v1.0.1, 25a2e309).
+REXCVAR_DEFINE_BOOL(deadpool_overlapped_result_last, true, "Kernel",
+                    "deadpool-nx: a completed overlapped's extended error and length are stored before its result, with "
+                    "a release fence between, so a guest that polls the result (XHasOverlappedIoCompleted) on another "
+                    "core then reads the new length. false: the result first, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(kernel_overlapped_reset_event, true, "Kernel",
+                    "tw2de_nx (exact): a deferred overlapped call (XamContentCreate, XamEnumerate, the XamShow* "
+                    "dialogs) resets the overlapped's event as it starts, as the console does: a signal left from an "
+                    "earlier operation on the same overlapped would end the caller's wait for this one at once, its "
+                    "result still IO_PENDING (FINAL FANTASY XIII's save list showed 41 of 51 saves). On by default "
+                    "with kernel_deferred_overlapped_delay_ms 0, which needs it. false: the event as it was, as before");
+// tw2de_nx (2026-10-30): Xenia's fixed 100 ms before every deferred overlapped call completes; 0 (no wait) by default.
+REXCVAR_DEFINE_INT32(kernel_deferred_overlapped_delay_ms, 0, "Kernel",
+                     "tw2de_nx: milliseconds a deferred overlapped call (XamContentCreate, XamEnumerate, the XamShow* "
+                     "dialogs) waits before it completes; 0 by default: completed as soon as the dispatch thread runs it "
+                     "(still asynchronous), with kernel_overlapped_reset_event on. 100 is Xenia's and the value before "
+                     "(a save list's load screen that opens 19 saves waited 1.9 s; each one's own work ~15 ms)");
+
+// pokersmash-nx (2026-11-25): see PrepareModuleLaunch.
+REXCVAR_DEFINE_BOOL(kernel_main_thread_cpu0, false, "Kernel",
+                    "The title's main thread starts on hardware thread 0 (processor mask 1), as on the console: its "
+                    "KeGetCurrentProcessorNumber is 0 (Poker Smash's main thread calls DbgBreakPoint otherwise). The "
+                    "round-robin number it would have taken is skipped, so every later thread keeps the number it had. "
+                    "On the PC (6 or more logical processors) the main thread's host affinity is then processor 0. "
+                    "Off (the base's default): the main thread takes the next number of the round-robin every thread "
+                    "without a mask takes, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace rex::ppc {
+bool g_u64_args_whole = false;  // port 143: rex/ppc/function.h
+}  // namespace rex::ppc
 
 namespace rex::system {
-
-constexpr uint32_t kDeferredOverlappedDelayMillis = 100;
 
 // This is a global object initialized with the XboxkrnlModule.
 // It references the current kernel state object that all kernel methods should
 // be using to stash their variables.
 KernelState* shared_kernel_state_ = nullptr;
 
+#if defined(_WIN32)
 KernelState* kernel_state() {
+  REX_SYS_CENSUS(rex::syscount::kCensusKernelState, 1);
   return shared_kernel_state_;
 }
+#endif
 
 KernelState::KernelState(Runtime* emulator)
     : emulator_(emulator),
@@ -63,6 +138,7 @@ KernelState::KernelState(Runtime* emulator)
       dpc_list_(emulator->memory()) {
   function_dispatcher_ = emulator->function_dispatcher();
   file_system_ = emulator->file_system();
+  rex::ppc::g_u64_args_whole = REXCVAR_GET(kernel_u64_args_whole);  // port 143
 
   app_manager_ = std::make_unique<xam::AppManager>();
   user_profile_ = std::make_unique<xam::UserProfile>();
@@ -118,8 +194,8 @@ KernelState::KernelState(Runtime* emulator)
   SetProcessTLSVars(&globals->system_process, 32, 0, 0);
 
   // Title process needs minimal initialization here so threads created before
-  // SetExecutableModule() (e.g. XMA decoder) can link into its thread_list.
-  // SetExecutableModule() will re-initialize it fully with XEX header values.
+  // SetExecutableModule (e.g. XMA decoder) can link into its thread_list.
+  // SetExecutableModule will re-initialize it fully with XEX header values.
   InitializeProcess(&globals->title_process, X_PROCTYPE_USER, 0, 0, 0);
 }
 
@@ -187,7 +263,7 @@ KernelState::~KernelState() {
   // Unregister all notify listeners.
   notify_listeners_.clear();
 
-  // Safe to reset now: Runtime::Shutdown() has already stopped graphics,
+  // Safe to reset now: Runtime::Shutdown has already stopped graphics,
   // audio, and input before destroying KernelState.
   object_table_.Reset();
 
@@ -280,13 +356,86 @@ std::vector<AchievementInfo> KernelState::loaded_achievements() const {
   return achievement_manager_.ListAchievements();
 }
 
+namespace {
+// Port 553: names.toml from the title's XDBF (achievements_names_file). Nothing is written when the XDBF has no
+// achievements, when the text equals the file's, or when the folder cannot be made; a write goes through a .tmp file.
+void WriteAchievementNames(const util::XdbfGameData& db, uint32_t title_id, const std::filesystem::path& path) {
+  const auto raw = db.GetAchievements();
+  if (raw.empty() || path.empty()) {
+    return;
+  }
+  static constexpr XLanguage kLanguages[kAchievementNameLanguageCount] = {
+      XLanguage::kEnglish, XLanguage::kGerman, XLanguage::kFrench, XLanguage::kSpanish, XLanguage::kItalian};
+  bool present[kAchievementNameLanguageCount] = {};
+  size_t languages = 0;
+  for (size_t l = 0; l < kAchievementNameLanguageCount; ++l) {
+    present[l] = !db.title(kLanguages[l]).empty();
+    languages += present[l] ? 1 : 0;
+  }
+  std::vector<AchievementNameEntry> entries;
+  entries.reserve(raw.size());
+  for (const auto& a : raw) {
+    AchievementNameEntry e;
+    e.id = uint16_t(a.id);
+    e.gamerscore = uint16_t(a.gamerscore);
+    e.flags = uint32_t(a.flags);
+    for (size_t l = 0; l < kAchievementNameLanguageCount; ++l) {
+      if (!present[l]) {
+        continue;
+      }
+      e.text[l].present = true;
+      e.text[l].label = db.GetStringTableEntry(kLanguages[l], uint16_t(a.label_id));
+      e.text[l].description = db.GetStringTableEntry(kLanguages[l], uint16_t(a.description_id));
+      e.text[l].locked = db.GetStringTableEntry(kLanguages[l], uint16_t(a.unachieved_id));
+    }
+    entries.push_back(std::move(e));
+  }
+  const std::string text = AchievementNamesToml(title_id, entries);
+  std::error_code ec;
+  {
+    std::ifstream in(path, std::ios::binary);
+    if (in) {
+      std::ostringstream old;
+      old << in.rdbuf();
+      if (old.str() == text) {
+        return;  // unchanged: no write
+      }
+    }
+  }
+  std::filesystem::create_directories(path.parent_path(), ec);
+  if (ec) {
+    REXSYS_WARN("[achievements] names.toml: cannot create {}: {}", path.parent_path().string(), ec.message());
+    return;
+  }
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << text;
+    if (!out.good()) {
+      REXSYS_WARN("[achievements] names.toml: cannot write {}", tmp.string());
+      return;
+    }
+  }
+  std::filesystem::remove(path, ec);
+  ec.clear();
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    REXSYS_WARN("[achievements] names.toml: rename failed: {}", ec.message());
+    return;
+  }
+  REXSYS_INFO("[achievements] {} achievements in {} of the five languages written to {}", entries.size(), languages,
+              path.string());
+}
+}  // namespace
+
 void KernelState::LoadAchievementsData() {
   std::vector<AchievementInfo> achievements;
 
   const util::XdbfGameData db = title_xdbf();
   if (db.is_valid()) {
     const XLanguage language =
-        db.GetExistingLanguage(static_cast<XLanguage>(REXCVAR_GET(user_language)));
+        db.GetExistingLanguage(static_cast<XLanguage>(rex::system::EffectiveLanguage()));
     for (const auto& entry : db.GetAchievements()) {
       AchievementInfo info;
       info.id = entry.id;
@@ -311,6 +460,10 @@ void KernelState::LoadAchievementsData() {
     achievement_manager_.SetUnlockSavePath(user_root / "achievements" /
                                            fmt::format("{:08X}.toml", title_id()));
     achievement_manager_.LoadUnlockState();
+    // Port 553: names.toml beside the unlock file (achievements_names_file).
+    if (db.is_valid() && REXCVAR_GET(achievements_names_file)) {
+      WriteAchievementNames(db, title_id(), user_root / "achievements" / "names.toml");
+    }
   }
 }
 
@@ -555,8 +708,20 @@ object_ref<XThread> KernelState::PrepareModuleLaunch(object_ref<UserModule> modu
 
   // Create a thread to run in.
   // We start suspended so the caller can inspect/attach before resume.
+  // pokersmash-nx (2026-11-25, kernel_main_thread_cpu0): the title's main thread on hardware thread 0, as on the
+  // console. Created without a processor mask it takes the next number of the round-robin (GetFakeCpuNumber), so its
+  // processor depends on how many threads were made before it: Poker Smash's main thread checks
+  // KeGetCurrentProcessorNumber == 0 and calls DbgBreakPoint otherwise (sub_821F63B0), which stopped the game 14 s in
+  // on Renut (with the emulated GPU's threads made first the number happened to come out 0). The round-robin's number
+  // is still taken (and dropped), so the threads made after this one get the numbers they had before.
+  static const bool main_cpu0 = REXCVAR_GET(kernel_main_thread_cpu0);
+  uint32_t main_flags = X_CREATE_SUSPENDED;
+  if (main_cpu0) {
+    main_flags |= 0x01000000u;  // processor mask 1 (bits 24-31 of the creation flags): hardware thread 0
+    XThread::SkipFakeCpuNumber();
+  }
   auto thread = object_ref<XThread>(new XThread(
-      this, module->stack_size(), 0, module->entry_point(), 0, X_CREATE_SUSPENDED, true, true));
+      this, module->stack_size(), 0, module->entry_point(), 0, main_flags, true, true));
 
   // We know this is the 'main thread'.
   thread->set_name("Main XThread");
@@ -595,7 +760,7 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
   }
 
   // Update title process fields from the executable module.
-  // Do NOT call InitializeProcess() again - it was already called in the
+  // Do NOT call InitializeProcess again - it was already called in the
   // constructor, and threads (XMA decoder, dispatch) may already be linked
   // into the thread_list. Reinitializing would orphan them.
   auto globals = memory_->TranslateVirtual<KernelGuestGlobals*>(kernel_guest_globals_);
@@ -714,6 +879,20 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
         return existing_module;
       }
     }
+    // Port 547 (fnxf_xiii-2, 2026-11-10, kernel_module_same_name): a module loaded before under another spelling of its
+    // path (FF XIII-2 loads its zone DLLs as "%s\z%04d.xex" from more than one place) is the same module, as the
+    // console's loader finds it by its file name; loading it again failed (its address range taken by the first) and
+    // the zone ran without its code. Never the executable.
+    static const bool same_name = REXCVAR_GET(kernel_module_same_name);
+    if (same_name) {
+      for (auto& existing_module : user_modules_) {
+        if (!existing_module->is_executable() && rex::system::SameModuleFile(existing_module->path(), path)) {
+          REXSYS_INFO("LoadUserModule: '{}' is the loaded '{}' (kernel_module_same_name)", path,
+                      existing_module->path());
+          return existing_module;
+        }
+      }
+    }
     auto [it, inserted] = loading_paths_.emplace(path);
     (void)it;
     if (!inserted) {
@@ -744,6 +923,10 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
   // Wire recompiled code (if any) before publishing to user_modules_, so a
   // failure in this block leaves no half-loaded entry behind.
   auto recomp = FindRecompiledModule(path);
+  if (!recomp) {
+    // ds3-nx (2026-10-24, sdk-patches/0015; port 57)
+    REXSYS_WARN("LoadUserModule: no recompiled code registered for '{}' (its functions will not run)", path);
+  }
   bool wired_recomp = false;
   if (recomp && !recomp->shared_lib_name.empty()) {
     const std::string& lib_key = recomp->guest_path;
@@ -787,7 +970,8 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
               xex->base_address() + xex->image_size());
         } else if (!function_dispatcher_->InitializeFunctionTable(
                        image_info->code_base, image_info->code_size, image_info->image_base,
-                       image_info->image_size)) {
+                       image_info->image_size, /*is_entrypoint=*/false,
+                       image_info->function_table_base)) {
           REXSYS_ERROR("InitializeFunctionTable failed for module '{}'", recomp->pe_name);
         } else {
           function_dispatcher_->RegisterModule(lib_key, image_info->code_base, register_func);
@@ -919,6 +1103,23 @@ std::optional<KernelState::RecompiledModuleInfo> KernelState::FindRecompiledModu
     if (info.guest_path == normalized)
       return info;
   }
+  // ds3-nx (2026-10-24, sdk-patches/0015; port 57): a title may remap game: to a device of its own (a title update
+  // folder, a disc), so the path the loader builds ("device/<name>/<file>") is not the one the manifest gave. Fall back
+  // to the file name when exactly one module has it.
+  auto file_name = [](std::string_view path) {
+    auto slash = path.find_last_of('/');
+    return slash == std::string_view::npos ? path : path.substr(slash + 1);
+  };
+  const KernelState::RecompiledModuleInfo* match = nullptr;
+  for (const auto& info : recompiled_modules_) {
+    if (file_name(info.guest_path) != file_name(normalized))
+      continue;
+    if (match)
+      return std::nullopt;
+    match = &info;
+  }
+  if (match)
+    return *match;
   return std::nullopt;
 }
 
@@ -984,6 +1185,7 @@ void KernelState::TerminateTitle() {
   // Guest threads poll this flag in the kernel wait primitives
   // (XThread::CheckTitleTermination) and self-exit.
   terminating_title_.store(true, std::memory_order_release);
+  rex::kernel::SetWaitGate(rex::kernel::kWaitGateTerminate, true);  // game-code batch 4, idea 256
 
   // Retained so a thread that wakes and exits below can't be freed mid-drain.
   std::vector<object_ref<XThread>> target_threads;
@@ -1025,6 +1227,7 @@ void KernelState::TerminateTitle() {
   // aren't leaked; reset the flag for relaunch.
   target_threads.clear();
   terminating_title_.store(false, std::memory_order_release);
+  rex::kernel::SetWaitGate(rex::kernel::kWaitGateTerminate, false);  // game-code batch 4, idea 256
 
   // Self-terminate if called from a guest thread (e.g. XamLoaderTerminateTitle).
   if (XThread::IsInThread()) {
@@ -1059,7 +1262,7 @@ void KernelState::OnThreadExecute(XThread* thread) {
   assert_true(XThread::GetCurrentThread() == thread);
 
   // TODO(tomc): Do we need this?
-  //             Xenia would iterate user_modules_ and call function_dispatcher()->Execute() for
+  //             Xenia would iterate user_modules_ and call function_dispatcher->Execute for
   //             each Note that this would require reimplementation of guest thread management
   (void)thread;
 }
@@ -1091,7 +1294,22 @@ void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
   // Games seem to expect a few notifications on startup, only for the first
   // listener.
   // https://cs.rin.ru/forum/viewtopic.php?f=38&t=60668&hilit=resident+evil+5&start=375
-  if (!has_notified_startup_ && listener->mask() & 0x00000001) {
+  // blur-nx (2026-11-11): "the first" is a race when a game makes its system listeners on several threads. Blur makes
+  // two (mask 0x83 on one thread, at 5.6 s; mask 0x05 on another, at 12.4 s, in a PC run): the first gets the set and
+  // the game goes on to its save; under load (the PC busy, the guard's slow verify runs) the second thread can come
+  // first, the 0x83 listener never hears XN_SYS_SIGNINCHANGED and the boot's loading screen waits forever (4 of 8
+  // guard runs on 2026-11-11, before any XMA kick or save access). notify_startup_listeners: "first" as before, "all"
+  // (every listener of the system area gets the set once, when it is made), "second" (a test: only the second, which
+  // reproduces the bad order on demand).
+  if (!(listener->mask() & 0x00000001)) return;
+  static const std::string mode = REXCVAR_GET(notify_startup_listeners);
+  static uint32_t system_listeners = 0;  // counted under the global lock
+  ++system_listeners;
+  const bool give = mode == "all" ? true : mode == "second" ? system_listeners == 2 : !has_notified_startup_;
+  REXSYS_INFO("notification listener of the system area #{} (mask {:#x}): {} (notify_startup_listeners {})",
+              system_listeners, listener->mask(), give ? "given the startup notifications" : "no startup notifications",
+              mode);
+  if (give) {
     has_notified_startup_ = true;
     // XN_SYS_UI (on, off)
     listener->EnqueueNotification(0x00000009, 1);
@@ -1138,9 +1356,17 @@ void KernelState::CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result) {
 void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
                                        uint32_t extended_error, uint32_t length) {
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
-  XOverlappedSetResult(ptr, result);
-  XOverlappedSetExtendedError(ptr, extended_error);
-  XOverlappedSetLength(ptr, length);
+  static const bool result_last = REXCVAR_GET(deadpool_overlapped_result_last);
+  if (result_last) {
+    XOverlappedSetExtendedError(ptr, extended_error);
+    XOverlappedSetLength(ptr, length);
+    std::atomic_thread_fence(std::memory_order_release);
+    XOverlappedSetResult(ptr, result);
+  } else {
+    XOverlappedSetResult(ptr, result);
+    XOverlappedSetExtendedError(ptr, extended_error);
+    XOverlappedSetLength(ptr, length);
+  }
   X_HANDLE event_handle = XOverlappedGetEvent(ptr);
   if (event_handle) {
     auto ev = object_table()->LookupObject<XEvent>(event_handle);
@@ -1220,6 +1446,18 @@ void KernelState::CompleteOverlappedDeferredEx(
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
   XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
+  // Port 143 (tw2de_nx, kernel_overlapped_reset_event): the event reset as the operation starts. FINAL FANTASY XIII's
+  // save list (XamEnumerate an item at a time, then XGetOverlappedResult with wait) read 997 as the end of the list
+  // when a signal from the item before was still set; the 100 ms delay hid it (every caller waited, and so consumed
+  // the event).
+  static const bool reset_event = REXCVAR_GET(kernel_overlapped_reset_event);
+  if (reset_event) {
+    if (X_HANDLE event_handle = XOverlappedGetEvent(ptr)) {
+      if (auto ev = object_table()->LookupObject<XEvent>(event_handle)) {
+        ev->Reset();
+      }
+    }
+  }
   auto global_lock = global_critical_region_.Acquire();
   dispatch_queue_.push_back(
       [this, completion_callback, overlapped_ptr, pre_callback, post_callback]() {
@@ -1227,9 +1465,12 @@ void KernelState::CompleteOverlappedDeferredEx(
         if (pre_callback) {
           pre_callback();
         }
-        REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped_ptr,
-                     kDeferredOverlappedDelayMillis);
-        rex::thread::Sleep(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
+        // Port 143: kernel_deferred_overlapped_delay_ms (100, Xenia's, by default).
+        static const int32_t delay_ms = REXCVAR_GET(kernel_deferred_overlapped_delay_ms);
+        if (delay_ms > 0) {
+          REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped_ptr, delay_ms);
+          rex::thread::Sleep(std::chrono::milliseconds(delay_ms));
+        }
         uint32_t extended_error, length;
         REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped_ptr);
         auto result = completion_callback(extended_error, length);

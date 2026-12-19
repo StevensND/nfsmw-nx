@@ -67,6 +67,9 @@ class BinaryView {
   const SectionView* findSectionByName(std::string_view name) const;
   std::span<const SectionView> sections() const { return sections_; }
 
+  /// nfsmw (2026-12-17): add a section that is not in the module (code given by the config's [[extra_code]]).
+  void addSection(std::string name, uint32_t baseAddress, std::vector<uint8_t> data, bool executable);
+
   // Metadata access
   uint32_t baseAddress() const { return baseAddress_; }
   uint32_t imageSize() const { return imageSize_; }

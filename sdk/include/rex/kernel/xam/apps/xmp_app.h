@@ -19,6 +19,10 @@
 #include <rex/system/xam/app_manager.h>
 #include <rex/thread/mutex.h>
 
+namespace rex::audio {
+class WmaPlayer;
+}  // namespace rex::audio
+
 namespace rex {
 namespace kernel {
 namespace xam {
@@ -95,6 +99,10 @@ class XmpApp : public system::xam::App {
   static const uint32_t kMsgPlaybackControllerChanged = 0x0A000003;
 
   void OnStateChanged();
+  // hexic2-nx (2026-11-04): the playlist really played (audio/wma_player.cpp).
+  rex::audio::WmaPlayer* Player();
+  void PlayActiveSong();
+  void OnSongEnded();
 
   State state_;
   PlaybackClient playback_client_;

@@ -108,6 +108,10 @@ class XFile : public XObject {
   void RegisterIOCompletionPort(uint32_t key, object_ref<XIOCompletion> port);
   void RemoveIOCompletionPort(uint32_t key);
 
+  // Port 898 (ncaa14-nx, 2026-12-09): what Read does at its end with notify_completion (the completion ports told, the
+  // file signalled), for a caller that writes the I/O status block first, as NT does (xboxkrnl_io.cpp NtReadFile).
+  void CompleteIo(uint32_t apc_context, uint32_t num_bytes, X_STATUS status);
+
   bool Save(stream::ByteStream* stream) override;
   static object_ref<XFile> Restore(KernelState* kernel_state, stream::ByteStream* stream);
 

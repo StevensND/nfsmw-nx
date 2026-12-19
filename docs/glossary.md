@@ -151,14 +151,19 @@ generation (called GM20B). "Erista" is the original 2017 chip and "Mariko" the n
 
 ## Graphics
 
+### deko3d
+
+The Switch's native graphics API for homebrew, from devkitPro. It talks to the GPU with far less work for the CPU than
+a general driver. The port draws everything with it since version 2.0.0.
+
 ### Vulkan
 
-A modern graphics API: a standard way for programs to talk to the GPU. The port draws everything with Vulkan.
+A modern graphics API: a standard way for programs to talk to the GPU. Version 1.0.0 drew everything with Vulkan; version 2.0.0 uses [deko3d](#deko3d).
 
 ### Mesa
 
 A big open source project that contains many graphics drivers. [NVK](#nvk) and [NAK](#nak) are part of it. This port
-uses a version of Mesa that runs on the Switch (mesa-switch). See [mesa.md](mesa.md).
+uses a version of Mesa that runs on the Switch (mesa-switch). See [mesa.md](1.0/mesa.md).
 
 ### NVK
 

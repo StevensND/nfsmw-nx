@@ -1,0 +1,23 @@
+{
+ "parejas": {
+  "822689D0": "82268BE0",
+  "822BA170": "822BA3B0",
+  "822BA370": "822BA7D0",
+  "822BA3E8": "822BA848"
+ },
+ "huecos": {
+  "826DFBA4": "826E0074",
+  "826DFC68": "826E0138"
+ },
+ "nota": "China tradicional (02/10) desde app_jpn: 4 parejas por la funcion entera; 2 huecos con end= iguales en tamano a los japoneses (+0x4D0), buscados con tools/huecos.py; 8 funciones que solo tiene la china (4 como la coreana), en el fichero 112 donde las puso el codegen",
+ "nuevas": {
+  "822680A8": 112,
+  "822681A0": 112,
+  "822681E8": 112,
+  "822681F8": 112,
+  "822BA568": 112,
+  "822BA5B8": 112,
+  "822BA600": 112,
+  "822BA610": 112
+ }
+}

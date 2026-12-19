@@ -13,6 +13,8 @@
 #include "ppc/instruction.h"
 #include "ppc/opcode.h"
 
+#include <rex/codegen/switch_bound.h>  // port 586
+
 #include <algorithm>
 #include <queue>
 #include <set>
@@ -37,6 +39,7 @@ using rex::codegen::ppc::decode_instruction;
 using rex::codegen::ppc::Instruction;
 using rex::codegen::ppc::Opcode;
 using rex::memory::load_and_swap;
+using rex::codegen::switch_bound::straightLineSwitchBound;  // port 586
 
 //=============================================================================
 // Constructors
@@ -220,6 +223,7 @@ struct JumpTableMatch {
   bool found_add = false;    // For offset-based types
   bool found_load = false;   // lwzx/lbzx/lhzx
   bool found_shift = false;  // rlwinm for shift
+  bool found_index_scale = false;  // port 585: rlwinm scaling the index (apart from the offset shift)
   bool found_table_lis = false;
   bool found_table_addi = false;
   bool found_base_lis = false;
@@ -236,6 +240,7 @@ struct BoundsInfo {
   uint8_t indexReg = 0;
   uint32_t defaultTarget = 0;
   bool found = false;
+  bool fromCompare = false;  // port 768: the count is a compare's (exact); a mask's is only the most it can be
 };
 
 //=============================================================================
@@ -244,6 +249,26 @@ struct BoundsInfo {
 
 BoundsInfo scanForBounds(const FunctionScanner& scanner, guest_addr_t bctr_address,
                          u8 expected_index_reg) {
+  // Port 586 (ds2-nx 4a53af4, codegen_switch_bound_straight_line): the bound must hold the value the index register has at
+  // the bctr. The old walk below (first cmpli/clrlwi naming the register, or any cmpli on the CR field of the first bgt,
+  // up to 64 instructions back across blocks) took stale bounds from before the register was reloaded.
+  if (REXCVAR_GET(codegen_switch_bound_straight_line)) {
+    BoundsInfo fresh;
+    auto read = [&](uint32_t addr, uint32_t& word) {
+      auto* p = scanner.translate_address<u32>(addr);
+      if (!p)
+        return false;
+      word = load_and_swap<u32>(p);
+      return true;
+    };
+    if (uint32_t cases = straightLineSwitchBound(read, static_cast<uint32_t>(bctr_address), 4, expected_index_reg, 64,
+                                                 &fresh.fromCompare)) {
+      fresh.maxEntries = fresh.fromCompare ? cases : std::min<uint32_t>(cases, REXCVAR_GET(max_jump_table_entries));
+      fresh.indexReg = expected_index_reg;
+      fresh.found = true;
+    }
+    return fresh;
+  }
   BoundsInfo bounds;
   constexpr int MAX_SCAN = 64;
 
@@ -370,6 +395,8 @@ std::vector<guest_addr_t> read_table_entries(const FunctionScanner& scanner,
                                              const JumpTableMatch& match, u32 entry_count) {
   std::vector<guest_addr_t> targets;
   guest_addr_t table_addr = match.table_address();
+  // Port 585 (ds2-nx 4a53af4, codegen_jump_table_shifted_short): 16-bit entries are shifted like the byte ones.
+  const u32 short_shift = REXCVAR_GET(codegen_jump_table_shifted_short) ? (match.shift_amount & 31u) : 0u;
 
   // entry_count comes from bounds check analysis - use it exactly if available
   // If no bounds check was found (entry_count == 0), read until we hit invalid entries
@@ -413,7 +440,7 @@ std::vector<guest_addr_t> read_table_entries(const FunctionScanner& scanner,
         if (!entry_ptr)
           goto done;
         u16 offset = load_and_swap<u16>(entry_ptr);
-        target = match.base_address() + offset;
+        target = match.base_address() + (static_cast<u32>(offset) << short_shift);
         break;
       }
     }
@@ -499,11 +526,32 @@ static bool is_function_boundary(u32 code, const Instruction& instr, guest_addr_
 //=============================================================================
 // Helper: Detect jump table pattern at bctr instruction
 //=============================================================================
+namespace {
+// katamari-nx (2026-11-01): see FunctionScanner::setForcedIndirectCalls.
+std::unordered_set<uint32_t> g_forced_indirect_calls;
+// tekken6-nx: see RecompilerConfig::jumpTableRejectEarlierTarget.
+bool g_reject_earlier_target = false;
+}  // namespace
+
+void FunctionScanner::setRejectEarlierTarget(bool on) {
+  g_reject_earlier_target = on;
+}
+
+void FunctionScanner::setForcedIndirectCalls(const std::unordered_set<uint32_t>& addresses) {
+  g_forced_indirect_calls = addresses;
+}
+
 std::optional<JumpTable> FunctionScanner::detect_jump_table(guest_addr_t bctr_address) {
   // Skip detection if this address has a manually-specified switch table
   if (known_switch_tables_.count(static_cast<uint32_t>(bctr_address))) {
     REXCODEGEN_TRACE("detect_jump_table: skipping 0x{:08X} (manual table exists)", bctr_address);
     return std::nullopt;  // Will be handled by the pre-loaded config
+  }
+  // katamari-nx (2026-11-01): a call through a table of function pointers, read as a jump table, became a switch on
+  // a register that does not hold the index (sub_822AC470: every call trapped, the supermarket DLC level).
+  if (g_forced_indirect_calls.count(static_cast<uint32_t>(bctr_address))) {
+    REXCODEGEN_TRACE("detect_jump_table: 0x{:08X} is an indirect call (config indirect_calls)", bctr_address);
+    return std::nullopt;
   }
 
   const int MAX_SCAN_BACK = static_cast<int>(REXCVAR_GET(backward_scan_limit));
@@ -616,11 +664,15 @@ std::optional<JumpTable> FunctionScanner::detect_jump_table(guest_addr_t bctr_ad
     }
 
     // Step 3: Find rlwinm for shift (COMPUTED type or index scaling)
-    if (!match.found_shift && instr.opcode == Opcode::rlwinm) {
+    // Port 585 (ds2-nx 4a53af4, codegen_jump_table_shifted_short): a shifted 16-bit table has both rlwinms (the offset's,
+    // met first on the backward walk, and the index's), so the index scale has its own flag.
+    const bool shifted_short = REXCVAR_GET(codegen_jump_table_shifted_short);
+    if ((shifted_short || !match.found_shift) && instr.opcode == Opcode::rlwinm) {
       // Check if this is scaling the index (for ABSOLUTE, SHORT, or offset-based types)
       // Must check BEFORE offset shift to handle SHORTOFFSET with scaled index
-      if (match.found_load && instr.M.RA == match.index_reg) {
+      if (match.found_load && !(shifted_short && match.found_index_scale) && instr.M.RA == match.index_reg) {
         match.index_reg = instr.M.RS;
+        match.found_index_scale = true;
         match.found_shift = true;
         REXCODEGEN_TRACE("  [0x{:08X}] Found rlwinm (index scale) r{}, r{}, {}", addr,
                          static_cast<u32>(instr.M.RA), static_cast<u32>(instr.M.RS),
@@ -630,7 +682,7 @@ std::optional<JumpTable> FunctionScanner::detect_jump_table(guest_addr_t bctr_ad
       // Check if this is shifting the offset (COMPUTED type)
       // Only set COMPUTED type if we haven't already identified as SHORTOFFSET
       // (SHORTOFFSET uses rlwinm for index scaling, not offset shifting)
-      if (match.found_add && instr.M.RA == match.offset_reg &&
+      if (!match.found_shift && match.found_add && instr.M.RA == match.offset_reg &&
           match.type != JumpTableType::kShortOffset) {
         match.shift_amount = instr.M.SH;
         match.type = JumpTableType::kComputed;
@@ -1090,7 +1142,7 @@ FunctionBlocks FunctionScanner::discover_blocks(rex::guest_addr_t entry_point,
     // These return to LR if condition is met, otherwise fall through
     // Examples: blelr, bgtlr, bnelr, beqlr, etc.
     if ((instr.opcode == Opcode::bclr || instr.opcode == Opcode::bclrl) &&
-        !instr.is_return()) {  // is_return() only matches unconditional blr
+        !instr.is_return()) {  // is_return only matches unconditional blr
       guest_addr_t fall_through = addr + 4;
       block.successors.push_back(fall_through);
       block.has_terminator = true;
@@ -1290,6 +1342,27 @@ BoundsInfo scanForBounds(DecodedBinary& decoded, uint32_t bctrAddr, const CodeRe
   // Use funcStart as lower bound to avoid scanning into other functions
   uint32_t scanLowerBound = std::max(region.start, funcStart);
 
+  // Port 586 (ds2-nx 4a53af4, codegen_switch_bound_straight_line): the same analysis as the scanner's (switch_bound.h).
+  if (REXCVAR_GET(codegen_switch_bound_straight_line)) {
+    auto read = [&](uint32_t addr, uint32_t& word) {
+      auto* insn = decoded.get(addr);
+      if (!insn)
+        return false;
+      word = static_cast<uint32_t>(insn->code);
+      return true;
+    };
+    if (uint32_t cases =
+            straightLineSwitchBound(read, bctrAddr, scanLowerBound, expectedReg, backwardScanLimit, &result.fromCompare)) {
+      result.maxEntries = result.fromCompare ? cases : std::min<uint32_t>(cases, REXCVAR_GET(max_jump_table_entries));
+      result.indexReg = expectedReg;
+      result.found = true;
+      REXCODEGEN_TRACE("scanForBounds: bctr=0x{:08X} r{} -> {} cases (straight line)", bctrAddr, expectedReg, cases);
+    } else {
+      REXCODEGEN_TRACE("scanForBounds: no bounds found for bctr=0x{:08X} (straight line)", bctrAddr);
+    }
+    return result;
+  }
+
   REXCODEGEN_TRACE(
       "scanForBounds: bctr=0x{:08X} region=[0x{:08X}-0x{:08X}] funcStart=0x{:08X} expectedReg=r{}",
       bctrAddr, region.start, region.end, funcStart, expectedReg);
@@ -1364,8 +1437,19 @@ BoundsInfo scanForBounds(DecodedBinary& decoded, uint32_t bctrAddr, const CodeRe
 //=============================================================================
 std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAddr,
                                          const CodeRegion& containingRegion, uint32_t funcStart,
-                                         uint32_t funcEnd) {
+                                         uint32_t funcEnd,
+                                         const std::unordered_set<uint32_t>* knownFunctions) {
   using namespace rex::codegen::ppc;
+
+  // Port 769 (2026-12-14, upstream ReXGlue v0.15.0: its 5f7e1d4b, with thorgny, 7d8175ef and ee8bbf4f; BSD 3-Clause).
+  const bool exactTables = REXCVAR_GET(codegen_jump_table_exact);
+
+  // katamari-nx (2026-11-01): the block discovery's detector (its tables go to the function nodes the emission reads)
+  // honours indirect_calls too; the scanner's method alone did not change the code.
+  if (g_forced_indirect_calls.count(bctrAddr)) {
+    REXCODEGEN_TRACE("detectJumpTable: 0x{:08X} is an indirect call (config indirect_calls)", bctrAddr);
+    return std::nullopt;
+  }
 
   const int kMaxBackwardScan = static_cast<int>(REXCVAR_GET(backward_scan_limit));
   const uint32_t kMaxTableEntries = REXCVAR_GET(max_jump_table_entries);
@@ -1415,7 +1499,8 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
 
     // Find mtctr rX
     if (!foundMtctr) {
-      if (insn->opcode == Opcode::mtctr || insn->opcode == Opcode::mtspr) {
+      // Port 769: an mtspr left as one by the decoder writes another special register (XER, VRSAVE), not CTR.
+      if (insn->opcode == Opcode::mtctr || (!exactTables && insn->opcode == Opcode::mtspr)) {
         // mtctr is mtspr 9, rS
         ctrSourceReg = insn->XFX.RT;
         foundMtctr = true;
@@ -1453,8 +1538,11 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
 
       // lhzx rD, rA, rB - indexed halfword load (SHORTOFFSET table)
       if (insn->opcode == Opcode::lhzx && insn->X.RT == ctrSourceReg) {
-        // Don't overwrite kComputed
-        if (tableType != JumpTableType::kComputed) {
+        // Port 585 (ds2-nx 4a53af4, codegen_jump_table_shifted_short): always a table of 16-bit entries, even after an
+        // rlwinm shift (which the backward walk meets first). Keeping kComputed read it as bytes: Scholar of the First
+        // Sin's event command switch (lhzx + slwi 2 + add) sent every command of its range to the wrong case.
+        // kShortOffset applies shiftAmount (0 without a shift). Off: don't overwrite kComputed.
+        if (REXCVAR_GET(codegen_jump_table_shifted_short) || tableType != JumpTableType::kComputed) {
           tableType = JumpTableType::kShortOffset;
         }
         indexReg = insn->X.RB;
@@ -1537,7 +1625,10 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
         destReg = insn->XO.RT;
       }
 
-      if (destReg == indexReg) {
+      // Port 769: every instruction that writes the register, not the list above alone (extsb, ori, a call ...).
+      if (destReg == indexReg ||
+          (exactTables && indexReg < 32 &&
+           (rex::codegen::switch_bound::regWrites(static_cast<uint32_t>(insn->code)).gpr & (1u << indexReg)))) {
         writesToIndexReg = true;
 
         // Check for slwi pattern: if it matches, trace back; otherwise stop tracing
@@ -1692,8 +1783,21 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
       "detectJumpTable: bctr=0x{:08X} reading {} entries from table=0x{:08X} base=0x{:08X} type={}",
       bctrAddr, entryCount, tableAddr, baseAddr, static_cast<int>(tableType));
 
+  // Port 769: a table with no compare before it ends where its lowest target starts (a table in the code, followed by its
+  // first case) or where a known function starts.
+  const uint32_t entrySize = tableType == JumpTableType::kAbsolute ? 4u : tableType == JumpTableType::kShortOffset ? 2u : 1u;
+  uint32_t lowestTarget = 0xFFFFFFFFu;
+
   for (uint32_t i = 0; i < entryCount; i++) {
     uint32_t target = 0;
+
+    if (exactTables && !bounds.fromCompare) {
+      const uint32_t entryAddr = tableAddr + i * entrySize;
+      if (entryAddr >= lowestTarget || (i > 0 && knownFunctions && knownFunctions->count(entryAddr))) {
+        REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} table ends at entry {} (0x{:08X})", bctrAddr, i, entryAddr);
+        break;
+      }
+    }
 
     switch (tableType) {
       case JumpTableType::kAbsolute: {
@@ -1729,7 +1833,10 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
         auto val = decoded.read<uint16_t>(tableAddr + i * 2);
         if (!val)
           break;
-        target = baseAddr + *val;
+        // Port 585 (ds2-nx 4a53af4): the shift of a shifted 16-bit table (0 without one, or with the key off).
+        target = baseAddr + (static_cast<uint32_t>(*val) << (REXCVAR_GET(codegen_jump_table_shifted_short)
+                                                              ? (shiftAmount & 31u)
+                                                              : 0u));
         break;
       }
     }
@@ -1774,7 +1881,9 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
       REXCODEGEN_TRACE(
           "detectJumpTable: bctr=0x{:08X} entry[{}] target=0x{:08X} < funcStart=0x{:08X}", bctrAddr,
           i, target, funcStart);
-      if (jt.targets.empty())
+      // tekken6-nx (jump_table_reject_earlier_target): a prefix of in-function targets followed by an earlier function
+      // cannot be a local switch; keeping the prefix would turn the remaining selectors into a default trap.
+      if (g_reject_earlier_target || jt.targets.empty())
         return std::nullopt;
       break;
     }
@@ -1788,11 +1897,13 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
           "detectJumpTable: bctr=0x{:08X} entry[{}] target=0x{:08X} points to null/padding "
           "(0x{:08X})",
           bctrAddr, i, target, *targetInsn);
-      jt.targets.push_back(0);  // sentinel, handled in codegen as __builtin_trap()
+      jt.targets.push_back(0);  // sentinel, handled in codegen as __builtin_trap
       continue;
     }
 
     jt.targets.push_back(target);
+    if (target > tableAddr)
+      lowestTarget = std::min(lowestTarget, target);  // port 769
   }
 
   if (jt.targets.empty()) {
@@ -1935,7 +2046,7 @@ BlockDiscoveryResult discoverBlocks(
             }
           }
           if (!jt) {
-            jt = detectJumpTable(decoded, addr, containingRegion, entryPoint, funcEnd);
+            jt = detectJumpTable(decoded, addr, containingRegion, entryPoint, funcEnd, &knownFunctions);
           }
           if (jt) {
             REXCODEGEN_TRACE("discoverBlocks: detected jump table at bctr 0x{:08X} with {} targets",

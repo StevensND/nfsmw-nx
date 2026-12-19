@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cstring>
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
 #include <rex/hook.h>
@@ -29,9 +30,29 @@ using rex::memory::GuestPtr;
 // DbgPrint / XamDbgPrint
 //=============================================================================
 
+// Port 468: see DbgPrint below.
+REXCVAR_DEFINE_BOOL(dbgprint_skip_unlogged, true, "Kernel",
+                    "DbgPrint / XamDbgPrint skip the guest's format when the kernel log's info level is off (the text "
+                    "would not be written; port 468, from upstream ReXGlue). false: formatted at every call, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static bool DbgPrintSkipped() {
+  static const bool on = REXCVAR_GET(dbgprint_skip_unlogged);
+  if (!on)
+    return false;
+  auto* logger = ::rex::GetLoggerRaw(::rex::log::krnl());
+  return !logger || !logger->should_log(spdlog::level::info);
+}
+
 REX_HOOK_RAW(__imp__DbgPrint) {
   uint32_t format_ptr = ctx.r3.u32;
   if (!format_ptr) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  // Port 468 (2026-12-01; upstream ReXGlue SDK v0.12, its f043bab4f7; dbgprint_skip_unlogged, on): the text is only
+  // logged at the kernel's info level, so with that level off the guest format is not run (a %n in it then writes no
+  // count, where the console formats it before deciding whether a debugger listens).
+  if (DbgPrintSkipped()) {
     ctx.r3.u64 = 0;
     return;
   }
@@ -56,6 +77,13 @@ REX_HOOK_RAW(__imp__DbgPrint) {
 REX_HOOK_RAW(__imp__XamDbgPrint) {
   uint32_t format_ptr = ctx.r3.u32;
   if (!format_ptr) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  // Port 468 (2026-12-01; upstream ReXGlue SDK v0.12, its f043bab4f7; dbgprint_skip_unlogged, on): the text is only
+  // logged at the kernel's info level, so with that level off the guest format is not run (a %n in it then writes no
+  // count, where the console formats it before deciding whether a debugger listens).
+  if (DbgPrintSkipped()) {
     ctx.r3.u64 = 0;
     return;
   }

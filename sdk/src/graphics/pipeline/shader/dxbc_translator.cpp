@@ -1093,7 +1093,7 @@ void DxbcShaderTranslator::CompleteShaderCode() {
 }
 
 std::vector<uint8_t> DxbcShaderTranslator::CompleteTranslation() {
-  // Because of shader_object_.resize(), pointers can't be kept persistently
+  // Because of shader_object_.resize, pointers can't be kept persistently
   // here! Resizing also zeroes the memory.
 
   // Write the code epilogue.
@@ -1985,7 +1985,7 @@ const DxbcShaderTranslator::SystemConstantRdef DxbcShaderTranslator::system_cons
 };
 
 void DxbcShaderTranslator::WriteResourceDefinition() {
-  // Because of shader_object_.resize(), pointers can't be kept persistently
+  // Because of shader_object_.resize, pointers can't be kept persistently
   // here! Resizing also zeroes the memory.
 
   uint32_t blob_position_dwords = uint32_t(shader_object_.size());
@@ -2520,7 +2520,7 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
 }
 
 void DxbcShaderTranslator::WriteInputSignature() {
-  // Because of shader_object_.resize(), pointers can't be kept persistently
+  // Because of shader_object_.resize, pointers can't be kept persistently
   // here! Resizing also zeroes the memory.
   uint32_t blob_position = uint32_t(shader_object_.size());
   // Reserve space for the header.
@@ -2709,7 +2709,7 @@ void DxbcShaderTranslator::WriteInputSignature() {
 
 void DxbcShaderTranslator::WritePatchConstantSignature() {
   assert_true(IsDxbcDomainShader());
-  // Because of shader_object_.resize(), pointers can't be kept persistently
+  // Because of shader_object_.resize, pointers can't be kept persistently
   // here! Resizing also zeroes the memory.
   uint32_t blob_position = uint32_t(shader_object_.size());
   // Reserve space for the header.
@@ -2812,7 +2812,7 @@ void DxbcShaderTranslator::WritePatchConstantSignature() {
 }
 
 void DxbcShaderTranslator::WriteOutputSignature() {
-  // Because of shader_object_.resize(), pointers can't be kept persistently
+  // Because of shader_object_.resize, pointers can't be kept persistently
   // here! Resizing also zeroes the memory.
   uint32_t blob_position = uint32_t(shader_object_.size());
   // Reserve space for the header.

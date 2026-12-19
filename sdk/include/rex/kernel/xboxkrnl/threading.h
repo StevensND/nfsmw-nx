@@ -19,6 +19,12 @@
 
 namespace rex::kernel::xboxkrnl {
 
+// Port 734 (ds2-nx 0.0.7, b57e117): called on the waiting thread with each guest object a KeWaitForSingleObject /
+// KeWaitForMultipleObjects is about to wait on, so a port can recognise a guest thread by what it waits for (an
+// audio library's processing thread). nullptr = none (the default; one relaxed load per wait).
+using GuestWaitObserver = void (*)(uint32_t guest_object);
+void SetGuestWaitObserver(GuestWaitObserver observer);
+
 uint32_t xeNtSetEvent(uint32_t handle, rex::be<uint32_t>* previous_state_ptr);
 uint32_t xeNtClearEvent(uint32_t handle);
 

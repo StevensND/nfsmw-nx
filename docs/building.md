@@ -1,189 +1,116 @@
 # Building the port yourself
 
-## In short
-
 Players do not need this page: the [installer page](https://stevensnd.github.io/nfsmw-nx-installer/) makes the package
-from their own copy of the game, with the released NROs. This page is for building the NRO (the Switch program) and
-the shader library yourself, from the source code in this repository.
+from their own copy of the game, with the released NRO. This page is for building the NRO (the Switch program) from
+the source code in this repository. If a word is new to you, it is in the [glossary](glossary.md).
 
-The steps, in order: get the missing libraries, extract the game, build the graphics driver, build the code
-generator, translate the game to C++, build the NRO, build the shader library, and copy everything to the SD card.
-Each step says what to do and why. If a word is new to you, it is in the [glossary](glossary.md).
-
-Everything was done on Windows 10/11 (64-bit). The scripts are PowerShell, bash (Git Bash or MSYS2) and Python. Only
-the driver build is tied to Windows here; [building-linux.md](building-linux.md) is the whole route on Linux and
-WSL, driver included.
+Version 1.0.0 was built in another way (one NRO per edition, the Vulkan renderer and its own driver). Its documents are
+in [1.0/](1.0/), and its sources under the tag `v1.0.0`.
 
 ## What you need
 
-- [devkitPro](https://devkitpro.org/wiki/Getting_Started), with devkitA64 (the compiler for the Switch) and libnx (the
-  Switch library). It installs to `C:/devkitPro`; if you put it somewhere else, set the `DEVKITPRO` environment
-  variable to that folder.
-- CMake 3.25 or newer, Ninja, Git, and Python 3.10 or newer.
-- A C++ compiler for your PC, to build the code generator. Clang 20 or newer was used.
-- Your own copy of Need for Speed: Most Wanted for Xbox 360 (an ISO or the extracted files). Nothing from the game is
-  in this repository, and nothing made from it may be added to it.
-- About 16 GB of RAM. The translated game code is big (about 144 MB of C++), and the final optimization step
-  ([LTO](glossary.md#lto)) alone takes about ten minutes.
+- Windows 10/11 (64-bit), LLVM clang and the Visual Studio Build Tools, for the programs that run on the PC
+  (`tools/pc_env.bat` has their paths).
+- [devkitPro](https://devkitpro.org/wiki/Getting_Started) with devkitA64, libnx and deko3d. Set `DEVKITPRO` if it is not
+  in `C:/devkitPro`.
+- CMake 3.25 or newer, Ninja, Git, and Python 3.10 or newer with `numpy`, `xxhash` and `Pillow`.
+- Your own copy of the game. The code is translated from the **PAL Spanish** edition, and the other editions' own
+  functions are taken from their executables ([editions.md](editions.md)). Nothing from the game is in this repository,
+  and nothing made from it may be added to it.
+- About 16 GB of RAM: the last step ([LTO](glossary.md#lto)) is heavy.
 
-Only if you need them:
-
-- MSYS2 and Rust, to build the graphics driver yourself (see [mesa/README.md](../mesa/README.md)).
-- The Vulkan SDK (for its DXC and spirv-val tools) and MinGW g++, to build the shader library on your PC instead of in
-  the installer page.
-- Emscripten, to rebuild the tools that the installer page runs in the browser (`shaders/wasm/`).
-
-## 1. Get the missing libraries
-
-**Why:** to keep the repository small, `sdk/thirdparty` only has the files this port changed. The rest comes from the
-[ReXGlue](glossary.md#rexglue) version this port is based on (v0.10.0).
+## 1. The missing libraries
 
 ```sh
 python tools/fetch_thirdparty.py
 ```
 
-It downloads the rest, and it never overwrites a file that is already there, so the port's changes stay.
+`sdk/thirdparty` only has the files this port changed or added. This gets the rest from the ReXGlue SDK release the port
+is based on, and never overwrites a file that is already there.
 
-## 2. Extract the game
+## 2. The game
 
-**Why:** the code generator needs the game's program, `default.xex`, and the port needs the game files.
+Extract the disc with `tools/extract_iso.py` and make `app/assets` the folder that holds `default.xex`. Git ignores it.
+
+`app/trasplantes.toml` also needs `app/assets/trasplantes.bin`, the code that only the other editions have. Make it with
+`tools/editions/trasplantes_todos.py` ([editions.md](editions.md)). For a build that only runs the western PAL
+editions, take the `trasplantes.toml` line out of `app/renut_manifest.toml`.
+
+## 3. Translate the game's code
+
+```bat
+tools\build_host.bat
+powershell -ExecutionPolicy Bypass -File tools\codegen.ps1
+python tools\post_codegen.py
+```
+
+The first line builds the code generator (`rexglue`), the second one translates `default.xex` to C++ in `app/generated`,
+and the third one goes over that code with the port's optimisation passes. Always run the last two together and in this
+order. `tools/switch_check.py` checks the translated jump tables; `app/overrides.toml` has the ones it found wrong.
+
+## 4. The shaders
+
+The game's [shaders](glossary.md#shader) are Xbox 360 microcode inside the disc files. The released NRO has none of
+them: it reads `deko3d_glsl.bin`, which the installer page makes in the browser from the player's disc. To make it
+yourself:
+
+```bat
+bash tools/deko3d_build_tools.sh
+tools\build_glslang.bat
+python tools\nfsmw_shader_containers.py <folder with the containers> out\renut_shader_dump
+tools\build_pc.bat
+powershell -ExecutionPolicy Bypass -File tools\switch_shaders.ps1
+python tools\renut_release_shaders.py
+```
+
+XenosRecomp's own libraries are not stored here, and the NRO needs the first of them too: clone
+[dxc-bin](https://github.com/renderbag/dxc-bin) into `app/thirdparty/reblue-XenosRecomp/thirdparty/dxc-bin` (and smol-v,
+zstd, xxHash and fmt next to it, where a file is missing).
+
+`shaders/nfsmw_buscar_contenedores.cpp` takes the containers out of the disc files. The PC build runs XenosRecomp over
+them, `switch_shaders.ps1` turns the result into the GLSL the console compiles, and `renut_release_shaders.py` writes
+the release build's files in `app/out/renut_switch_release`: the table the NRO is built with and
+`sd/deko3d_glsl.bin`, to put next to the NRO.
+
+## 5. The NRO
 
 ```sh
-python tools/fase1_extraer.py path/to/NFSMW.iso -o assets/game_root
+cmake -S app -B app/out/switch -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=$PWD/tools/switch/cmake/switch-devkitA64.cmake \
+  -DREXSDK_DIR=$PWD/sdk -DNFSMW_MOTOR_BASE=ON \
+  -DBANJO_SWITCH_LTO=ON -DBANJO_SWITCH_LTO_JOBS=2 -DBANJO_PGO=use -DBANJO_PGO_DIR_IN_PLACE=$PWD/pgo \
+  -DBANJO_RENUT_RELEASE_SHADERS=ON
+cmake --build app/out/switch -j 4
 ```
 
-This extracts the disc into `assets/game_root` ("fase1_extraer" means "phase 1: extract"). Git ignores the `assets/`
-folder, so the game never ends up in the repository.
-
-Each [edition](glossary.md#edition) of the game has a different `default.xex` and needs its own build. The main
-folder, `app/`, is set up for the PAL Spanish edition; [editions.md](editions.md) explains the others.
-
-## 3. Build the graphics driver
-
-**Why:** the NRO carries its own Vulkan driver, [NVK](glossary.md#nvk), with this port's changes.
-
-Follow [mesa/README.md](../mesa/README.md): build [mesa-switch](https://github.com/danfromtico/mesa-switch) at commit
-`1a8c1a66d6f` with `mesa/mesa-switch-nfsmw.patch` applied. The result is an SDK folder. The app needs its subfolder
-`opt/devkitpro/portlibs/switch`, which contains `lib/libvulkan.a`.
-
-## 4. Build the code generator
-
-**Why:** the code generator (`rexglue`) is the program that translates the game to C++. It runs on your PC, so you
-build it with your PC's compiler, not with the Switch one.
-
-```sh
-cmake -S sdk -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-cmake --build out/host --target rexglue
-```
-
-This version has a change that makes the translated code faster: the Xbox 360 processor's registers live in normal C++
-variables, shared by the pieces of a split function (`share_registers`, see [toolchain.md](toolchain.md)).
-
-## 5. Translate the game to C++
-
-```sh
-REXGLUE=out/host/rexglue tools/codegen.sh app
-```
-
-This does three things:
-
-1. It runs the code generator with the settings in `app/nfsmw_manifest.toml`. The C++ goes to `app/generated/default`,
-   which git ignores because it is made from the game.
-2. It runs `tools/llamadas_directas.py` ("direct calls"). It turns calls between translated functions into direct C++
-   calls, so that LTO can optimize across files.
-3. It runs `tools/copia_literal.py` ("literal copy"). It writes `app/src/copias_literales/`: exact copies of five game
-   functions. The [guards](glossary.md#guard) of their native replacements compare against them (see
-   [native-renderer.md](native-renderer.md)).
-
-## 6. Build the NRO
-
-From PowerShell:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\build.ps1 -MesaSdk C:\path\to\mesa-sdk\opt\devkitpro\portlibs\switch
-```
-
-Or by hand:
-
-```sh
-cmake -S app -B app/out/sw8 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_TOOLCHAIN_FILE=tools/switch/cmake/switch-devkitA64.cmake \
-  -DREXSDK_DIR=$PWD/sdk \
-  -DREXGLUE_SWITCH_NVK_SDK=/path/to/mesa-sdk/opt/devkitpro/portlibs/switch \
-  -DNFSMW_PGO=usar -DNFSMW_BUILD_LAUNCHER=OFF
-cmake --build app/out/sw8 -j 4
-```
-
-The result is `app/out/sw8/nfsmw.nro`. Rename it to `nfsmw-nx.nro` when you copy it to the SD card (step 8).
-
-Build options, in `app/CMakeLists.txt`:
-
-| Option | Normally | What it does |
-|---|---|---|
-| `NFSMW_LTO` | ON | Optimizes the translated code and the app as a whole at the end of the build ([LTO](glossary.md#lto)). It uses 2 jobs (`-flto=2`), because more do not fit in 16 GB of RAM. |
-| `NFSMW_PGO` | empty | `usar` ("use") builds with the recorded profile in `pgo/pal_es`. `generar` ("generate") builds a special NRO that records a new profile. |
-| `NFSMW_ORDEN_FUNCIONES` | ON | Puts the functions that run most at the start of the program (list in `app/orden_funciones.ld`), which makes them faster to fetch. |
-
-The icon for the Homebrew Menu is not included. Put a 256x256 JPEG at `tools/switch/icono/nfsmw_icono.jpg`, or the
-NRO gets libnx's default icon.
-
-### The PGO profile
-
-[PGO](glossary.md#pgo) uses a record of which code runs most. `pgo/<edition>/` has the profile the released NROs were
-built with. It was recorded on the console while playing (a small test, not a full playthrough), and then translated to
-each edition with `tools/editions/pgo/traducir_perfil.py`.
-
-**Why the folder paths matter:** GCC finds each function in the profile by a fingerprint of its name. For functions
-that only exist inside one file (`static` functions, or those in anonymous namespaces), the fingerprint also includes
-the path of that file. So those functions only match if you build from the same folder paths the profile was recorded
-with. Otherwise GCC builds them without the profile: a small loss, not an error.
-
-To record a new profile:
-
-1. Configure with `-DNFSMW_PGO=generar` and build.
-2. Play. The NRO writes its counters to `sdmc:/switch/nfsmw/pgo/` every three minutes.
-3. Copy the `.gcda` files into `pgo/pal_es/`.
-4. Build again with `-DNFSMW_PGO=usar`.
-
-[toolchain.md](toolchain.md) has the details and the traps.
-
-## 7. Build the shader library
-
-The game's [shaders](glossary.md#shader) are Xbox 360 [microcode](glossary.md#microcode) inside the disc files.
-`nfsmw_shaders.nfsp` has them translated to [SPIR-V](glossary.md#spir-v) (see [shaders.md](shaders.md)). The
-installer page builds it in the browser from the disc; you only need this step to build it on your PC.
-
-```sh
-MESA=/path/to/mesa-switch shaders/nfsmw_regenerar_biblioteca_pcf.sh out/library /path/to/extracted/containers
-```
-
-The containers (the files that hold the shaders) are taken out of the disc files by
-`shaders/nfsmw_buscar_contenedores.cpp` ("find containers").
-
-## 8. Copy it to the SD card
-
-The NRO expects this layout, the same one the installer page makes:
+The result is `app/out/switch/renut.nro`. Copy it to the SD card as `nfsmw-nx.nro`, with `app/nfsmw.toml` as
+`nfsmw.toml`:
 
 ```
 sdmc:/switch/nfsmw-nx/
     nfsmw-nx.nro
     nfsmw.toml
-    nfsmw_shaders.nfsp
+    deko3d_glsl.bin
     game_root/          the files of the disc
 ```
 
-`nfsmw.toml` has the settings read at startup ([cvars](glossary.md#cvar)). The one the installer page gives players is
-`release/nfsmw.toml` in the [installer's repository](https://github.com/StevensND/nfsmw-nx-installer).
+Leave `-DBANJO_PGO=use` out to build without a profile: the NRO works the same, but slower.
 
-Start the NRO from the Homebrew Menu in [title takeover](glossary.md#title-takeover) mode (hold R while you start a
-game), or with a [forwarder](glossary.md#forwarder). Started from the album, it does not get enough memory.
+### The profile
 
-## Other editions
+[PGO](glossary.md#pgo) uses a record of which code runs most. `pgo/` has the one of the released NRO, recorded on the
+console in an 8-lap race. GCC finds a function in the profile by its name and, for the ones private to a file, also by
+the **path** of that file; and only if its code has not changed. So a build from another folder, or with the game's code
+generated again in another way, loses part of it. To record your own:
 
-Every `default.xex` is a different program, so every edition needs its own build:
+1. Configure another folder with `-DBANJO_PGO=generate` and build it.
+2. Play. The NRO writes `pgo/banjo_pgo_<N>.stream` next to itself every two minutes, at HOME and on exit.
+3. `python tools/pgo_merge.py <folder with the streams> <empty folder>`
+4. Build with `-DBANJO_PGO=use` and `-DBANJO_PGO_DIR_IN_PLACE=<that folder>`.
 
-- `tools/editions/crear_arbol.py` ("create tree") makes a copy of the app, `app_<edition>`, with all of our addresses
-  translated to that edition.
-- `tools/editions/build_edition.ps1` builds it from the same folder paths as the main one, so the PGO profile matches.
+### Pinned code
 
-[editions.md](editions.md) explains it step by step.
+The released NRO is linked twice. After the first link, `tools/switch/pin_plan.py` reads the ELF and writes in
+`tools/switch/renut_switch.ld` where each of the busiest functions goes, so that they do not compete for the same lines
+of the instruction cache; the second link uses it. The plan only fits the build it was made from: if the link stops with
+"cannot move location counter backwards", copy libnx's `switch.ld` over it and make the plan again.

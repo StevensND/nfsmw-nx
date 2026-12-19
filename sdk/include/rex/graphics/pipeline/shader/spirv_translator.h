@@ -624,7 +624,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // Gets the absolute value of the loaded operand if it's not absolute already.
   spv::Id GetAbsoluteOperand(spv::Id operand_storage, const InstructionOperand& original_operand);
   // The type of the value must be a float vector consisting of
-  // rex::bit_count(result.GetUsedResultComponents()) elements, or (to replicate
+  // rex::bit_count(result.GetUsedResultComponents) elements, or (to replicate
   // a scalar into all used components) float, or the value can be spv::NoResult
   // if there's no result to store (like constants only).
   // can_store_memexport_address is for safety, to allow only proper MADs with
@@ -638,7 +638,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs, spv::Id operand_1_abs);
   // Conditionally discard the current fragment. Changes the build point.
   void KillPixel(spv::Id condition, uint8_t memexport_eM_potentially_written_before);
-  // Return type is a rex::bit_count(result.GetUsedResultComponents())-component
+  // Return type is a rex::bit_count(result.GetUsedResultComponents)-component
   // float vector or a single float, depending on whether it's a reduction
   // instruction (check getTypeId of the result), or returns spv::NoResult if
   // nothing to store.
@@ -969,10 +969,13 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id var_main_vfetch_address_;
   // float.
   spv::Id var_main_tfetch_lod_;
+  // Exclusive end (base + size) in dwords of the last vfetch_full's buffer, for
+  // clamping out-of-bounds words to 0 in both it and its vfetch_mini - int.
+  spv::Id var_main_vfetch_bound_;
   // float3.
   spv::Id var_main_tfetch_gradients_h_;
   spv::Id var_main_tfetch_gradients_v_;
-  // float4[register_count()].
+  // float4[register_count].
   spv::Id var_main_registers_;
   // Memory export variables are created only when needed.
   // float4.

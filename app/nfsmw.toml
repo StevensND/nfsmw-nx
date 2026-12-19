@@ -1,52 +1,37 @@
-# ============================================================================
-#  NFSMW Recomp - executable configuration
-#
-#  The game reads this file at startup, from its own folder:
-#      <.exe folder>\nfsmw.toml
-#
-#  The name is not the executable's but the app's ("nfsmw"), so it works
-#  the same next to NFS_Most_Wanted.exe as next to nfsmw.exe.
-#
-#  Command-line arguments take precedence over what is here, so things
-#  can still be tried with PROBAR_RTV.bat without touching the file.
-# ============================================================================
+# NFSMW-NX settings. Change them with the game menu (L + R + Right) or here, with the game closed.
+# Every key here is a top-level key (no tables). A key that is not here has its default value.
 
+# Antialiasing: in handheld mode and docked (Off, FXAA or SMAA; msaa_level: 1 = off, 2 or 4)
+renut_aa_handheld = "SMAA"
+msaa_level_handheld = 2
+renut_aa_docked = "SMAA"
+msaa_level_docked = 1
 
-# ----------------------------------------------------------------------------
-#  EDRAM emulation path
-# ----------------------------------------------------------------------------
-#
-#  WHAT IT IS
-#  The Xbox 360 has no normal render targets: it has 10 MB of embedded
-#  memory (the EDRAM) where fixed-function hardware does blending and the
-#  depth test. There are two ways to emulate that:
-#
-#    "rtv"  host render targets, using the GPU normally. Fast.
-#    "rov"  the EDRAM is emulated by hand inside the pixel shader, with interlocks
-#           that force overlapping pixels to be processed in order. It is
-#           more accurate and much slower.
-#
-#  WHY IT IS SET EXPLICITLY
-#  Because the SDK did not choose by performance but by vendor
-#  (src/graphics/d3d12/render_target_cache.cpp):
-#
-#      path_ = vendor == kIntel ? kPixelShaderInterlock : kHostRenderTargets;
-#
-#  On Intel GPUs, ROV was forced. The reason is dated in the SDK's own
-#  comment: an Intel driver bug from April 2021 (a UHD 630) where the
-#  "always" stencil comparison did not work. And the comment next to it
-#  says "The ROV path is currently much slower generally".
-#
-#  MEASURED IN THIS PROJECT, on an Intel Iris 540, same spot, no vsync:
-#      rov (what the SDK forced)    ~10 fps
-#      rtv (this setting)           ~18 fps
-#
-#  With no visible glitches, so the 2021 bug is no longer in the driver.
-#
-#  On NVIDIA and AMD "rtv" was already the default, so setting it here
-#  changes nothing for them. All this line does is remove a decision
-#  made by graphics card brand.
-#
-#  If it ever looks wrong (ghosting, things that are not cleared, leftovers
-#  from the previous frame), try "rov" and compare.
-render_target_path_d3d12 = "rtv"
+# Log: "info" writes more, for bug reports
+log_level = "warn"
+
+# The engine's: leave these as they are
+gpu_plugin = "xenos"
+nfsmw_renderizador = "deko3d_d3d"
+readback_resolve = "fast"
+video_mode_refresh_rate = 30.0
+content_carpeta_por_nombre = true
+switch_perf_count_calls = false
+nfsmw_escenario_alcance = 100
+nfsmw_nativo_anillo_nucleo = -1
+nfsmw_switch_nvmap_mb = 32
+nfsmw_nativo_texturas_pool_slab_mb = 16
+nfsmw_io_ventana_kb = 64
+nfsmw_io_ventanas_max = 128
+nfsmw_audio_30hz_pasos_iguales = false
+nfsmw_precarga_trozos = false
+renut_lock_textures_always_checked = false
+renut_lock_whole_hash = false
+renut_fetch_lead_bytes = false
+blur_renut_texture_pool = false
+ssasr_renut_host50_always_compare = "0x2880,0x28C0,0x2C80,0x2E80,0x2F40,0x30C0,0x3100,0x3180,0x3200,0x3280"
+sasrt_deko3d_depth_resolve = false
+banjo_renut_vertex_finite = false
+banjo_renut_draw_counts = false
+dishonored_renut_zero_level_recheck = false
+dishonored_renut_vertex_readable_check = false

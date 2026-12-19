@@ -18,6 +18,7 @@
 #include <utility>
 
 #include <fmt/format.h>
+#include <rex/cvar.h>  // port 632
 #include <rex/logging.h>
 #include <toml++/toml.hpp>
 
@@ -31,11 +32,27 @@ uint64_t AchievementManager::CurrentFileTime() {
   return static_cast<uint64_t>(intervals.count()) + kEpochDelta;
 }
 
-bool AchievementManager::RegisterAchievement(AchievementInfo info) {
-  if (info.id == 0) {
-    REXSYS_WARN("Achievement store: refusing achievement with ID 0");
+// Port 632 (nier-nx 5252791e, 2026-12-08; LoLrD/nier-nx): an achievement with ID 0 is an achievement. NieR's title data
+// (XDBF) has one with ID 0, which the store refused, so it could never be unlocked or listed. The other stores (the
+// unlock file, the names file) key by the ID as given. achievements_id_zero = false: refused, as before.
+REXCVAR_DEFINE_BOOL(achievements_id_zero, true, "Kernel",
+                    "An achievement with ID 0 (NieR's first) is registered like any other (nier-nx). false: refused, "
+                    "as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace {
+bool RefuseIdZero(uint32_t id) {
+  static const bool accept = REXCVAR_GET(achievements_id_zero);
+  if (id != 0 || accept)
     return false;
-  }
+  REXSYS_WARN("Achievement store: refusing achievement with ID 0 (achievements_id_zero = false)");
+  return true;
+}
+}  // namespace
+
+bool AchievementManager::RegisterAchievement(AchievementInfo info) {
+  if (RefuseIdZero(info.id))  // port 632
+    return false;
 
   std::lock_guard lock(mutex_);
   auto existing =
@@ -59,10 +76,8 @@ void AchievementManager::ReplaceAchievements(std::vector<AchievementInfo> achiev
   std::lock_guard lock(mutex_);
   achievements_.clear();
   for (auto& achievement : achievements) {
-    if (achievement.id == 0) {
-      REXSYS_WARN("Achievement store: refusing achievement with ID 0");
+    if (RefuseIdZero(achievement.id))  // port 632
       continue;
-    }
     auto existing =
         std::find_if(achievements_.begin(), achievements_.end(),
                      [&](const AchievementInfo& current) { return current.id == achievement.id; });

@@ -16,10 +16,13 @@
 
 #include <rex/ui/vulkan/instance.h>
 
-// This SDK enables VK_EXT_extended_dynamic_state3 (NFSMW's ui_vulkan_estado_dinamico3.patch). The
+// This SDK enables VK_EXT_extended_dynamic_state3 (this fork's dynamic-state-3 patch). The
 // native renderer checks this marker to read Extensions::ext_EXT_extended_dynamic_state3 and its
 // three properties.
-#define REX_UI_VULKAN_ESTADO_DINAMICO3 1
+#define REX_UI_VULKAN_DYNAMIC_STATE3 1
+// banjo-nx (package 25): VK_EXT_pipeline_robustness and its feature (Extensions::ext_EXT_pipeline_robustness,
+// Properties::pipelineRobustness), for the native renderer's banjo_gpu_robustness_off.
+#define REX_UI_VULKAN_PIPELINE_ROBUSTNESS 1
 
 namespace rex {
 namespace ui {
@@ -184,12 +187,17 @@ class VulkanDevice {
 
     bool nullDescriptor = false;
 
-    // VK_EXT_extended_dynamic_state3 (#456). Only what the NFSMW native renderer uses (dynamic blend
+    // VK_EXT_extended_dynamic_state3 (#456). Only what the native renderer uses (dynamic blend
     // enable, blend equation and color write mask).
 
     bool extendedDynamicState3ColorBlendEnable = false;
     bool extendedDynamicState3ColorBlendEquation = false;
     bool extendedDynamicState3ColorWriteMask = false;
+
+    // VK_KHR_pipeline_executable_properties (#270), diagnostic only (vulkan_pipeline_executable_info):
+    // the driver's statistics of each compiled shader (registers, instructions, cycles).
+    bool pipelineExecutableInfo = false;
+    bool pipelineRobustness = false;  // VK_EXT_pipeline_robustness
   };
 
   // Properties of the core API and enabled extensions, and enabled features.
@@ -221,8 +229,12 @@ class VulkanDevice {
     bool ext_1_3_KHR_maintenance4 = false;  // #414
     // Has optional features not implied by this being true.
     bool ext_1_3_KHR_dynamic_rendering = false;  // #55
-    // NFSMW native renderer (dynamic blending and color write masks).
+    // Native renderer (dynamic blending and color write masks).
     bool ext_EXT_extended_dynamic_state3 = false;  // #456
+    // Native renderer (banjo_gpu_robustness_off): robustness chosen per pipeline.
+    bool ext_EXT_pipeline_robustness = false;  // #69
+    // Diagnostic: per-shader driver statistics (vulkan_pipeline_executable_info).
+    bool ext_KHR_pipeline_executable_properties = false;  // #270
   };
 
   const Extensions& extensions() const { return extensions_; }

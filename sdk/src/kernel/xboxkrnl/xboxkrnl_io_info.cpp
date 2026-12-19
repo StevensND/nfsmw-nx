@@ -12,7 +12,9 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <rex/cvar.h>
 #include <rex/filesystem/device.h>
+#include <rex/filesystem/devices/host_path_device.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
@@ -29,6 +31,16 @@
 #include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread/mutex.h>
+
+// Port 581 (upstream ReXGlue SDK v0.13.0 0eec4fa, github.com/rexglue/rexglue-sdk, BSD-3-Clause): NtSetInformationFile's
+// basic information as the console takes it.
+REXCVAR_DEFINE_BOOL(file_basic_info_exact, true, "Kernel",
+                    "Port 581 (upstream v0.13.0): NtSetInformationFile's basic information sets the times only (a file "
+                    "keeps none of the attributes it is given) and refuses the directory bit on a file, as on the "
+                    "console; its attributes are 32 bits. false: the 64-bit read set as the attributes, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DECLARE(bool, filesystem_keep_open);  // filesystem/devices/host_path_entry.cpp (culdcept-nx)
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -163,7 +175,13 @@ u32 NtQueryInformationFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> i
       // Make sure we're working with up-to-date information, just in case the
       // file size has changed via something other than NtSetInfoFile
       // (eg. seems NtWriteFile might extend the file in some cases)
-      file->entry()->update();
+      // culdcept-nx (2026-11-20, filesystem_keep_open): a read-only device's files never change, so the size from the
+      // tree is kept (the stat was three more file-system requests on the Switch).
+      if (REXCVAR_GET(filesystem_keep_open) && file->entry()->is_read_only()) {
+        rex::filesystem::NoteRestatSkipped();
+      } else {
+        file->entry()->update();
+      }
 
       auto info = info_ptr.as<X_FILE_NETWORK_OPEN_INFORMATION*>();
       info->creation_time = file->entry()->create_timestamp();
@@ -253,6 +271,17 @@ u32 NtSetInformationFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_
   switch (info_class) {
     case XFileBasicInformation: {
       auto info = info_ptr.as<X_FILE_BASIC_INFORMATION*>();
+      // Port 581 (file_basic_info_exact, upstream v0.13.0 0eec4fa): as on the console, a file keeps none of the attributes
+      // it is given, and the directory bit on a file is refused; the times are set as before. The base set the entry's
+      // attributes from the padding word (a 64-bit read), clearing a directory's bit, and failed the whole call on a
+      // read-only device.
+      static const bool basic_exact = REXCVAR_GET(file_basic_info_exact);
+      if (basic_exact && (uint32_t(info->attributes) & rex::filesystem::kFileAttributeDirectory) &&
+          !(file->entry()->attributes() & rex::filesystem::kFileAttributeDirectory)) {
+        result = X_STATUS_INVALID_PARAMETER;
+        out_length = 0;
+        break;
+      }
 
       bool basic_result = true;
       if (info->creation_time) {
@@ -267,7 +296,10 @@ u32 NtSetInformationFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_
         basic_result &= file->entry()->SetWriteTimestamp(info->last_write_time);
       }
 
-      basic_result &= file->entry()->SetAttributes(info->attributes);
+      if (!basic_exact) {  // as before: the 64-bit read
+        const uint64_t as_before = (uint64_t(uint32_t(info->attributes)) << 32) | uint32_t(info->attributes_padding);
+        basic_result &= file->entry()->SetAttributes(as_before);
+      }
       if (!basic_result) {
         result = X_STATUS_UNSUCCESSFUL;
       }

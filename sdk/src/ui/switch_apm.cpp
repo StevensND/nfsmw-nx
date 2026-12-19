@@ -1,5 +1,5 @@
 /*
- * nfsmw - console performance profile (apm).
+ * Horizon console performance profile (apm).
  *
  * Why
  *   The GPU runs at 307.2 MHz in handheld mode and it is one of the two walls of the port (the other
@@ -22,8 +22,8 @@
  *
  * The three rounds it took, and what each one taught
  *
- *   1. It applied the configuration and read the clocks on the next line. The log said "la
- *      memoria se queda en 1331.2" and the session profile recorded 1600.0 in every sample. They
+ *   1. It applied the configuration and read the clocks on the next line. The log said "the
+ *      memory stays at 1331.2" and the session profile recorded 1600.0 in every sample. They
  *      did not contradict each other: it was checked too early. apm hands the change to pcv and
  *      the clocks are applied later, so the immediate read returned the old value. The same bug
  *      left dead a fix that only lowered the EMC by hand "if it is detected that it went up": it
@@ -42,13 +42,13 @@
  *      1331.2": that is the right one, and it was missing from the list (a nonexistent 0x92220006
  *      was there instead). Now:
  *        1. the table has the real IDs, sorted with the low EMC first;
- *        2. the check is a 1.5 s poll (MemoriaQuietaDurante), not a single read;
+ *        2. the check is a 1.5 s poll (StillMemoryDuring), not a single read;
  *        3. the watchdog stays as a safety net, in case the system reimposes the EMC on a mode
  *           change or when waking from sleep.
  *
  *   It only ever lowers back to what the console had at the start: nothing is ever raised above
  *   that. And if this firmware did not have the "high GPU + unchanged RAM" pair, the GPU is left
- *   as it was rather than raising the RAM; nfsmw_switch_ram_1600 opts into that trade.
+ *   as it was rather than raising the RAM; masseffect_switch_ram_1600 opts into that trade.
  */
 
 #include "rex/ui/switch_apm.h"
@@ -62,14 +62,14 @@
 
 namespace {
 
-std::atomic<int> g_pedido{0};
-std::atomic<bool> g_hecho{false};
+std::atomic<int> g_request{0};
+std::atomic<bool> g_done{false};
 /*
  * The escape hatch. By default no configuration that raises the RAM clock is accepted, even if that
  * means staying with the low GPU clock. If the firmware turned out not to have the "high GPU +
  * unchanged RAM" pair, setting this to true takes the RAM 1600 one anyway.
  */
-std::atomic<bool> g_permitir_ram_1600{false};
+std::atomic<bool> g_allow_ram_1600{false};
 
 /*
  * Watchdog state. g_emc_original is the memory clock the console had before we touched anything, in
@@ -77,45 +77,45 @@ std::atomic<bool> g_permitir_ram_1600{false};
  * all (it does not even open clkrst).
  */
 std::atomic<u32> g_emc_original{0};
-std::atomic<int> g_tics_emc{0};
-std::atomic<int> g_correcciones_emc{0};
-std::atomic<bool> g_aviso_emc{false};
-std::atomic<bool> g_rendido_emc{false};
+std::atomic<int> g_ticks_emc{0};
+std::atomic<int> g_fixes_emc{0};
+std::atomic<bool> g_warning_emc{false};
+std::atomic<bool> g_up_given_emc{false};
 
 /*
- * How often the watchdog looks. For the first kTicsSeguidos ticks (one second each) it always looks,
+ * How often the watchdog looks. For the first kConsecutiveTicks ticks (one second each) it always looks,
  * which is when the system finishes applying the change (the profile already saw 1600 in its first
- * sample, at 8 s). From then on, one of every kTicsEspaciados, to catch late raises (mode change,
+ * sample, at 8 s). From then on, one of every kSpacedTicks, to catch late raises (mode change,
  * waking from sleep) without opening clkrst every second for the whole session.
  */
-constexpr int kTicsSeguidos = 20;
-constexpr int kTicsEspaciados = 30;
+constexpr int kConsecutiveTicks = 20;
+constexpr int kSpacedTicks = 30;
 /*
  * And a cap on corrections. Measured: eight clkrst reductions were all accepted and all reverted by
  * pcv, which reimposes the EMC of the active apm configuration. With the corrected table this should
  * never fire; if it does, the chosen configuration is not the one we thought, and insisting fixes
  * nothing. It is logged and left alone.
  */
-constexpr int kMaxCorreccionesEmc = 3;
+constexpr int kMaxFixesEmc = 3;
 
 /*
  * What is watched after requesting the configuration, before accepting anything.
  *
- * Waiting 250 ms was still not enough: the log said "la memoria se queda en 1331.2 MHz (comprobado
- * 250 ms despues)" and one second later the watchdog already found it at 1600. So the raise takes
+ * Waiting 250 ms was still not enough: the log said "the memory stays at 1331.2 MHz (checked
+ * 250 ms later)" and one second later the watchdog already found it at 1600. So the raise takes
  * between 0.25 and ~1 s. Now it polls every 150 ms for 1.5 s, and a single read that sees it moved
  * is enough to reject the configuration. It only costs that second and a half when the candidate is
  * good; when it is bad it stops as soon as it shows.
  */
-constexpr u64 kSondeoPasoNs = 150000000ULL;
-constexpr int kSondeoPasos = 10;  // 10 x 150 ms = 1,5 s
-constexpr u32 kMargenHz = 20000000u;  // 20 MHz: 1597.5 and 1331.2 are nowhere near each other
+constexpr u64 kPollStepNs = 150000000ULL;
+constexpr int kPollSteps = 10;  // 10 x 150 ms = 1,5 s
+constexpr u32 kMarginHz = 20000000u;  // 20 MHz: 1597.5 and 1331.2 are nowhere near each other
 
 /*
  * Real hardware clocks, in Hz. Returns false if clkrst is not available. It is opened and closed on
  * every call on purpose: this runs only a few times per session.
  */
-bool LeerRelojes(u32& gpu_hz, u32& emc_hz) {
+bool ReadClocks(u32& gpu_hz, u32& emc_hz) {
   gpu_hz = 0;
   emc_hz = 0;
   if (R_FAILED(clkrstInitialize())) {
@@ -141,18 +141,18 @@ bool LeerRelojes(u32& gpu_hz, u32& emc_hz) {
 }
 
 /*
- * Polls the clocks for kSondeoPasos x kSondeoPasoNs and returns true if the memory clock stayed where
+ * Polls the clocks for kPollSteps x kPollStepNs and returns true if the memory clock stayed where
  * it was the whole time. As soon as one read sees it moved, it stops and returns false, leaving the
  * last values read in gpu/emc. A single read is not enough: one read at 250 ms said the memory was
  * unchanged when it was about to go up a moment later.
  */
-bool MemoriaQuietaDurante(u32 emc0, u32& gpu, u32& emc) {
-  for (int i = 0; i < kSondeoPasos; ++i) {
-    svcSleepThread(kSondeoPasoNs);
-    if (!LeerRelojes(gpu, emc)) {
+bool StillMemoryDuring(u32 emc0, u32& gpu, u32& emc) {
+  for (int i = 0; i < kPollSteps; ++i) {
+    svcSleepThread(kPollStepNs);
+    if (!ReadClocks(gpu, emc)) {
       return false;
     }
-    if ((emc > emc0 ? emc - emc0 : emc0 - emc) > kMargenHz) {
+    if ((emc > emc0 ? emc - emc0 : emc0 - emc) > kMarginHz) {
       return false;
     }
   }
@@ -163,7 +163,7 @@ bool MemoriaQuietaDurante(u32 emc0, u32& gpu, u32& emc) {
  * Sets the memory module clock to hz. Returns whether the request was accepted (not whether the clock
  * already changed: that is checked later, which is exactly the lesson of the first attempt).
  */
-bool FijarMemoria(u32 hz) {
+bool PinMemory(u32 hz) {
   bool ok = false;
   if (R_SUCCEEDED(clkrstInitialize())) {
     ClkrstSession ses{};
@@ -176,7 +176,7 @@ bool FijarMemoria(u32 hz) {
   return ok;
 }
 
-struct Candidata {
+struct Candidate {
   int mhz;
   uint32_t config;
   int emc;  // log only: what Horizon's table says this configuration sets
@@ -184,8 +184,8 @@ struct Candidata {
 /*
  * The correct table. The first two are confirmed by a console log:
  *
- *   0x00020003  GPU 307.2  EMC 1331.2   <- "de partida: config 0x00020003 ... memoria 1331.2"
- *   0x92220007  GPU 460.8  EMC 1600     <- "PUESTA 0x92220007" and the memory ended at 1600
+ *   0x00020003  GPU 307.2  EMC 1331.2   <- "starting point: config 0x00020003 ... memory 1331.2"
+ *   0x92220007  GPU 460.8  EMC 1600     <- "SET 0x92220007" and the memory ended at 1600
  *
  * and they match Horizon's PerformanceConfiguration table exactly. The one we want is the sibling of
  * the last one, 0x92220008 = GPU 460.8 with EMC 1331.2, which is exactly the pair a commercial game
@@ -195,8 +195,8 @@ struct Candidata {
  * They are sorted by EMC: first the one that does not touch the memory. Requesting one that does not
  * exist returns an error and changes nothing, so it is enough to list them and let the check decide.
  */
-constexpr Candidata kCandidatas[] = {
-    {460, 0x92220008u, 1331},  // GPU 460,8 + EMC 1331,2: la buena
+constexpr Candidate kCandidate[] = {
+    {460, 0x92220008u, 1331},  // GPU 460.8 + EMC 1331.2: the right one
     {460, 0x92220007u, 1600},  // GPU 460.8 + EMC 1600: raises the RAM clock
     {384, 0x00020004u, 1331},  // GPU 384 + EMC 1331,2
     {384, 0x00010000u, 1600},  // GPU 384 + EMC 1600
@@ -205,69 +205,78 @@ constexpr Candidata kCandidatas[] = {
 
 }  // namespace
 
-extern "C" void RexSwitchApmPedirGpuMhz(int mhz) {
-  g_pedido.store(mhz, std::memory_order_relaxed);
+extern "C" void RexSwitchApmRequestGpuMhz(int mhz) {
+  g_request.store(mhz, std::memory_order_relaxed);
 }
 
-extern "C" void RexSwitchApmPermitirRam1600(int permitir) {
-  g_permitir_ram_1600.store(permitir != 0, std::memory_order_relaxed);
+extern "C" void RexSwitchApmAllowRam1600(int allow) {
+  g_allow_ram_1600.store(allow != 0, std::memory_order_relaxed);
 }
 
-extern "C" void RexSwitchApmAplicar(void) {
-  const int mhz = g_pedido.load(std::memory_order_relaxed);
-  if (mhz <= 0 || g_hecho.exchange(true)) {
+extern "C" void RexSwitchApmApply(void) {
+  const int mhz = g_request.load(std::memory_order_relaxed);
+  if (mhz <= 0 || g_done.exchange(true)) {
     return;
   }
 
-  ApmPerformanceMode modo = ApmPerformanceMode_Invalid;
-  if (R_FAILED(apmGetPerformanceMode(&modo))) {
-    std::fprintf(stderr, "[apm] no se pudo leer el modo de rendimiento; no se toca nada\n");
+  ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+  if (R_FAILED(apmGetPerformanceMode(&mode))) {
+    std::fprintf(stderr, "[apm] could not read the performance mode; nothing is touched\n");
     return;
   }
-  if (modo != ApmPerformanceMode_Normal) {
-    std::fprintf(stderr, "[apm] la consola esta en sobremesa (modo %d): no se pide nada\n", int(modo));
+  if (mode != ApmPerformanceMode_Normal) {
+    std::fprintf(stderr, "[apm] the console is docked (mode %d): nothing is requested\n", int(mode));
     return;
   }
 
   uint32_t config_original = 0;
-  const bool hay_original = R_SUCCEEDED(apmGetPerformanceConfiguration(modo, &config_original));
+  const bool has_original = R_SUCCEEDED(apmGetPerformanceConfiguration(mode, &config_original));
 
   u32 gpu0 = 0, emc0 = 0;
-  if (!LeerRelojes(gpu0, emc0)) {
+  if (!ReadClocks(gpu0, emc0)) {
     std::fprintf(stderr,
-                 "[apm] no se pueden leer los relojes reales (clkrst): NO se cambia nada, porque sin "
-                 "comprobar no se puede garantizar que la memoria se quede donde esta\n");
+                 "[apm] cannot read the real clocks (clkrst): NOTHING is changed, because without "
+                 "checking there is no way to guarantee the memory stays where it is\n");
     return;
   }
-  std::fprintf(stderr, "[apm] de partida: config 0x%08X, GPU %.1f MHz, memoria %.1f MHz\n",
-               hay_original ? config_original : 0u, double(gpu0) / 1e6, double(emc0) / 1e6);
+  // Port 262 (from the Cave ports, 2026-11-23): clocks that read 0 (an emulator's stubbed pcv: Ryujinx answers every
+  // GetClockRate with 0) cannot be checked either, and each candidate below would poll them for 1.5 s for nothing. In
+  // Ryujinx those ~30 clkrst sessions (not the 4.5 s: a sleep as long in their place did not) left every SDK overlay
+  // drawn later, the game menu's among them, invisible on screen. Nothing is changed.
+  if (gpu0 == 0 || emc0 == 0) {
+    std::fprintf(stderr, "[apm] the clocks read 0 (GPU %u Hz, memory %u Hz; an emulator?): NOTHING is changed\n",
+                 unsigned(gpu0), unsigned(emc0));
+    return;
+  }
+  std::fprintf(stderr, "[apm] starting point: config 0x%08X, GPU %.1f MHz, memory %.1f MHz\n",
+               has_original ? config_original : 0u, double(gpu0) / 1e6, double(emc0) / 1e6);
 
-  const u32 objetivo_gpu_hz = u32(mhz) * 1000000u;
+  const u32 goal_gpu_hz = u32(mhz) * 1000000u;
 
   /*
    * They are tried in table order (low EMC first) and the first one that raises the GPU without
    * moving the memory is accepted. The check is the 1.5 s poll, not a single read: a read at 250 ms
    * once said the memory was still at 1331.2, and one second later it was at 1600.
    */
-  for (const Candidata& c : kCandidatas) {
+  for (const Candidate& c : kCandidate) {
     if (c.mhz != mhz) {
       continue;
     }
-    if (R_FAILED(apmSetPerformanceConfiguration(modo, c.config))) {
+    if (R_FAILED(apmSetPerformanceConfiguration(mode, c.config))) {
       continue;  // that configuration does not exist on this firmware
     }
     u32 gpu1 = 0, emc1 = 0;
-    const bool quieta_de_verdad = MemoriaQuietaDurante(emc0, gpu1, emc1);
-    const bool memoria_quieta =
-        quieta_de_verdad || g_permitir_ram_1600.load(std::memory_order_relaxed);
-    const bool gpu_subio = gpu1 + kMargenHz >= objetivo_gpu_hz;
-    if (gpu_subio && memoria_quieta) {
-      if (!quieta_de_verdad) {
+    const bool still_of_truth = StillMemoryDuring(emc0, gpu1, emc1);
+    const bool still_memory =
+        still_of_truth || g_allow_ram_1600.load(std::memory_order_relaxed);
+    const bool gpu_rose = gpu1 + kMarginHz >= goal_gpu_hz;
+    if (gpu_rose && still_memory) {
+      if (!still_of_truth) {
         std::fprintf(stderr,
-                     "[apm] 0x%08X sube la memoria a %.1f MHz, pero nfsmw_switch_ram_1600 esta en "
-                     "true: se acepta y NO se vigila la memoria\n",
+                     "[apm] 0x%08X raises the memory to %.1f MHz, but masseffect_switch_ram_1600 is "
+                     "true: it is accepted and the memory is NOT watched\n",
                      c.config, double(emc1) / 1e6);
-        std::fprintf(stderr, "[apm] PUESTA 0x%08X: GPU %.1f MHz (era %.1f), memoria %.1f MHz\n",
+        std::fprintf(stderr, "[apm] SET 0x%08X: GPU %.1f MHz (was %.1f), memory %.1f MHz\n",
                      c.config, double(gpu1) / 1e6, double(gpu0) / 1e6, double(emc1) / 1e6);
         return;  // watchdog not armed: lowering it would fight what the cvar asks for
       }
@@ -277,16 +286,16 @@ extern "C" void RexSwitchApmAplicar(void) {
        */
       g_emc_original.store(emc0, std::memory_order_relaxed);
       std::fprintf(stderr,
-                   "[apm] PUESTA la configuracion 0x%08X (tabla: GPU %d, EMC %d): GPU %.1f MHz (era "
-                   "%.1f) y la memoria se queda en %.1f MHz, comprobada durante %.1f s seguidos; "
-                   "queda vigilada\n",
+                   "[apm] SET configuration 0x%08X (table: GPU %d, EMC %d): GPU %.1f MHz (was "
+                   "%.1f) and the memory stays at %.1f MHz, checked for %.1f s in a row; "
+                   "it stays watched\n",
                    c.config, c.mhz, c.emc, double(gpu1) / 1e6, double(gpu0) / 1e6,
-                   double(emc1) / 1e6, double(kSondeoPasoNs) * kSondeoPasos / 1e9);
+                   double(emc1) / 1e6, double(kPollStepNs) * kPollSteps / 1e9);
       return;
     }
-    std::fprintf(stderr, "[apm] descartada 0x%08X: GPU %.1f MHz, memoria %.1f MHz (%s)\n", c.config,
+    std::fprintf(stderr, "[apm] discarded 0x%08X: GPU %.1f MHz, memory %.1f MHz (%s)\n", c.config,
                  double(gpu1) / 1e6, double(emc1) / 1e6,
-                 !gpu_subio ? "la GPU no sube lo pedido" : "MUEVE LA MEMORIA");
+                 !gpu_rose ? "the GPU does not reach the requested clock" : "IT MOVES THE MEMORY");
   }
 
   /*
@@ -295,61 +304,70 @@ extern "C" void RexSwitchApmAplicar(void) {
    * the EMC of the active apm configuration, and clkrst cannot fight that.
    *
    * So the console is left as it was, and the log says exactly what trade is available and how to
-   * take it (nfsmw_switch_ram_1600).
+   * take it (masseffect_switch_ram_1600).
    */
-  if (hay_original && R_SUCCEEDED(apmSetPerformanceConfiguration(modo, config_original))) {
+  if (has_original && R_SUCCEEDED(apmSetPerformanceConfiguration(mode, config_original))) {
     u32 gpu2 = 0, emc2 = 0;
-    MemoriaQuietaDurante(emc0, gpu2, emc2);
+    StillMemoryDuring(emc0, gpu2, emc2);
     std::fprintf(stderr,
-                 "[apm] este firmware NO tiene ninguna configuracion de %d MHz que deje la memoria "
-                 "en %.1f MHz; se vuelve a la original 0x%08X (GPU %.1f MHz, memoria %.1f MHz).\n"
-                 "[apm] SI PREFIERES LA GPU ALTA AUNQUE LA RAM SUBA A 1600: pon "
-                 "nfsmw_switch_ram_1600 = true en nfsmw.toml\n",
+                 "[apm] this firmware has NO %d MHz configuration that leaves the memory "
+                 "at %.1f MHz; going back to the original 0x%08X (GPU %.1f MHz, memory %.1f MHz).\n"
+                 // blur-nx 1.0.2 (2026-11-26, GitHub issue #9's log): the hint named Mass Effect's own key and toml in
+                 // every port's crash report; the trade is a port's to offer (RexSwitchApmAllowRam1600).
+                 "[apm] the high GPU clock with the RAM at 1600 MHz is a port's choice to allow "
+                 "(RexSwitchApmAllowRam1600; masseffect-nx: masseffect_switch_ram_1600)\n",
                  mhz, double(emc0) / 1e6, config_original, double(gpu2) / 1e6, double(emc2) / 1e6);
   } else {
-    std::fprintf(stderr, "[apm] ninguna configuracion de %d MHz sirvio y NO se pudo restaurar la "
-                         "original: revisa los relojes en el overlay\n",
+    std::fprintf(stderr, "[apm] no %d MHz configuration worked and the original could NOT be restored: "
+                         "check the clocks in the overlay\n",
                  mhz);
   }
 }
 
-extern "C" void RexSwitchApmVigilar(void) {
+extern "C" void RexSwitchApmWatch(void) {
   const u32 emc0 = g_emc_original.load(std::memory_order_relaxed);
-  if (emc0 == 0 || g_rendido_emc.load(std::memory_order_relaxed)) {
+  if (emc0 == 0 || g_up_given_emc.load(std::memory_order_relaxed)) {
     return;  // nothing changed, or we already know this firmware does not allow it
   }
 
-  const int tic = g_tics_emc.fetch_add(1, std::memory_order_relaxed);
-  if (tic >= kTicsSeguidos && (tic % kTicsEspaciados) != 0) {
+  const int tic = g_ticks_emc.fetch_add(1, std::memory_order_relaxed);
+  if (tic >= kConsecutiveTicks && (tic % kSpacedTicks) != 0) {
     return;
   }
 
   u32 gpu = 0, emc = 0;
-  if (!LeerRelojes(gpu, emc) || emc <= emc0 + kMargenHz) {
+  if (!ReadClocks(gpu, emc) || emc <= emc0 + kMarginHz) {
     return;  // where it should be
   }
 
   /* It moved: the configuration raised it after we checked. */
-  const bool bajada = FijarMemoria(emc0);
-  const int n = g_correcciones_emc.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (!g_aviso_emc.exchange(true)) {
+  const bool drop = PinMemory(emc0);
+  const int n = g_fixes_emc.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (!g_warning_emc.exchange(true)) {
     std::fprintf(stderr,
-                 "[apm] la memoria habia subido sola a %.1f MHz (t=%d s): se baja a %.1f con clkrst "
+                 "[apm] the memory had gone up by itself to %.1f MHz (t=%d s): lowering it to %.1f with clkrst "
                  "(%s)\n",
-                 double(emc) / 1e6, tic, double(emc0) / 1e6, bajada ? "aceptado" : "RECHAZADO");
+                 double(emc) / 1e6, tic, double(emc0) / 1e6, drop ? "accepted" : "REJECTED");
   }
-  if (!bajada || n >= kMaxCorreccionesEmc) {
-    g_rendido_emc.store(true, std::memory_order_relaxed);
+  if (!drop || n >= kMaxFixesEmc) {
+    g_up_given_emc.store(true, std::memory_order_relaxed);
     std::fprintf(stderr,
-                 "[apm] se deja de insistir con la memoria tras %d intento(s): este firmware la "
-                 "reimpone. La GPU se queda en lo pedido; la RAM, en lo que mande el sistema\n",
+                 "[apm] giving up on the memory after %d attempt(s): this firmware "
+                 "reimposes it. The GPU stays at the requested clock; the RAM at whatever the system dictates\n",
                  n);
   }
 }
 
 #else   // !REX_PLATFORM_SWITCH
-extern "C" void RexSwitchApmPedirGpuMhz(int) {}
-extern "C" void RexSwitchApmPermitirRam1600(int) {}
-extern "C" void RexSwitchApmAplicar(void) {}
-extern "C" void RexSwitchApmVigilar(void) {}
+extern "C" void RexSwitchApmRequestGpuMhz(int) {}
+extern "C" void RexSwitchApmAllowRam1600(int) {}
+extern "C" void RexSwitchApmApply(void) {}
+extern "C" void RexSwitchApmWatch(void) {}
 #endif  // REX_PLATFORM_SWITCH
+
+
+extern "C" void RexSwitchApmCpuBoost(int mode) {
+  if (mode <= 0) return;
+  const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode(mode));
+  std::fprintf(stderr, "[apm] appletSetCpuBoostMode(%d) -> 0x%X\n", mode, unsigned(rc));
+}

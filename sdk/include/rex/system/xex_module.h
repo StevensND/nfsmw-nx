@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <functional>  // port 622: ImageConverter
 #include <string>
 #include <vector>
 
@@ -158,6 +159,14 @@ class XexModule : public Module {
   uint32_t GetProcAddress(const std::string_view name) const;
 
   int ApplyPatch(XexModule* module);
+  // Port 622 (f3-nx v1.0.2, YottaImoto/F3NX 5c276b60): another build's XEX header and image in place of the loaded ones,
+  // between Load() and LoadContinue() (as ApplyPatch does with a title update). `convert` makes the new raw image
+  // (new_size bytes, from the new header's page descriptors) from the loaded one in host memory; only when it succeeds
+  // are the header and the image replaced. False, nothing changed: not loaded, already continued, a header that is not an
+  // XEX2 header of its own size, or the conversion failed.
+  using ImageConverter = std::function<bool(const uint8_t* old_image, uint32_t old_size, uint8_t* new_image,
+                                            uint32_t new_size)>;
+  bool ReplaceHeaderAndImage(const uint8_t* header, size_t header_size, const ImageConverter& convert);
   bool Load(const std::string_view name, const std::string_view path, const void* xex_addr,
             size_t xex_length);
   bool LoadContinue();

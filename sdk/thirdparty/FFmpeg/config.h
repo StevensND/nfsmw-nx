@@ -11,6 +11,7 @@
 #include "config_macos_x86_64.h"
 #endif
 #elif defined(__SWITCH__)
+/* Nintendo Switch (devkitA64 + libnx), as in nfsmw-nx. */
 #include "config_switch_aarch64.h"
 #elif defined(__gnu_linux__)
 #if defined(__aarch64__)
@@ -30,5 +31,7 @@
 #error "no config"
 #endif
 
-/* NFSMW: components of the cutscene WMV3 decoder. */
-#include "config_nfsmw_wmv3.h"
+/* renut-ultimate (2026-11-23, Katamari's movies: app/src/cpu/katamari_wmv_ffmpeg.cpp): the fork addition's WMV3 /
+   VC-1 decoders (config_masseffect_wmv3.h), whose sources sdk/thirdparty/CMakeLists.txt always compiled; culdcept-nx,
+   banjo-nx, vivapinata-nx and nights-nx include it here the same way. */
+#include "config_masseffect_wmv3.h"

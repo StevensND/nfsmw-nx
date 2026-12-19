@@ -23,19 +23,30 @@ class HostPathEntry;
 /*
  * How much SD work the path lookup saves.
  *
- * misses_en_seco  = times a missing path was resolved using only the in-memory tree (before, each of
+ * misses_in_dry  = times a missing path was resolved using only the in-memory tree (before, each of
  *                   these was a stat plus a full enumeration of the parent directory: ~32 ms).
- * stats_en_sd     = stats of the exact name that did reach the disk.
- * barridos_en_sd  = full enumerations of a directory (the expensive part: one stat per entry).
- * entradas_en_arbol = files and folders Initialize left loaded in memory.
+ * stats_in_sd     = stats of the exact name that did reach the disk.
+ * swept_in_sd  = full enumerations of a directory (the expensive part: one stat per entry).
+ * inputs_in_tree = files and folders Initialize left loaded in memory.
  */
-struct EstadisticasRutas {
-  uint64_t misses_en_seco = 0;
-  uint64_t stats_en_sd = 0;
-  uint64_t barridos_en_sd = 0;
-  uint64_t entradas_en_arbol = 0;
+struct StatsPaths {
+  uint64_t misses_in_dry = 0;
+  uint64_t stats_in_sd = 0;
+  uint64_t swept_in_sd = 0;
+  uint64_t inputs_in_tree = 0;
 };
-EstadisticasRutas LeerEstadisticasRutas();
+StatsPaths ReadStatsPaths();
+
+// culdcept-nx (2026-11-20): the read-only handles kept open (HostPathEntry::Park, filesystem_keep_open).
+struct StatsKeepOpen {
+  uint64_t reused = 0;          // opens served by a parked handle (no file-system request)
+  uint64_t parked = 0;          // closes that parked their handle instead of closing it
+  uint64_t evicted = 0;         // parked handles closed to stay within filesystem_keep_open_max
+  uint64_t live = 0;            // parked now
+  uint64_t restats_skipped = 0; // size queries answered from the tree on a read-only device
+};
+StatsKeepOpen ReadStatsKeepOpen();
+void NoteRestatSkipped();
 
 class HostPathDevice : public Device {
  public:
@@ -54,6 +65,10 @@ class HostPathDevice : public Device {
   // and read-only devices leave it off (see a5c3a963 ghost-file fix).
   bool allow_share_delete() const { return allow_share_delete_; }
   const std::filesystem::path& host_path() const { return host_path_; }
+  // Port 542 (wwe2k14-nx v1.0.1, its 0906b13f; hardened): a writable device whose contents never change in practice
+  // (a DLC package) may still use the on-disk index, at this path (call before Initialize). The validation pass (every
+  // directory listed again, name/type/size) throws a stale index away, as for the game tree. An empty path = none.
+  void UseIndexAt(const std::filesystem::path& path) { index_override_ = path; }
 
   const std::string& name() const override { return name_; }
   uint32_t attributes() const override { return 0; }
@@ -67,11 +82,18 @@ class HostPathDevice : public Device {
  private:
   void PopulateEntry(HostPathEntry* parent_entry);
 
+  // On-disk index of the tree (backlog U2, host_path_index.cpp). Read-only devices only.
+  bool ActiveIndex() const;
+  std::filesystem::path PathIndex() const;
+  bool LoadIndex(HostPathEntry* root, uint64_t* inputs, std::string* report);
+  bool SaveIndex(HostPathEntry* root, uint64_t inputs, std::string* reason);
+
   std::string name_;
   std::filesystem::path host_path_;
   std::unique_ptr<Entry> root_entry_;
   bool read_only_;
   bool allow_share_delete_;
+  std::filesystem::path index_override_;  // port 542
 };
 
 }  // namespace rex::filesystem

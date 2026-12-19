@@ -20,6 +20,11 @@ namespace rex::thread {
 
 thread_local Fiber* Fiber::tls_current_ = nullptr;
 
+// Port 526 (lp3-nx): fiber.h, out of line on Windows.
+Fiber* Fiber::Current() {
+  return tls_current_;
+}
+
 Fiber* Fiber::ConvertCurrentThread() {
   auto* f = new Fiber();
   f->handle_ = ::ConvertThreadToFiber(nullptr);

@@ -40,7 +40,7 @@ void AndroidInitialize();
 void AndroidShutdown();
 #endif
 
-// This is more like an Event with self-reset when returning from Wait()
+// This is more like an Event with self-reset when returning from Wait
 class Fence {
  public:
   Fence() : signal_state_(0) {}
@@ -202,6 +202,11 @@ class WaitHandle {
   // This value is platform specific.
   virtual void* native_handle() const = 0;
 
+  // banjo-nx (2026-10-19, CPU proposal 21): the POSIX wait object behind this handle (threading_posix.cpp's
+  // PosixWaitHandle, a sibling base), so a wait finds it with one virtual call instead of a dynamic_cast (on the
+  // Switch's libstdc++ a walk of the class hierarchy comparing type names with strcmp). nullptr elsewhere.
+  virtual void* posix_wait_handle() { return nullptr; }
+
  protected:
   WaitHandle() = default;
 };
@@ -209,7 +214,7 @@ class WaitHandle {
 // Waits until the wait handle is in the signaled state, an alert triggers and
 // a user callback is queued to the thread, or the timeout interval elapses.
 // If timeout is zero the call will return immediately instead of waiting and
-// if the timeout is max() the wait will not time out.
+// if the timeout is max the wait will not time out.
 WaitResult Wait(WaitHandle* wait_handle, bool is_alertable,
                 std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
@@ -217,7 +222,7 @@ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable,
 // Waits until the wait handle is in the signaled state, an alert triggers and
 // a user callback is queued to the thread, or the timeout interval elapses.
 // If timeout is zero the call will return immediately instead of waiting and
-// if the timeout is max() the wait will not time out.
+// if the timeout is max the wait will not time out.
 WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_handle_to_wait_on,
                          bool is_alertable,
                          std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
@@ -229,7 +234,7 @@ std::pair<WaitResult, size_t> WaitMultiple(
 // Waits until all of the specified objects are in the signaled state, a
 // user callback is queued to the thread, or the time-out interval elapses.
 // If timeout is zero the call will return immediately instead of waiting and
-// if the timeout is max() the wait will not time out.
+// if the timeout is max the wait will not time out.
 inline WaitResult WaitAll(WaitHandle* wait_handles[], size_t wait_handle_count, bool is_alertable,
                           std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) {
   return WaitMultiple(wait_handles, wait_handle_count, true, is_alertable, timeout).first;
@@ -242,7 +247,7 @@ inline WaitResult WaitAll(std::vector<WaitHandle*> wait_handles, bool is_alertab
 // Waits until any of the specified objects are in the signaled state, a
 // user callback is queued to the thread, or the time-out interval elapses.
 // If timeout is zero the call will return immediately instead of waiting and
-// if the timeout is max() the wait will not time out.
+// if the timeout is max the wait will not time out.
 // The second argument of the return tuple indicates which wait handle caused
 // the wait to be satisfied or abandoned.
 inline std::pair<WaitResult, size_t> WaitAny(
@@ -261,7 +266,7 @@ inline std::pair<WaitResult, size_t> WaitAny(
 class Event : public WaitHandle {
  public:
   // Creates a manual-reset event object, which requires the use of the
-  // Reset() function to set the event state to nonsignaled.
+  // Reset function to set the event state to nonsignaled.
   // If initial_state is true the event will start in the signaled state.
   static std::unique_ptr<Event> CreateManualResetEvent(bool initial_state);
 
@@ -271,7 +276,7 @@ class Event : public WaitHandle {
   static std::unique_ptr<Event> CreateAutoResetEvent(bool initial_state);
 
   // Sets the specified event object to the signaled state.
-  // If this is a manual reset event the event stays signaled until Reset() is
+  // If this is a manual reset event the event stays signaled until Reset is
   // called. If this is an auto reset event until exactly one wait is satisfied.
   virtual void Set() = 0;
 
@@ -283,19 +288,29 @@ class Event : public WaitHandle {
   // the nonsignaled state after releasing the appropriate number of waiting
   // threads.
   virtual void Pulse() = 0;
+
+  // tekken6-nx (2026-11-21, thread_pulse_latch_names): a pulse that finds nobody waiting is remembered (a counter)
+  // and taken by the next wait on the event, which returns at once. `hook` (may be null) is called outside the
+  // event's lock with kind 0 (a pulse was latched) or 1 (a wait consumed one) and that kind's running total.
+  // The ultimate rebase: on the Switch's address-wait events with thread_event_pulse_exact (PulseExact).
+  using PulseLatchHook = void (*)(const char* name, int kind, uint64_t total);
+  virtual void EnablePulseLatch(const char* name, PulseLatchHook hook) {}
 };
 
 // Models a Win32-like semaphore object.
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682438(v=vs.85).aspx
 class Semaphore : public WaitHandle {
  public:
+  // Game-code batch 4, idea 255: the count's word when waits and releases may change it without the mutex (Switch with
+  // thread_semaphore_fast), else null.
+  virtual class SemaphoreWord* fast_word() { return nullptr; }
   // Creates a new semaphore object.
   // The initial_count must be greater than or equal to zero and less than or
   // equal to maximum_count. The state of a semaphore is signaled when its count
   // is greater than zero and nonsignaled when it is zero. The count is
   // decreased by one whenever a wait function releases a thread that was
   // waiting for the semaphore. The count is increased  by a specified amount by
-  // calling the Release() function.
+  // calling the Release function.
   static std::unique_ptr<Semaphore> Create(int initial_count, int maximum_count);
 
   // Increases the count of the specified semaphore object by a specified
@@ -330,8 +345,8 @@ class Timer : public WaitHandle {
   using WClock_ = rex::chrono::WinSystemClock;
   using GClock_ = std::chrono::steady_clock;  // generic
 
-  // Creates a timer whose state remains signaled until SetOnce() or
-  // SetRepeating() is called to establish a new due time.
+  // Creates a timer whose state remains signaled until SetOnce or
+  // SetRepeating is called to establish a new due time.
   static std::unique_ptr<Timer> CreateManualResetTimer();
 
   // Creates a timer whose state remains signaled until a thread completes a

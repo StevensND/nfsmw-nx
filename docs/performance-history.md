@@ -30,7 +30,7 @@ are used. The game logic, the menus and the audio worked, but a race ran at 1-3 
 
 Emulating every draw (every drawing command sent to the GPU) cost far more CPU than three 1 GHz cores can give. So the
 decision was to replace the GPU emulation with a native renderer, instead of optimising it (see
-[native-renderer.md](native-renderer.md)).
+[native-renderer.md](1.0/native-renderer.md)).
 
 ## 2. The native renderer
 
@@ -64,11 +64,11 @@ The goal was 30 FPS at stock clocks, keeping the look of the Xbox 360 version. T
   is drawn once.
 - **Shader constants through a dynamic uniform buffer.** Shader constants are the values the game gives its
   [shaders](glossary.md#shader); a dynamic uniform buffer is a Vulkan buffer that holds the constants of each draw.
-  Also, the **inverse texture size** is computed once instead of with 160 size queries (see [shaders.md](shaders.md)).
+  Also, the **inverse texture size** is computed once instead of with 160 size queries (see [shaders.md](1.0/shaders.md)).
 - **Resolves without copies.** A [resolve](glossary.md#resolve) is the Xbox 360's copy of a finished image out of
   EDRAM. Swapping images instead of copying [render targets](glossary.md#render-target) saved 2.36 ms.
 - **[ZCULL](glossary.md#zcull)** enabled in NVK, so the GPU skips hidden pixels before shading them: about 2 ms of the
-  scene (see [mesa.md](mesa.md)).
+  scene (see [mesa.md](1.0/mesa.md)).
 - **Shadow maps** (images of the scene seen from the light, used to draw the shadows):
   - a cheaper 3x3 PCF, the filter that softens shadow edges (when the nine samples of the filter land on one texel,
     they collapse to one);
@@ -100,7 +100,7 @@ What is shown follows the screen's refresh: a 34 ms frame is shown for 50 ms. Th
 
 With the GPU work under 33 ms, two CPU threads limited the frame: the [ring thread](glossary.md#ring-thread), which
 records the Vulkan commands, and the game's main thread. The next weeks went to the CPU cost of each draw in the ring
-thread (the full list is in [native-renderer.md](native-renderer.md)):
+thread (the full list is in [native-renderer.md](1.0/native-renderer.md)):
 
 - caches for the shaders that the game loads straight from the command list ("immediate loads");
 - uploads without duplicates: data that is already on the GPU is not copied again;
@@ -119,7 +119,7 @@ was now the CPU: the three cores were at 90, 99 and 93 %.
 ## 6. The build
 
 The recompiled code is about 144 MB of C++. Compiling it for the target (the Switch) instead of for the PC paid off
-in three steps (see [toolchain.md](toolchain.md)):
+in three steps (see [toolchain.md](1.0/toolchain.md)):
 
 - **Direct calls** between recompiled functions, which let the compiler see and inline across them.
 - **[LTO](glossary.md#lto)** (optimising the whole program at once, when it is linked) over the recompiled code and
@@ -136,7 +136,7 @@ what to draw: materials, effect parameters, visibility, matrices). The recompile
 code would. So the hottest of those functions were rewritten in C++ as
 [native replacements](glossary.md#native-replacement). Each one is behind a [guard](glossary.md#guard): it runs both
 versions and compares them before trusting the native one, and keeps checking afterwards (see
-[native-renderer.md](native-renderer.md)). The functions:
+[native-renderer.md](1.0/native-renderer.md)). The functions:
 
 - material parameters (about 2-4 % of the game thread) and effect parameters (about 5 %);
 - object visibility (82,000 calls per second);
@@ -149,11 +149,27 @@ from about 24 to 7 in the test race (-70 %).
 ## 8. Where it stands
 
 The work after that brought the GPU time per frame down to about 23 ms, and cut the cost of each draw inside NVK (see
-[mesa.md](mesa.md)). From there on, the ring thread sets the pace, and every millisecond of GPU saved is worth about
+[mesa.md](1.0/mesa.md)). From there on, the ring thread sets the pace, and every millisecond of GPU saved is worth about
 half a frame per second.
 
 The released build averages 32 to 35 FPS in races, depending on the area. The heaviest place measured is the exit of
 Heritage Heights, with about 3,000 draws per frame: it runs at 21-22 FPS for its first 20 seconds or so.
+
+## 9. Version 2.0.0: a renderer at Direct3D level
+
+The limit of version 1.0.0 was the ring thread: the game's Direct3D wrote a command list, and the port read it back to
+work out what each draw was. Version 2.0.0 takes out both steps. It is built on
+[renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base), whose renderer takes the place of
+the game's Direct3D functions and draws with deko3d (see [renderer.md](renderer.md)). What else made a difference:
+
+- a profile recorded again with the new renderer: with the old one the render thread was some 40 % slower;
+- the busiest functions pinned to fixed places, so that each build does not depend on how the linker happens to lay
+  them out in the instruction cache;
+- the exposure read without waiting for the GPU, and a short active wait in place of a sleep where the game's thread
+  waits for the one that prepares the next frame;
+- the port's own music thread moved to the fourth core: it was the cause of the hitches on the starting grid.
+
+Races run at the Xbox 360's 30 FPS, also at the places that were the slowest in version 1.0.0.
 
 ## Lessons
 

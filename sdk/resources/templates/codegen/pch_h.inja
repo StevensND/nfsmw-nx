@@ -20,7 +20,9 @@
 #define REX_IMAGE_BASE {{ image_base }}ull
 #define REX_IMAGE_SIZE {{ image_size }}ull
 #define REX_CODE_BASE {{ code_base }}ull
-#define REX_CODE_SIZE {{ code_size }}ull
+{% if function_table_moved %}// street12-nx: this module's dispatch table, moved off its image end (it would run into another module's image).
+#define REX_FUNCTION_TABLE_BASE {{ function_table_base }}ull
+{% endif %}#define REX_CODE_SIZE {{ code_size }}ull
 #define REX_THUNK_RESERVE_SIZE {{ thunk_reserve_size }}ull
 
 #define REXCRT_HEAP {% if rexcrt_heap %}1{% else %}0{% endif %}
@@ -36,6 +38,11 @@
 #include <rex/perf/counter.h>
 #include <rex/thread/mutex.h>
 #include <rex/system/mmio_handler.h>
+// ssasr-nx (2026-11-27): the title's mid-asm hook functions (its config's [[midasm_hook]] entries), when it has a
+// header of them on the generated code's include path.
+#if __has_include("title_midasm_hooks.h")
+#include "title_midasm_hooks.h"
+#endif
 
 #include <atomic>
 #include <cassert>
@@ -141,6 +148,10 @@ extern PPCFuncMapping PPCFuncMappings[];
 #endif
 
 #define REX_RAW_ADDR(x) (base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))
+// dcbt / dcbtst with the generator's dcbt_prefetch option: the host's prefetch of the same address.
+#ifndef REX_PREFETCH
+#define REX_PREFETCH(x, write) __builtin_prefetch((const void*)REX_RAW_ADDR(x), (write))
+#endif
 
 #define REX_LOAD_U8(x) (*(volatile u8*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
 #define REX_LOAD_U16(x) __builtin_bswap16(*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
@@ -153,6 +164,54 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_STORE_U16(x, y) (*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap16(y))
 #define REX_STORE_U32(x, y) (*(volatile u32*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap32(y))
 #define REX_STORE_U64(x, y) (*(volatile u64*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap64(y))
+
+// Mass Effect diet (codegen option dform_disp_split): D-form accesses pass the register and the signed
+// displacement apart, so the address is base + zext(reg) + disp (one add shared by neighbouring accesses, the
+// displacement folded into the load/store) instead of (u32)(reg + disp). It differs only when reg + disp crosses
+// 2^32, i.e. for a guest access to 0xFFFFxxxx+ or a negative offset from a near-null pointer, which is a guest
+// fault anyway. Platforms with a physical-window offset keep the old form.
+#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
+#define REX_LOAD_D_U8(r, d) REX_LOAD_U8((u32)(r) + (d))
+#define REX_LOAD_D_U16(r, d) REX_LOAD_U16((u32)(r) + (d))
+#define REX_LOAD_D_U32(r, d) REX_LOAD_U32((u32)(r) + (d))
+#define REX_LOAD_D_U64(r, d) REX_LOAD_U64((u32)(r) + (d))
+#define REX_STORE_D_U8(r, d, y) REX_STORE_U8((u32)(r) + (d), y)
+#define REX_STORE_D_U16(r, d, y) REX_STORE_U16((u32)(r) + (d), y)
+#define REX_STORE_D_U32(r, d, y) REX_STORE_U32((u32)(r) + (d), y)
+#define REX_STORE_D_U64(r, d, y) REX_STORE_U64((u32)(r) + (d), y)
+#else
+// renut-ultimate port 891 (ncaa14-nx, 2026-12-08; its finding 16): a NEGATIVE displacement wraps at 32 bits, as the 360
+// and the other branch above do: NCAA's sub_8247E128 loads -4(r9) from r9 near 0 (an array's last entry, read before
+// its count is tested): the 360 reads guest 0xFFFFFFFC (the 0xE0000000 view's last page, which wraps to physical page
+// 0: memory_switch.cpp, port 892), the split form read the 4 bytes below the guest window, a fault on the console too.
+// d is a literal in every use, so the choice is made at compile time; a positive displacement keeps the split form
+// (one add shared by neighbours, the displacement in the instruction). Costs one 32-bit add per access with a negative
+// displacement. Defining REX_NEG_DISP_SPLIT (compile definition of the port) gives the old split form for every sign.
+// renut-ultimate port 904 (2026-12-17): a
+// positive displacement's address is made as base + r once, a pointer an empty asm hands back unchanged, plus d. The asm
+// keeps GCC from folding d into the index (base + (r + d)), so every access off one register shares the one add and
+// carries d as its load's or store's immediate. The same address as before. devkitA64 on a guest body: the old split
+// form 62 instructions, 891's 63, this with 891's negative wrap 62 (without it 53). Console (Beautiful Katamari, ABBA
+// against 891's form): main -1.2 %, job pool -0.8 %, render +1.5 %, all threads the same. REX_ADDR_SHARED_OFF
+// (compile definition of the port): 891's form.
+#if defined(REX_NEG_DISP_SPLIT)
+#define REX_ADDR_D(r, d) (base + (uint64_t)(u32)(r) + (int64_t)(d))
+#elif defined(REX_ADDR_SHARED_OFF)
+#define REX_ADDR_D(r, d) ((int64_t)(d) < 0 ? base + (uint64_t)(u32)((u32)(r) + (u32)(int32_t)(d)) \
+                                           : base + (uint64_t)(u32)(r) + (int64_t)(d))
+#else
+#define REX_ADDR_D(r, d) ((int64_t)(d) < 0 ? base + (uint64_t)(u32)((u32)(r) + (u32)(int32_t)(d)) \
+    : ({ auto rex_p_ = base + (uint64_t)(u32)(r); __asm__("" : "+r"(rex_p_)); rex_p_ + (int64_t)(d); }))
+#endif
+#define REX_LOAD_D_U8(r, d) (*(volatile u8*)REX_ADDR_D(r, d))
+#define REX_LOAD_D_U16(r, d) __builtin_bswap16(*(volatile u16*)REX_ADDR_D(r, d))
+#define REX_LOAD_D_U32(r, d) __builtin_bswap32(*(volatile u32*)REX_ADDR_D(r, d))
+#define REX_LOAD_D_U64(r, d) __builtin_bswap64(*(volatile u64*)REX_ADDR_D(r, d))
+#define REX_STORE_D_U8(r, d, y) (*(volatile u8*)REX_ADDR_D(r, d) = (y))
+#define REX_STORE_D_U16(r, d, y) (*(volatile u16*)REX_ADDR_D(r, d) = __builtin_bswap16(y))
+#define REX_STORE_D_U32(r, d, y) (*(volatile u32*)REX_ADDR_D(r, d) = __builtin_bswap32(y))
+#define REX_STORE_D_U64(r, d, y) (*(volatile u64*)REX_ADDR_D(r, d) = __builtin_bswap64(y))
+#endif
 
 #define REX_MEMORY_SIZE 0x100000000ull
 
@@ -255,7 +314,12 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_CALL_FUNC(x) x(ctx, base)
 
 {% include "codegen/_indirect_call.inja" %}
-
+{% if function_table_moved %}// port 690: this module's table was moved off its image end; the lookup reads it from REX_FUNCTION_TABLE_BASE.
+// (Only emitted when moved, so a project whose tables fit gets the same pch bytes as before.)
+#undef REX_LOOKUP_FUNC
+#define REX_LOOKUP_FUNC(x, y) \
+  (*(PPCFunc**)(x + REX_FUNCTION_TABLE_BASE + (u64(u32(y) - REX_CODE_BASE) * 2)))
+{% endif %}
 //=============================================================================
 // Flush Mode
 //=============================================================================
@@ -270,24 +334,66 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_UNIMPLEMENTED(addr, opcode) \
   throw std::runtime_error("Unimplemented PPC instruction: " opcode)
 
-#define REX_QUERY_TIMEBASE() rex::chrono::Clock::QueryGuestTickCount()
+#include <rex/chrono/guest_clock.h>
+#define REX_QUERY_TIMEBASE() rex::chrono::ReadGuestClock()  // game-code idea 169: inline
 
 //=============================================================================
 // Setjmp/Longjmp
 //=============================================================================
 
-inline std::unordered_map<u32, jmp_buf>& get_jmp_buf_map() {
-  static thread_local std::unordered_map<u32, jmp_buf> map;
+// Port 671 (prototype-nx, 2026-11-28; exact): the host's setjmp brings back the host frame only. The guest registers
+// live in ctx, so after a longjmp r1, r2, r13-r31, f14-f31, the v-registers and cr kept the values of the deepest frame
+// (a port's boot: r1 on another stack, r30 / r31 = BEBEBEBE, then a call to 0x00000000). The guest's own setjmp saves
+// them in its buffer, so the context is kept with the host's jmp_buf here and put back when setjmp returns from a
+// longjmp (the volatile registers are free to differ then, as on the Xbox 360). Compile with REX_SETJMP_CTX_ON for
+// this form (without it: the host's setjmp alone, as before; the context is not copied).
+// Independent audit (2026-12-10): OFF by default here. This base's generated setjmp already copies ctx into the
+// function's `env` before ppc_setjmp and writes `ctx = env` on its second return (builders/context.cpp, with the locals'
+// markers), so the registers do come back; this second copy (about 3 KB each time, and a context kept in the thread's map
+// for every distinct jmp_buf address, never freed) is overwritten by that `ctx = env` at once. It stays as an opt-in
+// (-DREX_SETJMP_CTX_ON) for a path that reaches ppc_setjmp without the generator's env copy.
+#if !defined(REX_SETJMP_CTX_ON)
+struct GuestJmpBuf {
+  jmp_buf host;
+};
+#else
+struct GuestJmpBuf {
+  jmp_buf host;
+  PPCContext saved;  // (not `ctx`: a macro in the generated code, rex/ppc/fixed_ctx_on.h)
+};
+#endif
+
+inline std::unordered_map<u32, GuestJmpBuf>& get_jmp_buf_map() {
+  static thread_local std::unordered_map<u32, GuestJmpBuf> map;
   return map;
 }
 
-#define ppc_setjmp(guest_buf_addr) (setjmp(::get_jmp_buf_map()[(guest_buf_addr)]))
+#if !defined(REX_SETJMP_CTX_ON)
+#define ppc_setjmp(guest_buf_addr) (setjmp(::get_jmp_buf_map()[(guest_buf_addr)].host))
+#else
+#define ppc_setjmp(guest_buf_addr)\
+  ({\
+    GuestJmpBuf& rex_jmp_entry_ = ::get_jmp_buf_map()[(guest_buf_addr)];\
+    rex_jmp_entry_.saved = ctx;\
+    const int rex_jmp_result_ = setjmp(rex_jmp_entry_.host);\
+    if (rex_jmp_result_ != 0) ctx = rex_jmp_entry_.saved;\
+    rex_jmp_result_;\
+  })
+#endif
+
+// kanelynch-nx (2026-12-04): a port's hook of every longjmp. A game that switches stacks with setjmp/longjmp (Kane &
+// Lynch's Glacier coroutines copy their guest stack out and back in, then longjmp into the copy) runs those stacks on
+// host fibers: the hook may switch host fibers and change the target, and the longjmp below then runs on the fiber that
+// is current (src/kanelynch_coroutines.cpp). Null (every other game): as before.
+using ppc_longjmp_hook_t = void (*)(u32& guest_buf_addr, int& val);
+inline ppc_longjmp_hook_t g_ppc_longjmp_hook = nullptr;
 
 [[noreturn]] inline void ppc_longjmp(u32 guest_buf_addr, int val) {
+  if (g_ppc_longjmp_hook) g_ppc_longjmp_hook(guest_buf_addr, val);
   auto& map = get_jmp_buf_map();
   auto it = map.find(guest_buf_addr);
   if (it != map.end()) {
-    longjmp(it->second, val);
+    longjmp(it->second.host, val);
   }
   std::abort();
 }
@@ -320,6 +426,16 @@ inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
 // Interrupt Locks
 //=============================================================================
 
+// Port 471 (2026-12-01; the idea from VasilkovND's ds2-nx, its PORTING.md 5.1 and ds2_cpu.cpp, measured on the console:
+// Dead Space 2's main thread from ~76 % to ~97 % useful work; timeshift-nx found the same lock under its dlmalloc): with
+// skip_msr off, the code generator brackets the guest's "interrupts off" regions (mtmsrd r13 ... mtmsrd rX, around its
+// lwarx / stwcx. sequences) with these. They were one process-wide recursive mutex, so every thread's atomic sequence
+// waited for every other's, and a holder the host preempted stalled them all. On the 360 mtmsrd turns off interrupts
+// on its own hardware thread only and excludes no other thread, and the sequences inside are host compare-and-swaps
+// already, so the state is now the thread's own: a depth of entered regions, which mfmsr reads back (EE 0x8000 while
+// none). -DREX_MSR_GLOBAL_LOCK: the process-wide mutex, as before. Ports with skip_msr on (every Switch port of this
+// base) emit none of these.
+#if defined(REX_MSR_GLOBAL_LOCK)
 inline std::atomic<i32>& ppc_global_lock_count_() {
   static std::atomic<i32> count{0};
   return count;
@@ -343,3 +459,22 @@ inline std::atomic<i32>& ppc_global_lock_count_() {
     assert(old_count_ >= 1 && "LeaveGlobalLock called without matching EnterGlobalLock"); \
     rex::thread::global_critical_region::mutex().unlock();                                \
   } while (0)
+#else
+inline i32& ppc_msr_off_depth_() {
+  thread_local i32 depth = 0;
+  return depth;
+}
+
+#define REX_CHECK_GLOBAL_LOCK() (ppc_msr_off_depth_() > 0 ? u64(0) : u64(0x8000))
+
+#define REX_ENTER_GLOBAL_LOCK() \
+  do {                          \
+    ++ppc_msr_off_depth_();     \
+  } while (0)
+
+#define REX_LEAVE_GLOBAL_LOCK()   \
+  do {                            \
+    if (ppc_msr_off_depth_() > 0) \
+      --ppc_msr_off_depth_();     \
+  } while (0)
+#endif  // REX_MSR_GLOBAL_LOCK

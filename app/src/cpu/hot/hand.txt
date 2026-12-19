@@ -1,0 +1,5 @@
+# nfsmw-nx (2026-12-01, the rebase on the ultimate base): guest functions with a HAND-WRITTEN native
+# (app/src/cpu/hot/banjo_hand_natives.h, namespace banjo::hand::n_<id>). Beautiful Katamari's were taken out; this
+# game's natives are grafted only where the machine copies do not already cover them (the rebase plan's step 7).
+#
+#   <address or generated name> [id=<namespace suffix>] [exact=<registers>]

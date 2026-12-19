@@ -12,9 +12,13 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cstring>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/audio/audio_system.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/kernel/xboxkrnl/private.h>
@@ -195,17 +199,36 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
   return 0;
 }
 
-u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_DATA> loop_data) {
-  XMA_CONTEXT_DATA context(context_ptr);
+// Port 463 (2026-12-01, from rr6-nx 2026-11-02): the caller passes an XMA_LOOP_DATA (12 big-endian bytes), not a
+// context: read as a context the fields came from the wrong bytes (Ridge Racer 6 asks for a loop count of 255 and got 0,
+// so its looping music stopped after one pass). From Ridge Racer 6 Recomp's src/xma_loop_fix.cpp, by Sirhalo23 (BSD
+// 3-Clause, THIRD_PARTY_NOTICES.md): only the loop fields are written, each 32-bit word with one atomic update, so the
+// decoder's own changes to the same words (buffer valid flags, read offsets) made at that moment are not undone. Exact:
+// the console's XMASetLoopData takes this structure. false: the loop data read as a context, as before.
+REXCVAR_DEFINE_BOOL(xma_set_loop_data_exact, true, "Audio",
+                    "XMASetLoopData reads the caller's 12-byte loop data (start, end, count, subframes) and writes only "
+                    "the context's loop fields (port 463, from rr6-nx). false: the loop data read as a whole context, as "
+                    "before (the fields from the wrong bytes). Read at the first call")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-  context.loop_start = loop_data->loop_start;
-  context.loop_end = loop_data->loop_end;
-  context.loop_count = loop_data->loop_count;
-  context.loop_subframe_end = loop_data->loop_subframe_end;
-  context.loop_subframe_skip = loop_data->loop_subframe_skip;
-
-  context.Store(context_ptr);
-
+u32 XMASetLoopData_entry(mapped_void context_ptr, ppc_ptr_t<XMA_LOOP_DATA> loop_data) {
+  if (!context_ptr || !loop_data)  // port 463: nothing to read or write
+    return 0;
+  static const bool exact = REXCVAR_GET(xma_set_loop_data_exact);
+  if (!exact) {  // as before port 463: the loop data's bytes read as a context's host bitfields
+    const auto *as_context = reinterpret_cast<const XMA_CONTEXT_DATA *>(loop_data.host_address());
+    XMA_CONTEXT_DATA context(context_ptr);
+    context.loop_start = as_context->loop_start;
+    context.loop_end = as_context->loop_end;
+    context.loop_count = as_context->loop_count;
+    context.loop_subframe_end = as_context->loop_subframe_end;
+    context.loop_subframe_skip = as_context->loop_subframe_skip;
+    context.Store(context_ptr);
+    return 0;
+  }
+  rex::audio::SetContextLoopFields(context_ptr.host_address(), uint32_t(loop_data->loop_start),
+                                    uint32_t(loop_data->loop_end), loop_data->loop_count,
+                                    loop_data->loop_subframe_end, loop_data->loop_subframe_skip);
   return 0;
 }
 
@@ -373,15 +396,15 @@ inline u32 XmaContextField(const void* context_ptr, size_t word, unsigned shift)
  * core to run).
  *
  * It only sleeps when it is clear the game is spinning idle: same context and same
- * answer kVueltasEnVacio times in a row. The first query, and any whose answer
+ * answer kLapsInEmpty times in a row. The first query, and any whose answer
  * changes, return immediately, so no latency is added to audio that is progressing.
  *
  * 50 us is less than a hundredth of an audio block (a block is 256 samples, about
  * 5.3 ms at 48 kHz), so the decoder has plenty of time to advance before the game
  * looks again.
  */
-constexpr unsigned kVueltasEnVacio = 32;
-constexpr auto kDormir = std::chrono::microseconds(50);
+constexpr unsigned kLapsInEmpty = 32;
+constexpr auto kSleep = std::chrono::microseconds(50);
 
 /*
  * Two bugs of the first version, measured on the console
@@ -399,45 +422,45 @@ constexpr auto kDormir = std::chrono::microseconds(50);
  *    state is enough: if two threads polled at the same time, the worst case is
  *    that one sleeps when it should not.
  */
-struct EstadoSondeo {
-  const void* contexto = nullptr;
-  u32 ultima_lectura = ~0u;
-  u32 ultima_escritura = ~0u;
-  unsigned vueltas = 0;
+struct PollState {
+  const void* context = nullptr;
+  u32 last_read = ~0u;
+  u32 last_write = ~0u;
+  unsigned laps = 0;
 };
-EstadoSondeo g_sondeo;
+PollState g_poll;
 
-void FrenarSondeo(const void* context_ptr, u32 valor, bool es_lectura) {
-  EstadoSondeo& e = g_sondeo;
-  u32& ultimo = es_lectura ? e.ultima_lectura : e.ultima_escritura;
+void BrakePoll(const void* context_ptr, u32 value, bool is_read) {
+  PollState& e = g_poll;
+  u32& last = is_read ? e.last_read : e.last_write;
 
-  if (context_ptr != e.contexto) {
-    e.contexto = context_ptr;
-    e.ultima_lectura = ~0u;
-    e.ultima_escritura = ~0u;
-    e.vueltas = 0;
-    ultimo = valor;
+  if (context_ptr != e.context) {
+    e.context = context_ptr;
+    e.last_read = ~0u;
+    e.last_write = ~0u;
+    e.laps = 0;
+    last = value;
     return;
   }
-  if (valor != ultimo) {
-    ultimo = valor;
-    e.vueltas = 0;  // something moved: the game is not spinning idle
+  if (value != last) {
+    last = value;
+    e.laps = 0;  // something moved: the game is not spinning idle
     return;
   }
-  if (++e.vueltas >= kVueltasEnVacio) {
-    rex::thread::Sleep(kDormir);
+  if (++e.laps >= kLapsInEmpty) {
+    rex::thread::Sleep(kSleep);
   }
 }
 #else
-inline void FrenarSondeo(const void*, u32, bool) {}
+inline void BrakePoll(const void*, u32, bool) {}
 #endif
 
 }  // namespace
 
 u32 XMAGetOutputBufferReadOffset_entry(mapped_void context_ptr) {
-  const u32 valor = XmaContextField(context_ptr, kXmaReadOffsetWord, kXmaReadOffsetShift);
-  FrenarSondeo(context_ptr, valor, true);
-  return valor;
+  const u32 value = XmaContextField(context_ptr, kXmaReadOffsetWord, kXmaReadOffsetShift);
+  BrakePoll(context_ptr, value, true);
+  return value;
 }
 
 u32 XMASetOutputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
@@ -448,10 +471,78 @@ u32 XMASetOutputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
   return 0;
 }
 
+/*
+ * nfsmw-nx (its SDK of 03/10, build 210; rebase 2026-12-02): unsticking an XMA voice. Idea from
+ * frankyfife/NFSMW-Recompiled_ff (parche_desatasco.py), where the audio died and the game froze. One game thread feeds
+ * the decoder, collects its output and mixes. If a voice runs out of input mid-mix, the mix loop waits for audio only a
+ * decoder it should feed itself could make, with its read one block behind the write: it never asks whether the output
+ * is still valid, its emergency exit. It is given that signal (write = read and output not valid, "buffer finished" to
+ * its code) after more than 250 ms asking about the same context WITHOUT the read or the write moving, with the output
+ * valid and both inputs empty. Unlike the original, the clock restarts at every advance (there it restarted only on
+ * another context, and a long sound's normal end could be cut). Never met in normal play; if met, an [xma] line logs it.
+ */
+REXCVAR_DEFINE_BOOL(xma_desatasco, true, "Audio",
+                    "If the game has waited more than 250 ms on an XMA voice with no input that does not move, tell it "
+                    "that buffer has finished, as the hardware would (NFSMW build 210). Logs a line. false = as before");
+
+namespace {
+constexpr int64_t kUnstickNs = 250'000'000;
+struct UnstickState {
+  const void* context = nullptr;
+  u32 read = ~0u;
+  u32 write = ~0u;
+  int64_t since_ns = 0;
+};
+UnstickState g_unstick;  // like BrakePoll's: a heuristic, one global state is enough
+std::atomic<uint64_t> g_unsticks{0};
+
+int64_t NowNsXma() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// True if it unstuck the context (and then write == read).
+bool Unstick(mapped_void& context_ptr, u32 write) {
+  const u32 read = XmaContextField(context_ptr, kXmaReadOffsetWord, kXmaReadOffsetShift);
+  UnstickState& e = g_unstick;
+  const int64_t now = NowNsXma();
+  if (e.context != static_cast<const void*>(context_ptr) || e.read != read || e.write != write) {
+    e.context = context_ptr;
+    e.read = read;
+    e.write = write;
+    e.since_ns = now;  // something moved (or another context): start again
+    return false;
+  }
+  const int64_t still = now - e.since_ns;
+  if (still < kUnstickNs || read == write) {
+    return false;
+  }
+  XMA_CONTEXT_DATA context(context_ptr);
+  if (!context.output_buffer_valid || context.input_buffer_0_valid || context.input_buffer_1_valid) {
+    return false;
+  }
+  context.output_buffer_write_offset = context.output_buffer_read_offset;
+  context.output_buffer_valid = 0;
+  context.Store(context_ptr);
+  e.write = uint32_t(context.output_buffer_write_offset);
+  e.since_ns = now;
+  const uint64_t n = g_unsticks.fetch_add(1, std::memory_order_relaxed) + 1;
+  REXAPU_WARN("[xma] unstick {}: context {:08X} had {} ms with no input and no progress (write {} read {}); told "
+              "its buffer has finished",
+              n, context_ptr.guest_address(), still / 1'000'000, write, read);
+  return true;
+}
+}  // namespace
+
 u32 XMAGetOutputBufferWriteOffset_entry(mapped_void context_ptr) {
-  const u32 valor = XmaContextField(context_ptr, kXmaWriteOffsetWord, kXmaWriteOffsetShift);
-  FrenarSondeo(context_ptr, valor, false);
-  return valor;
+  const u32 value = XmaContextField(context_ptr, kXmaWriteOffsetWord, kXmaWriteOffsetShift);
+  // nfsmw-nx (build 210): xma_desatasco first, before BrakePoll, as in its SDK.
+  if (REXCVAR_GET(xma_desatasco) && Unstick(context_ptr, value)) {
+    return XmaContextField(context_ptr, kXmaWriteOffsetWord, kXmaWriteOffsetShift);
+  }
+  BrakePoll(context_ptr, value, false);
+  return value;
 }
 
 /*
@@ -463,18 +554,18 @@ namespace {
 
 struct XmaOffsetCheck {
   XmaOffsetCheck() {
-    uint32_t crudo[sizeof(XMA_CONTEXT_DATA) / 4] = {};
-    XMA_CONTEXT_DATA c(crudo);
+    uint32_t raw[sizeof(XMA_CONTEXT_DATA) / 4] = {};
+    XMA_CONTEXT_DATA c(raw);
     c.output_buffer_read_offset = kXmaOffsetMask;
-    c.Store(crudo);
-    assert_true(XmaContextField(crudo, kXmaReadOffsetWord, kXmaReadOffsetShift) ==
+    c.Store(raw);
+    assert_true(XmaContextField(raw, kXmaReadOffsetWord, kXmaReadOffsetShift) ==
                 kXmaOffsetMask);
 
-    std::memset(crudo, 0, sizeof(crudo));
-    XMA_CONTEXT_DATA w(crudo);
+    std::memset(raw, 0, sizeof(raw));
+    XMA_CONTEXT_DATA w(raw);
     w.output_buffer_write_offset = kXmaOffsetMask;
-    w.Store(crudo);
-    assert_true(XmaContextField(crudo, kXmaWriteOffsetWord, kXmaWriteOffsetShift) ==
+    w.Store(raw);
+    assert_true(XmaContextField(raw, kXmaWriteOffsetWord, kXmaWriteOffsetShift) ==
                 kXmaOffsetMask);
   }
 };

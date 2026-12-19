@@ -1,0 +1,39 @@
+# pgr3-nx (2026-12-01): the pixel shaders whose switch dispatcher SPIRV-Cross blew up by duplicating fall-through tails
+# (tools/pgr3_no_fallthrough.py rewrites them before translation; tools/switch_shaders.ps1 reads this list).
+# 807A8326331013D0: 51,031 lines of GLSL, uam stopped after 29 minutes .
+# The 33 others: over 300 KB of optimised GLSL each (23 of them over 1.2 MB; 58-78 cases each); uam crashed in
+# Ryujinx compiling a run-time variant of 96ACDB44E6073A72 (647 KB) at a Tokyo race's load (run ryuglare3).
+807a8326331013d0
+10e0c004d05b2ad0
+137b9fd0d0fe5f87
+1d97a4300513b503
+2cc194858439d99b
+2d361ddbc81a668a
+308134e3b38b9e79
+31fc6de912eafcff
+3444d19838b4bb95
+3868c69a52c467e3
+3e92a402b90a122c
+4312c453bf5bfd2b
+45226c68c5555c8c
+484f06fa13023a8a
+62a1ac50558061d5
+7c5b19a645037d40
+812ff1f6159bc41f
+89f309c8d88b455d
+917f3cb77fd3f151
+96acdb44e6073a72
+a1812154458967a0
+a6f44ba5af8e09e6
+ad6d24229c168e38
+c361e969ecc09032
+c5395a97d614b6b0
+c5fbc5beca2fa6eb
+c685643da1e92fd8
+d1e6645dad1430e0
+d20f88200e407abd
+d9f7eb4fa8f7f8c5
+e6bdf4a123a083fb
+eafb790fe87ee67f
+ee59456b853d190d
+f67bf674d5e47590

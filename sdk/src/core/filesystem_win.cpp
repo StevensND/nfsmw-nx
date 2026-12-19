@@ -235,6 +235,9 @@ bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
   return true;
 }
 
+// Port 548 (fnxf_xiii-2): filesystem.h ListFilesQuick, the full listing here.
+std::vector<FileInfo> ListFilesQuick(const std::filesystem::path& path) { return ListFiles(path); }
+
 std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
   std::vector<FileInfo> result;
 

@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <mutex>
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -32,6 +34,13 @@ class KernelState;
 namespace rex {
 namespace system {
 namespace xam {
+
+// nfsmw-nx (its SDK of 10/10, rebase 2026-12-02): the app's save copies (NFSMW's "Save" menu section) need a stable
+// set. While the app holds this lock, creating, opening or deleting content waits; and the app only copies when
+// OpenSaves() is 0, since the game only writes a save while it has it open (open, read or write and close take about
+// 17 ms).
+std::mutex& SaveCopiesLock();
+int OpenSaves();
 
 // If set in XCONTENT_AGGREGATE_DATA, will be substituted with the running
 // titles ID
@@ -68,9 +77,8 @@ struct XCONTENT_DATA {
   }
 
   std::string file_name() const {
-    std::string value;
-    value.assign(file_name_raw, std::min(strlen(file_name_raw), countof(file_name_raw)));
-    return value;
+    const auto* end = std::find(file_name_raw, file_name_raw + countof(file_name_raw), '\0');
+    return std::string(file_name_raw, static_cast<size_t>(end - file_name_raw));
   }
 
   void set_display_name(const std::u16string_view value) {
@@ -118,8 +126,11 @@ static_assert_size(XCONTENT_AGGREGATE_DATA, 0x148);
 
 class ContentPackage {
  public:
+  // rr6-nx (2026-11-18): 'package_file', when given, is an Xbox 360 package mounted as it is (read in place, read
+  // only); otherwise the folder 'package_path' is mounted.
   ContentPackage(KernelState* kernel_state, const std::string_view root_name,
-                 const XCONTENT_AGGREGATE_DATA& data, const std::filesystem::path& package_path);
+                 const XCONTENT_AGGREGATE_DATA& data, const std::filesystem::path& package_path,
+                 const std::filesystem::path& package_file = {});
   ~ContentPackage();
 
   void LoadPackageLicenseMask(const std::filesystem::path header_path);
@@ -130,11 +141,15 @@ class ContentPackage {
 
   uint32_t GetPackageLicense() const { return license_; }
 
+  // rr6-nx (2026-11-18): mounted from its package file, not from a folder.
+  bool from_package_file() const { return from_package_file_; }
+
  private:
   KernelState* kernel_state_;
   std::string root_name_;
   std::string device_path_;
   std::filesystem::path package_path_;
+  bool from_package_file_ = false;
   XCONTENT_AGGREGATE_DATA content_data_;
   uint32_t license_ = 0;
 };
@@ -162,6 +177,12 @@ class ContentManager {
   X_RESULT SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
                                std::vector<uint8_t> buffer);
   X_RESULT DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  // blur-nx 1.0.2 (2026-11-26, GitHub issue #9; for every port): a save written again (XamContentCreate's
+  // CREATE_ALWAYS and TRUNCATE_EXISTING) used to be deleted first, so a game closed while writing it left it empty.
+  // Its folder is moved aside instead (content_root/xuid/title/Rewriting/type/name) until the game closes the new one;
+  // a folder still set aside later (the game closed mid-write) is put back before the save is looked at. Deletes as
+  // before when the move is refused.
+  X_RESULT SetAsideContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountAndDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
 
@@ -179,16 +200,35 @@ class ContentManager {
 
   // Installs an STFS content package from an arbitrary host path.
   // Extracts the package into root_path_/0000000000000000/{title_id}/00000002/{filename}/
-  // and writes a .header file for XAM enumeration.
-  X_RESULT InstallContent(const std::filesystem::path& package_path);
+  // and writes a .header file for XAM enumeration. rr6-nx (2026-11-18): extract_files = false writes the header only;
+  // the package is then read in place (RegisterPackageFile).
+  X_RESULT InstallContent(const std::filesystem::path& package_path, bool extract_files = true);
 
- private:
-  std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
-                                           uint32_t title_id = -1);
+  // rr6-nx (2026-11-18): a marketplace package (DLC) by its file name, read in place from 'package_file' when the
+  // game opens it, and listed from its header even with no folder of unpacked files. Registered at every start (the
+  // DLC installer); the order of registration is the order listed.
+  void RegisterPackageFile(const std::string& file_name, const std::filesystem::path& package_file);
+  // The package file registered for 'data' (marketplace content only), if it is there; empty otherwise.
+  std::filesystem::path PackageFileOf(const XCONTENT_AGGREGATE_DATA& data);
+
+  // Port 912 (evil_within-nx dbd9f88a; XamContentResolve): the content root, and where a package's folder and header file
+  // are on the host.
+  const std::filesystem::path& root_path() const { return root_path_; }
   std::filesystem::path ResolvePackagePath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   std::filesystem::path ResolvePackageHeaderPath(const std::string_view file_name, uint64_t xuid,
                                                  uint32_t title_id,
                                                  XContentType content_type) const;
+
+ private:
+  std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
+                                           uint32_t title_id = -1);
+  // blur-nx 1.0.2 (SetAsideContent): where a save being written again waits, and the putting back of one whose
+  // rewrite never closed (none while a package of that folder is open: its rewrite is still going on).
+  // nfsmw-nx (rebase 2026-12-02): not static, it reads root_path_ (content_carpeta_por_nombre's set-aside folder).
+  std::filesystem::path ResolveSetAsidePath(const std::filesystem::path& package_path) const;
+  bool IsPackagePathOpen(const std::filesystem::path& package_path);
+  void PutBackInterrupted(const std::filesystem::path& package_path);
+  void PutBackInterruptedUnder(const std::filesystem::path& package_root);
 
   std::unordered_map<string::string_key_case, ContentPackage*,
                      string::string_key_case::Hash>::iterator
@@ -203,6 +243,11 @@ class ContentManager {
   rex::thread::global_critical_region global_critical_region_;
   std::unordered_map<string::string_key_case, ContentPackage*, string::string_key_case::Hash>
       open_packages_;
+  // rr6-nx (2026-11-18): RegisterPackageFile's packages, by file name, in the order registered.
+  std::vector<std::pair<std::string, std::filesystem::path>> package_files_;
+  // blur-nx 1.0.2 (SetAsideContent): the saves set aside in this run whose new one is not closed yet (their set-aside
+  // folder is not an unfinished write from an earlier run, so nothing puts it back).
+  std::vector<std::filesystem::path> rewriting_;
 };
 
 }  // namespace xam

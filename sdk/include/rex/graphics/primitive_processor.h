@@ -208,7 +208,7 @@ class PrimitiveProcessor {
   //       least 24-bit indices), pass `false`.
   //     - If the host supports 32-bit indices, but the backend can handle both
   //       cases, pass `REXCVAR_GET(ignore_32bit_vertex_index_support)`, and
-  //       afterwards, check `AreFull32BitVertexIndicesUsed()` externally to see
+  //       afterwards, check `AreFull32BitVertexIndicesUsed` externally to see
   //       if indirection may be needed.
   //     - When full 32-bit indices are not supported, the host must be using
   //       auto-indexed draws for 32-bit indices of ProcessedIndexBufferType

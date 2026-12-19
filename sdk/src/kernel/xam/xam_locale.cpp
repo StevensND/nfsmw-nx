@@ -16,12 +16,19 @@
 #include <rex/logging.h>
 #include <rex/hook.h>
 #include <rex/types.h>
+#include <rex/system/flags.h>  // port 582: EffectiveLanguage
 #include <rex/system/kernel_state.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
 
 REXCVAR_DEFINE_UINT32(user_country, 103, "Kernel", "User's country ID");
+// Port 582 (upstream ReXGlue SDK v0.13.0 eb30785 and 2f9f23e, github.com/rexglue/rexglue-sdk, BSD-3-Clause).
+REXCVAR_DEFINE_BOOL(xam_offline_answers, true, "Kernel",
+                    "Port 582 (upstream v0.13.0): XamGetLanguage returns the console's language (as XGetLanguage), "
+                    "XNetLogonGetTitleID 0 and XamUserGetAgeGroup X_ERROR_FUNCTION_FAILED, as an offline console does "
+                    "(the stubs returned whatever r3 held). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // TODO(gibbed): put these forward decls in a header somewhere.
 
@@ -418,7 +425,17 @@ REX_EXPORT_STUB(__imp__XamFormatMessage);
 REX_EXPORT_STUB(__imp__XamFormatSystemDateString);
 REX_EXPORT_STUB(__imp__XamGetCountry);
 REX_EXPORT_STUB(__imp__XamGetCurrencyFormat);
-REX_EXPORT_STUB(__imp__XamGetLanguage);
+// Port 582 (xam_offline_answers, upstream v0.13.0 eb30785): the console's language, the value XGetLanguage returns.
+extern "C" REX_FUNC(__imp__XamGetLanguage) {
+  (void)base;
+  static const bool on = REXCVAR_GET(xam_offline_answers);
+  if (on)
+    ctx.r3.u64 = rex::system::EffectiveLanguage();
+  else if (REX_STUB_FIRST_CALL())
+    REXKRNL_WARN("__imp__XamGetLanguage STUB");
+}
+static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__XamGetLanguage("__imp__XamGetLanguage",
+                                                                         &__imp__XamGetLanguage);
 REX_EXPORT_STUB(__imp__XamGetLanguageLocaleFallbackString);
 REX_EXPORT_STUB(__imp__XamGetLanguageTypeface);
 REX_EXPORT_STUB(__imp__XamGetLanguageTypefacePatch);

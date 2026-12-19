@@ -1083,7 +1083,7 @@ class DxbcShaderTranslator : public ShaderTranslator {
   uint32_t system_temps_color_[4];
 
   // Memory export temporary registers are allocated if the shader writes any
-  // eM# (current_shader().memexport_eM_written() != 0).
+  // eM# (current_shader.memexport_eM_written != 0).
   // X - whether memexport is enabled for this invocation.
   // Y - which eM# elements have been written so far by the invocation since the
   //     last memory write.

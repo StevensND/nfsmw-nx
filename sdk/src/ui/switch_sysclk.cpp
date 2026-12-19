@@ -3,7 +3,7 @@
  *
  * Reverse-NX only lies to the game. Nobody lies to the sysmodule that sets the clocks (sys-clk and its
  * forks, including Horizon OC's sys-clk-plus): to choose between the handheld and docked columns of the
- * profile it asks the hardware (`Board::GetProfile()` -> `apmExtGetPerformanceMode()`), so with the
+ * profile it asks the hardware (`Board::GetProfile` -> `apmExtGetPerformanceMode`), so with the
  * console in hand it always takes the handheld column, whether the profile is the game's or the global
  * one.
  *
@@ -24,7 +24,9 @@
  * they are sent with command 8 (SetOverride) while Reverse-NX says docked. On returning to handheld
  * they are released.
  *
- * No frequency is invented: if nothing is set in that column, nothing is touched.
+ * nfsmw-nx (its SDK of 04/11, rebase 2026-12-03): if nothing is set in that column, the stock clocks of
+ * the faked mode are used (kHandheldOfSeriesHz / kDockedOfSeriesHz). They are factory values, not
+ * overclock.
  *
  * Careful: the override does not expire. It is released on returning to handheld, when the switch is
  * turned off and when the game exits cleanly (destructor), but if the game closes abnormally it stays
@@ -56,69 +58,73 @@
 namespace rex::ui::switch_sysclk {
 namespace {
 
-constexpr unsigned kModulos = 3;   // CPU, GPU, MEM
-constexpr unsigned kPerfiles = 5;  // portatil, +cargando, +cargando USB, +cargador oficial, sobremesa
-constexpr unsigned kPerfilSobremesa = 4;
-constexpr unsigned kPerfilPortatil = 0;
+constexpr unsigned kModules = 3;   // CPU, GPU, MEM
+constexpr unsigned kProfiles = 5;  // handheld, +charging, +USB charging, +official charger, docked
+constexpr unsigned kDockedProfile = 4;
+constexpr unsigned kHandheldProfile = 0;
 
 /*
- * Stock handheld clocks, used when nothing is set in that column. They are the factory ones, without a
- * drop of overclock: CPU the same in both modes (not touched), GPU 307.2 and memory 1331.2. With the
- * console in the dock the sysmodule takes the docked column and stays at 768/1600, so for Reverse-NX's
- * "Fake Handheld" to mean anything they have to be forced.
+ * Stock clocks of each mode, used when nothing is set in that column. They are the factory ones, without
+ * a drop of overclock: CPU the same in both modes (not touched, 1020), handheld GPU 460.8 / memory
+ * 1331.2, docked GPU 768 / memory 1600.
+ *
+ * nfsmw-nx (its SDK of 04/11, rebase 2026-12-03): handheld GPU 460.8 instead of 307.2, the handheld
+ * profile the game asks for (nfsmw_switch_gpu_mhz); and the docked column also falls back to its stock
+ * clocks, so faking docked with the console in hand does something even with an empty sys-clk profile.
  */
-constexpr uint32_t kPortatilDeSerieHz[kModulos] = {0u, 307200000u, 1331200000u};
-constexpr uint64_t kPerfilGlobal = 0xA111111111111111ull;  // GLOBAL_PROFILE_ID de sys-clk
+constexpr uint32_t kHandheldOfSeriesHz[kModules] = {0u, 460800000u, 1331200000u};
+constexpr uint32_t kDockedOfSeriesHz[kModules] = {0u, 768000000u, 1600000000u};
+constexpr uint64_t kGlobalProfile = 0xA111111111111111ull;  // sys-clk GLOBAL_PROFILE_ID
 
-constexpr uint32_t kOrdenPerfiles = 5;   // SysClkIpcCmd_GetProfiles
-constexpr uint32_t kOrdenOverride = 8;   // SysClkIpcCmd_SetOverride
+constexpr uint32_t kOrderProfiles = 5;   // SysClkIpcCmd_GetProfiles
+constexpr uint32_t kOrderOverride = 8;   // SysClkIpcCmd_SetOverride
 
 /* SysClkTitleProfileList: the configured MHz, per profile and module. */
-struct ListaPerfiles {
-  uint32_t mhz[kPerfiles][kModulos];
+struct ProfilesList {
+  uint32_t mhz[kProfiles][kModules];
 };
 
 /* SysClkIpc_SetOverride_Args. */
 struct ArgsOverride {
-  uint32_t modulo;
+  uint32_t shader_module;
   uint32_t hz;
 };
 
-void Aviso(const char* texto) { std::fprintf(stderr, "%s\n", texto); }
-void AvisoNum(const char* texto, long long numero) {
-  std::fprintf(stderr, "%s 0x%llX (%lld)\n", texto, (unsigned long long)numero, numero);
+void Warning(const char* text) { std::fprintf(stderr, "%s\n", text); }
+void WarningNum(const char* text, long long number) {
+  std::fprintf(stderr, "%s 0x%llX (%lld)\n", text, (unsigned long long)number, number);
 }
 
-Service g_servicio{};
-bool g_abierto = false;
-int g_intentos = 0;
-bool g_aplicado = false;             // we are forcing the clocks of a mode that is not the real one
-bool g_aplicado_sobremesa = false;   // and in which direction (true docked, false handheld)
-bool g_puesto[kModulos] = {false, false, false};  // which modules WE have changed
-std::atomic<int> g_habilitado{0};  // off by default: this raises the clocks, which must be requested explicitly
+Service g_service{};
+bool g_open = false;
+int g_attempts = 0;
+bool g_applied = false;             // we are forcing the clocks of a mode that is not the real one
+bool g_applied_docked = false;   // and in which direction (true docked, false handheld)
+bool g_set[kModules] = {false, false, false};  // which modules WE have changed
+std::atomic<int> g_enabled{0};  // off by default: this raises the clocks, which must be requested explicitly
 
-Result PedirPerfiles(uint64_t tid, ListaPerfiles* salida) {
-  return serviceDispatchIn(&g_servicio, kOrdenPerfiles, tid,
+Result RequestProfiles(uint64_t tid, ProfilesList* output) {
+  return serviceDispatchIn(&g_service, kOrderProfiles, tid,
                            .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
-                           .buffers = {{salida, sizeof(*salida)}});
+                           .buffers = {{output, sizeof(*output)}});
 }
 
 /*
  * sys-clk command 0: GetApiVersion. It checks that on the other side there really is a
  * sysmodule with this interface and not something else with a similar name.
  */
-Result PedirVersionApi(uint32_t* salida) {
-  return serviceDispatchOut(&g_servicio, 0, *salida);
+Result RequestVersionApi(uint32_t* output) {
+  return serviceDispatchOut(&g_service, 0, *output);
 }
 
 /*
  * sys-clk command 1: GetVersionString. Read-only. It identifies the exact fork and version, which
  * is the only way to know which commands its API really has without sending it anything blindly.
  */
-Result PedirVersionTexto(char* salida, size_t bytes) {
-  return serviceDispatch(&g_servicio, 1,
+Result RequestVersionText(char* output, size_t bytes) {
+  return serviceDispatch(&g_service, 1,
                          .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
-                         .buffers = {{salida, bytes}});
+                         .buffers = {{output, bytes}});
 }
 
 /*
@@ -135,46 +141,46 @@ Result PedirVersionTexto(char* salida, size_t bytes) {
  * the sysmodule returns, the dispatch fails and nothing else happens.
  */
 template <unsigned N>
-Result PedirContextoDe(unsigned char* salida) {
-  struct Bloque {
+Result RequestContextFor(unsigned char* output) {
+  struct Block {
     unsigned char b[N];
   };
-  Bloque tmp{};
-  const Result rc = serviceDispatchOut(&g_servicio, 2, tmp);
+  Block tmp{};
+  const Result rc = serviceDispatchOut(&g_service, 2, tmp);
   if (R_SUCCEEDED(rc)) {
-    std::memcpy(salida, tmp.b, N);
+    std::memcpy(output, tmp.b, N);
   }
   return rc;
 }
 
-void Volcar(const unsigned char* buf, unsigned tam) {
-  char linea[340];
-  int n = std::snprintf(linea, sizeof(linea), "[relojes] contexto (%u bytes):", tam);
-  for (unsigned i = 0; i < tam && n > 0 && unsigned(n) + 4 < sizeof(linea); ++i) {
-    n += std::snprintf(linea + n, sizeof(linea) - unsigned(n), " %02X", buf[i]);
+void Dump(const unsigned char* buf, unsigned size) {
+  char line[340];
+  int n = std::snprintf(line, sizeof(line), "[clocks] context (%u bytes):", size);
+  for (unsigned i = 0; i < size && n > 0 && unsigned(n) + 4 < sizeof(line); ++i) {
+    n += std::snprintf(line + n, sizeof(line) - unsigned(n), " %02X", buf[i]);
   }
-  Aviso(linea);
+  Warning(line);
 }
 
-void VolcarContexto() {
+void DumpContext() {
   unsigned char buf[80];
   std::memset(buf, 0, sizeof(buf));
-  if (R_SUCCEEDED(PedirContextoDe<28>(buf))) { Volcar(buf, 28); return; }
-  if (R_SUCCEEDED(PedirContextoDe<32>(buf))) { Volcar(buf, 32); return; }
-  if (R_SUCCEEDED(PedirContextoDe<36>(buf))) { Volcar(buf, 36); return; }
-  if (R_SUCCEEDED(PedirContextoDe<40>(buf))) { Volcar(buf, 40); return; }
-  if (R_SUCCEEDED(PedirContextoDe<44>(buf))) { Volcar(buf, 44); return; }
-  if (R_SUCCEEDED(PedirContextoDe<48>(buf))) { Volcar(buf, 48); return; }
-  if (R_SUCCEEDED(PedirContextoDe<52>(buf))) { Volcar(buf, 52); return; }
-  if (R_SUCCEEDED(PedirContextoDe<56>(buf))) { Volcar(buf, 56); return; }
-  if (R_SUCCEEDED(PedirContextoDe<64>(buf))) { Volcar(buf, 64); return; }
-  if (R_SUCCEEDED(PedirContextoDe<72>(buf))) { Volcar(buf, 72); return; }
-  Aviso("[relojes] GetCurrentContext no cuela con ninguno de los tamanos probados");
+  if (R_SUCCEEDED(RequestContextFor<28>(buf))) { Dump(buf, 28); return; }
+  if (R_SUCCEEDED(RequestContextFor<32>(buf))) { Dump(buf, 32); return; }
+  if (R_SUCCEEDED(RequestContextFor<36>(buf))) { Dump(buf, 36); return; }
+  if (R_SUCCEEDED(RequestContextFor<40>(buf))) { Dump(buf, 40); return; }
+  if (R_SUCCEEDED(RequestContextFor<44>(buf))) { Dump(buf, 44); return; }
+  if (R_SUCCEEDED(RequestContextFor<48>(buf))) { Dump(buf, 48); return; }
+  if (R_SUCCEEDED(RequestContextFor<52>(buf))) { Dump(buf, 52); return; }
+  if (R_SUCCEEDED(RequestContextFor<56>(buf))) { Dump(buf, 56); return; }
+  if (R_SUCCEEDED(RequestContextFor<64>(buf))) { Dump(buf, 64); return; }
+  if (R_SUCCEEDED(RequestContextFor<72>(buf))) { Dump(buf, 72); return; }
+  Warning("[clocks] GetCurrentContext is not accepted with any of the sizes tried");
 }
 
-Result PonerOverride(uint32_t modulo, uint32_t hz) {
-  const ArgsOverride args{modulo, hz};
-  return serviceDispatchIn(&g_servicio, kOrdenOverride, args);
+Result PutOverride(uint32_t shader_module, uint32_t hz) {
+  const ArgsOverride args{shader_module, hz};
+  return serviceDispatchIn(&g_service, kOrderOverride, args);
 }
 
 /*
@@ -182,31 +188,31 @@ Result PonerOverride(uint32_t modulo, uint32_t hz) {
  * waits. Without this, requesting a service that does not exist hangs the thread forever. On 12.0.0+
  * sm speaks TIPC, and CMIF on earlier versions.
  */
-bool HayServicio(const char* nombre) {
-  const SmServiceName codificado = smEncodeName(nombre);
-  bool hay = false;
+bool HasService(const char* name) {
+  const SmServiceName encoded = smEncodeName(name);
+  bool has = false;
   if (hosversionAtLeast(12, 0, 0)) {
     TipcService* sm = smGetServiceSessionTipc();
-    if (!sm || R_FAILED(tipcDispatchInOut(sm, 65100, codificado, hay))) {
+    if (!sm || R_FAILED(tipcDispatchInOut(sm, 65100, encoded, has))) {
       return false;
     }
   } else {
     Service* sm = smGetServiceSession();
-    if (!sm || R_FAILED(serviceDispatchInOut(sm, 65100, codificado, hay))) {
+    if (!sm || R_FAILED(serviceDispatchInOut(sm, 65100, encoded, has))) {
       return false;
     }
   }
-  return hay;
+  return has;
 }
 
-bool Abrir() {
-  if (g_abierto) {
+bool Open() {
+  if (g_open) {
     return true;
   }
-  if (g_intentos >= 5) {
+  if (g_attempts >= 5) {
     return false;  // not installed; do not keep insisting forever
   }
-  ++g_intentos;
+  ++g_attempts;
   /*
    * Not only "sys:clk".
    *
@@ -216,67 +222,67 @@ bool Abrir() {
    * forks is the name. The known ones are tried and the log says which exist, which is the only way to
    * find out the name on a console that is not at hand.
    *
-   * HayServicio answers yes or no and never waits, so asking about several is free.
+   * HasService answers yes or no and never waits, so asking about several is free.
    */
-  static const char* const kNombres[] = {"sys:clk",  "hoc:clk", "hocclk",
+  static const char* const kNames[] = {"sys:clk",  "hoc:clk", "hocclk",
                                          "sysclk",   "clk:sys", "sys:oc"};
-  const char* elegido = nullptr;
-  char hallados[160];
-  hallados[0] = '\0';
-  for (const char* nombre : kNombres) {
-    if (!HayServicio(nombre)) {
+  const char* chosen = nullptr;
+  char found[160];
+  found[0] = '\0';
+  for (const char* name : kNames) {
+    if (!HasService(name)) {
       continue;
     }
-    if (hallados[0]) {
-      std::strncat(hallados, ", ", sizeof(hallados) - std::strlen(hallados) - 1);
+    if (found[0]) {
+      std::strncat(found, ", ", sizeof(found) - std::strlen(found) - 1);
     }
-    std::strncat(hallados, nombre, sizeof(hallados) - std::strlen(hallados) - 1);
-    if (!elegido) {
-      elegido = nombre;
+    std::strncat(found, name, sizeof(found) - std::strlen(found) - 1);
+    if (!chosen) {
+      chosen = name;
     }
   }
-  if (!elegido) {
-    if (g_intentos == 1) {
-      Aviso("[relojes] no encuentro ningun sysmodule de relojes conocido (probados: sys:clk, hoc:clk, "
-            "hocclk, sysclk, clk:sys, sys:oc): no hay a quien pedirselo");
+  if (!chosen) {
+    if (g_attempts == 1) {
+      Warning("[clocks] no known clock sysmodule found (tried: sys:clk, hoc:clk, "
+            "hocclk, sysclk, clk:sys, sys:oc): there is nobody to ask");
     }
-    g_intentos = 5;  // no volver a preguntar
+    g_attempts = 5;  // do not ask again
     return false;
   }
-  const Result rc = smGetService(&g_servicio, elegido);
+  const Result rc = smGetService(&g_service, chosen);
   if (R_FAILED(rc)) {
-    if (g_intentos == 1) {
-      std::fprintf(stderr, "[relojes] hay '%s' pero no se pudo abrir. Error 0x%X\n", elegido,
+    if (g_attempts == 1) {
+      std::fprintf(stderr, "[clocks] '%s' exists but could not be opened. Error 0x%X\n", chosen,
                    (unsigned)rc);
     }
     return false;
   }
   // Make sure it really speaks our interface before sending it clock commands.
   uint32_t version = 0;
-  if (R_FAILED(PedirVersionApi(&version))) {
+  if (R_FAILED(RequestVersionApi(&version))) {
     std::fprintf(stderr,
-                 "[relojes] '%s' abierto pero no contesta a GetApiVersion: no es la interfaz de "
-                 "sys-clk, no se toca nada (servicios hallados: %s)\n",
-                 elegido, hallados);
-    serviceClose(&g_servicio);
-    g_intentos = 5;
+                 "[clocks] '%s' opened but does not answer GetApiVersion: it is not the sys-clk "
+                 "interface, nothing is touched (services found: %s)\n",
+                 chosen, found);
+    serviceClose(&g_service);
+    g_attempts = 5;
     return false;
   }
-  char version_texto[64];
-  std::memset(version_texto, 0, sizeof(version_texto));
-  if (R_SUCCEEDED(PedirVersionTexto(version_texto, sizeof(version_texto)))) {
-    version_texto[sizeof(version_texto) - 1] = 0;
-    char linea[160];
-    std::snprintf(linea, sizeof(linea), "[relojes] version del sysmodule: %s", version_texto);
-    Aviso(linea);
+  char version_text[64];
+  std::memset(version_text, 0, sizeof(version_text));
+  if (R_SUCCEEDED(RequestVersionText(version_text, sizeof(version_text)))) {
+    version_text[sizeof(version_text) - 1] = 0;
+    char line[160];
+    std::snprintf(line, sizeof(line), "[clocks] sysmodule version: %s", version_text);
+    Warning(line);
   } else {
-    Aviso("[relojes] el sysmodule no contesta a GetVersionString (orden 1)");
+    Warning("[clocks] the sysmodule does not answer GetVersionString (command 1)");
   }
-  VolcarContexto();
-  std::fprintf(stderr, "[relojes] sysmodule '%s', API %u (servicios hallados: %s)\n", elegido,
-               (unsigned)version, hallados);
-  g_abierto = true;
-  Aviso("[relojes] listo: los relojes pueden seguir a Reverse-NX");
+  DumpContext();
+  std::fprintf(stderr, "[clocks] sysmodule '%s', API %u (services found: %s)\n", chosen,
+               (unsigned)version, found);
+  g_open = true;
+  Warning("[clocks] ready: the clocks can follow Reverse-NX");
   return true;
 }
 
@@ -284,130 +290,124 @@ bool Abrir() {
  * The MHz of the docked column: first this game's and, if there are none, the global profile's. It is
  * the same order the sysmodule follows.
  */
-void LeerPerfil(unsigned perfil, uint32_t salida[kModulos]) {
-  std::memset(salida, 0, sizeof(uint32_t) * kModulos);
+void ReadProfile(unsigned profile, uint32_t output[kModules]) {
+  std::memset(output, 0, sizeof(uint32_t) * kModules);
 
   uint64_t tid = 0;
   svcGetInfo(&tid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
 
-  ListaPerfiles lista{};
-  if (tid && R_SUCCEEDED(PedirPerfiles(tid, &lista))) {
-    for (unsigned m = 0; m < kModulos; ++m) {
-      salida[m] = lista.mhz[perfil][m];
+  ProfilesList list{};
+  if (tid && R_SUCCEEDED(RequestProfiles(tid, &list))) {
+    for (unsigned m = 0; m < kModules; ++m) {
+      output[m] = list.mhz[profile][m];
     }
   }
-  bool falta = false;
-  for (unsigned m = 0; m < kModulos; ++m) {
-    if (!salida[m]) {
-      falta = true;
+  bool missing = false;
+  for (unsigned m = 0; m < kModules; ++m) {
+    if (!output[m]) {
+      missing = true;
     }
   }
-  if (!falta) {
+  if (!missing) {
     return;
   }
-  ListaPerfiles global{};
-  if (R_SUCCEEDED(PedirPerfiles(kPerfilGlobal, &global))) {
-    for (unsigned m = 0; m < kModulos; ++m) {
-      if (!salida[m]) {
-        salida[m] = global.mhz[perfil][m];
+  ProfilesList global{};
+  if (R_SUCCEEDED(RequestProfiles(kGlobalProfile, &global))) {
+    for (unsigned m = 0; m < kModules; ++m) {
+      if (!output[m]) {
+        output[m] = global.mhz[profile][m];
       }
     }
   }
 }
 
-void Aplicar(bool a_sobremesa) {
+void Apply(bool a_docked) {
   // The state is marked whatever happens: if nothing is configured, there is no need to retry every
   // second or to repeat the warning.
-  g_aplicado = true;
-  uint32_t mhz[kModulos] = {0, 0, 0};
-  LeerPerfil(a_sobremesa ? kPerfilSobremesa : kPerfilPortatil, mhz);
-  uint32_t hz[kModulos] = {0, 0, 0};
-  for (unsigned m = 0; m < kModulos; ++m) {
+  g_applied = true;
+  uint32_t mhz[kModules] = {0, 0, 0};
+  ReadProfile(a_docked ? kDockedProfile : kHandheldProfile, mhz);
+  uint32_t hz[kModules] = {0, 0, 0};
+  for (unsigned m = 0; m < kModules; ++m) {
     hz[m] = mhz[m] * 1000000u;
   }
-  if (!a_sobremesa) {
-    // Going down to handheld has to do something: if that column is empty the stock clocks are used,
-    // which is what "Fake Handheld" is expected to mean.
-    for (unsigned m = 0; m < kModulos; ++m) {
-      if (!hz[m]) {
-        hz[m] = kPortatilDeSerieHz[m];
-      }
+  // nfsmw-nx (its SDK of 04/11, rebase 2026-12-03): faking a mode HAS to do something, in both
+  // directions: whatever is empty in that column takes the stock clock of the faked mode.
+  for (unsigned m = 0; m < kModules; ++m) {
+    if (!hz[m]) {
+      hz[m] = a_docked ? kDockedOfSeriesHz[m] : kHandheldOfSeriesHz[m];
     }
   }
-  if (!hz[0] && !hz[1] && !hz[2]) {
-    Aviso("[relojes] no tienes nada puesto en esa columna: no se toca nada");
-    return;
-  }
-  for (unsigned m = 0; m < kModulos; ++m) {
-    if (hz[m] && R_SUCCEEDED(PonerOverride(m, hz[m]))) {
-      g_puesto[m] = true;
+  for (unsigned m = 0; m < kModules; ++m) {
+    if (hz[m] && R_SUCCEEDED(PutOverride(m, hz[m]))) {
+      g_set[m] = true;
     }
   }
   std::fprintf(stderr,
-               "[relojes] %s por Reverse-NX: CPU %u kHz, GPU %u kHz, memoria %u kHz (0 = como estaba)\n",
-               a_sobremesa ? "sobremesa" : "portatil", hz[0] / 1000u, hz[1] / 1000u, hz[2] / 1000u);
+               "[clocks] %s by Reverse-NX: CPU %u kHz, GPU %u kHz, memory %u kHz (0 = as it was)\n",
+               a_docked ? "docked" : "handheld", hz[0] / 1000u, hz[1] / 1000u, hz[2] / 1000u);
 }
 
-void Soltar() {
-  g_aplicado = false;
-  bool alguno = false;
-  for (unsigned m = 0; m < kModulos; ++m) {
+void Drop() {
+  g_applied = false;
+  bool any = false;
+  for (unsigned m = 0; m < kModules; ++m) {
     // Only what we set is released: a clock forced by hand from the overlay is not cleared.
-    if (g_puesto[m]) {
-      PonerOverride(m, 0);
-      g_puesto[m] = false;
-      alguno = true;
+    if (g_set[m]) {
+      PutOverride(m, 0);
+      g_set[m] = false;
+      any = true;
     }
   }
-  if (alguno) {
-    Aviso("[relojes] soltados: los vuelve a poner el sysmodule");
+  if (any) {
+    Warning("[clocks] released: the sysmodule sets them back");
   }
 }
 
 /* In case the game exits cleanly: never leave the docked clocks set in handheld mode. */
-__attribute__((destructor)) void AlSalir() {
-  if (g_abierto) {
-    Soltar();
+__attribute__((destructor)) void OnExit() {
+  if (g_open) {
+    Drop();
   }
 }
 
 }  // namespace
 
-void SeguirModo(bool sobremesa_efectivo, bool sobremesa_real) {
+void FollowMode(bool effective_docked, bool docked_real) {
   // Both directions. Faking docked mode with the console in hand is not enough: the opposite case
   // (console in the dock and Reverse-NX on "Fake Handheld") left everything untouched and the
   // sysmodule kept the docked column, that is, GPU 768 MHz and memory 1600. It acts whenever the
   // effective mode and the real one differ.
-  const bool queremos =
-      g_habilitado.load(std::memory_order_relaxed) != 0 && sobremesa_efectivo != sobremesa_real;
-  if (queremos == g_aplicado && (!queremos || sobremesa_efectivo == g_aplicado_sobremesa)) {
+  const bool want =
+      g_enabled.load(std::memory_order_relaxed) != 0 && effective_docked != docked_real;
+  if (want == g_applied && (!want || effective_docked == g_applied_docked)) {
     return;
   }
-  if (!Abrir()) {
+  if (!Open()) {
     return;
   }
-  if (queremos) {
-    if (g_aplicado && sobremesa_efectivo != g_aplicado_sobremesa) {
-      Soltar();  // direction change: remove the old one, then apply the new one
+  if (want) {
+    if (g_applied && effective_docked != g_applied_docked) {
+      Drop();  // direction change: remove the old one, then apply the new one
     }
-    g_aplicado_sobremesa = sobremesa_efectivo;
-    Aplicar(sobremesa_efectivo);
+    g_applied_docked = effective_docked;
+    Apply(effective_docked);
   } else {
-    Soltar();
+    Drop();
   }
 }
 
-void Habilitar(bool habilitado) {
-  g_habilitado.store(habilitado ? 1 : 0, std::memory_order_relaxed);
-  if (!habilitado && g_aplicado) {
-    Soltar();
+void Enable(bool enabled) {
+  g_enabled.store(enabled ? 1 : 0, std::memory_order_relaxed);
+  if (!enabled && g_applied) {
+    Drop();
   }
 }
 
 }  // namespace rex::ui::switch_sysclk
 
-extern "C" void RexSwitchRelojesReverseHabilitar(int habilitado) {
-  rex::ui::switch_sysclk::Habilitar(habilitado != 0);
+extern "C" void RexSwitchClocksReverseEnable(int enabled) {
+  rex::ui::switch_sysclk::Enable(enabled != 0);
 }
 
 #endif  // REX_PLATFORM_SWITCH

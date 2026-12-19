@@ -9,6 +9,11 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cctype>
+#include <rex/cvar.h>
+#include <rex/system/xcontent.h>  // port 735: XLanguage
+#include <rex/filesystem.h>  // pgr3-nx: GetExecutableFolder (xam_relaunch_titles)
+#include <rex/kernel/xboxkrnl/threading.h>  // port 143: XamSwapDisc's event
 #include <rex/kernel/xam/module.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
@@ -16,6 +21,7 @@
 #include <rex/types.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/flags.h>  // blur-nx (2026-11-18): EffectiveLanguage
 #include <rex/system/user_module.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xthread.h>
@@ -27,6 +33,96 @@
 
 #include <fmt/format.h>
 #include <fmt/xchar.h>
+
+#if defined(__SWITCH__)
+#include <pthread.h>
+#include <unistd.h>
+#include <cstdio>
+#include "../../core/threading_switch.h"
+extern "C" unsigned int svcSetThreadActivity(unsigned int handle, unsigned int paused);
+// libnx: the next homebrew to load once this one exits (the homebrew loader), and this NRO's own argv.
+extern "C" unsigned int envSetNextLoad(const char* path, const char* argv);
+// Port 935 (mua2-nx): the code blocks' swap undone before the loader takes the NRO back (switch_code_blocks.cpp), and every
+// host thread paused (switch_perf.cpp).
+extern "C" unsigned int RexCodeBlocksRestore(void);
+extern "C" unsigned int RexSwitchPauseOtherThreads(void);
+extern "C" char** __system_argv;
+#endif
+
+// renut-ultimate (2026-11-20, port 205): sims3-nx (github.com/Zumoly/sims3-nx, GPL-3.0, v0.1.1). A title that relaunches itself (XamLoaderLaunchTitle of its own
+// executable, with launch data: The Sims 3 goes back to its main menu that way) ended on the Switch, where nothing
+// starts a terminated title again. Now the launch data waits in relaunch.bin beside the NRO, the homebrew loader is
+// asked to load the same NRO again, and the next start's XamLoaderGetLaunchData answers from the file.
+REXCVAR_DEFINE_BOOL(xam_relaunch_self, true, "Kernel",
+                    "Switch: a title's XamLoaderLaunchTitle of its own executable loads the NRO again with the launch "
+                    "data (relaunch.bin beside the NRO; the homebrew loader's next load) instead of ending");
+
+// Port 935 (mua2-nx d16a208d, 2026-12-14; Atmosphere's reports 01797208966, hbl + 0x4044, 2347-0024, and 01797272591, an Instruction
+// Abort at the reloaded NRO's first byte): before the homebrew loader takes the NRO back, every host thread is paused too (the
+// renderer, audio, the log writer, workers ran on while the loader swapped the NRO), and the code blocks' swap
+// (switch_code_blocks.cpp) is undone (the loader unmaps the NRO from its own copy). false: neither, as before.
+REXCVAR_DEFINE_BOOL(xam_relaunch_pause_host_threads, true, "Kernel",
+                    "Switch: a title relaunch (xam_relaunch_self) pauses every host thread, not only the guest's, before the "
+                    "homebrew loader takes the NRO back. false: the guest threads only, as before");
+REXCVAR_DEFINE_BOOL(xam_relaunch_restore_code_blocks, true, "Kernel",
+                    "Switch: a title relaunch undoes the code blocks' swap (banjo_code_blocks) before the homebrew loader "
+                    "takes the NRO back, which it unmaps from its own copy. false: not, as before");
+
+// pgr3-nx (2026-12-01): another executable on the title's own disc that this program carries (generated beside the
+// main one; Project Gotham Racing 3's arcade cabinet starts GAME:\gw.xex, Geometry Wars: Retro Evolved, which goes
+// back to GAME:\default.xex with launch data). A XamLoaderLaunchTitle of a name in this list, or of the main executable
+// from one of them, leaves the launch data in relaunch.bin and the executable's name in relaunch_title.txt beside the
+// program and starts the program again (the Switch: the homebrew loader's next load, as port 205; the PC: a new process
+// with the same command line); the app reads relaunch_title.txt at its start and runs that executable. A title that
+// lists nothing ends as before.
+REXCVAR_DEFINE_STRING(xam_relaunch_titles, "", "Kernel",
+                      "pgr3-nx: other executables of the title's disc this program carries, as file names separated by "
+                      "';' (\"gw.xex\"): XamLoaderLaunchTitle of one starts the program again with it (relaunch.bin, "
+                      "relaunch_title.txt beside the program). Empty: such a launch ends the title, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace {
+std::string RelaunchFolder() {
+#if defined(__SWITCH__)
+  if (__system_argv && __system_argv[0]) {
+    std::string path = __system_argv[0];
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) return path.substr(0, slash + 1);
+  }
+  return "";
+#else
+  // pgr3-nx: beside the program on the PC too (the app reads relaunch_title.txt there; the working folder may differ).
+  return (rex::filesystem::GetExecutableFolder() / "").string();
+#endif
+}
+std::string RelaunchFile() { return RelaunchFolder() + "relaunch.bin"; }
+std::string RelaunchTitleFile() { return RelaunchFolder() + "relaunch_title.txt"; }
+
+// pgr3-nx: the launch path's file name (lower case) when it names an executable of xam_relaunch_titles, or the main
+// executable while another one runs; empty otherwise.
+std::string RelaunchTitleName(const std::string& launch_path) {
+  std::string name = rex::string::utf8_find_name_from_guest_path(launch_path);
+  for (auto& c : name) c = char(std::tolower(unsigned(c)));
+  const std::string list = REXCVAR_GET(xam_relaunch_titles);
+  if (list.empty() || name.empty()) return "";
+  std::string entries = ";" + list + ";";
+  for (auto& c : entries) c = char(std::tolower(unsigned(c)));
+  if (entries.find(";" + name + ";") != std::string::npos) return name;
+  const auto* exe = REX_KERNEL_STATE()->GetExecutableModule().get();
+  std::string running = exe ? rex::string::utf8_find_name_from_guest_path(exe->path()) : "";
+  for (auto& c : running) c = char(std::tolower(unsigned(c)));
+  if (name == "default.xex" && running != "default.xex") return name;
+  return "";
+}
+}  // namespace
+
+REXCVAR_DECLARE(uint32_t, user_language);  // xam_user.cpp
+// renut-ultimate (2026-11-16, port 143; tw2de_nx's, off by default).
+REXCVAR_DEFINE_BOOL(xam_swap_disc_signal, false, "Kernel",
+                    "tw2de_nx (exact): XamSwapDisc (with no title handler, SetSwapDiscHandler) sets the completion "
+                    "event the game passes and waits on: every disc's files are in the one game folder, so the swap is "
+                    "done at once. FINAL FANTASY XIII waited for ever at the end of chapter 4 (insert disc 2). false: "
+                    "success returned and the event left unset, as before");
 
 namespace rex {
 namespace kernel {
@@ -174,8 +270,38 @@ u32 XGetAVPack_entry() {
   return 6;
 }
 
+// Port 735 (ds2-nx 0.0.6, 8b23268, its issue 2): a game that picks its text language from the region too (Dark Souls
+// II: Japan 0x0101 always Japanese, Asia 0x01xx Korean and Chinese, Europe 0x02xx German, Italian, Polish, Russian)
+// stayed English in those languages with the region 0xFFFF. With xam_region_from_language the region follows
+// user_language: Japanese Japan, Korean and Chinese Asia, German, Italian, Polish and Russian Europe; English,
+// French, Spanish and Portuguese keep 0xFFFF, as before. Off by default: a console's region is its hardware's, and a
+// game may change more than its text by region (a PAL game's 50 Hz modes); a port whose game needs it turns it on.
+REXCVAR_DEFINE_BOOL(xam_region_from_language, false, "Kernel",
+                    "XGetGameRegion follows user_language (Japanese: Japan; Korean, Chinese: Asia; German, Italian, "
+                    "Polish, Russian: Europe; the rest 0xFFFF), for a game that picks its language by region "
+                    "(ds2-nx). false: 0xFFFF always, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 uint32_t xeXGetGameRegion() {
-  return 0xFFFFu;
+  static const bool by_language = REXCVAR_GET(xam_region_from_language);  // port 735
+  if (!by_language) {
+    return 0xFFFFu;
+  }
+  switch (static_cast<rex::system::XLanguage>(REXCVAR_GET(user_language))) {
+    case rex::system::XLanguage::kJapanese:
+      return 0x0101u;  // Japan
+    case rex::system::XLanguage::kKorean:
+    case rex::system::XLanguage::kTChinese:
+    case rex::system::XLanguage::kSChinese:
+      return 0x01FFu;  // Asia
+    case rex::system::XLanguage::kGerman:
+    case rex::system::XLanguage::kItalian:
+    case rex::system::XLanguage::kPolish:
+    case rex::system::XLanguage::kRussian:
+      return 0x02FEu;  // Europe
+    default:
+      return 0xFFFFu;
+  }
 }
 
 u32 XGetGameRegion_entry() {
@@ -183,19 +309,9 @@ u32 XGetGameRegion_entry() {
 }
 
 u32 XGetLanguage_entry() {
-  auto desired_language = XLanguage::kEnglish;
-
-  // Switch the language based on game region.
-  // TODO(benvanik): pull from xex header.
-  uint32_t game_region = XEX_REGION_NTSCU;
-  if (game_region & XEX_REGION_NTSCU) {
-    desired_language = XLanguage::kEnglish;
-  } else if (game_region & XEX_REGION_NTSCJ) {
-    desired_language = XLanguage::kJapanese;
-  }
-  // Add more overrides?
-
-  return uint32_t(desired_language);
+  // katamari-nx (2026-11-02): the player's language (user_language, as the console's system setting), which this call
+  // used to ignore: it always answered English, and this is the only language query Beautiful Katamari makes.
+  return rex::system::EffectiveLanguage();  // blur-nx (2026-11-18): the language key, "System" by default
 }
 
 u32 XamGetCurrentTitleId_entry() {
@@ -232,12 +348,32 @@ u32 XamLoaderSetLaunchData_entry(mapped_void data, u32 size) {
   return 0;
 }
 
+// Port 205: the launch data left by the previous run's XamLoaderLaunchTitle (relaunch.bin), taken once.
+static void TakeRelaunchData(XamModule* xam) {
+  static bool taken = false;
+  if (taken) return;
+  taken = true;
+  const std::string file = RelaunchFile();
+  FILE* f = std::fopen(file.c_str(), "rb");
+  if (!f) return;
+  std::vector<uint8_t> bytes;
+  uint8_t chunk[4096];
+  for (size_t n; (n = std::fread(chunk, 1, sizeof(chunk), f)) > 0;) bytes.insert(bytes.end(), chunk, chunk + n);
+  std::fclose(f);
+  std::remove(file.c_str());
+  auto& loader_data = xam->loader_data();
+  loader_data.launch_data_present = !bytes.empty();
+  loader_data.launch_data = std::move(bytes);
+  REXKRNL_INFO("[loader] relaunched with {} bytes of launch data", loader_data.launch_data.size());
+}
+
 u32 XamLoaderGetLaunchDataSize_entry(mapped_u32 size_ptr) {
   if (!size_ptr) {
     return X_ERROR_INVALID_PARAMETER;
   }
 
   auto xam = REX_KERNEL_STATE()->GetKernelModule<XamModule>("xam.xex");
+  TakeRelaunchData(xam.get());  // port 205
   auto& loader_data = xam->loader_data();
   if (!loader_data.launch_data_present) {
     *size_ptr = 0;
@@ -250,6 +386,7 @@ u32 XamLoaderGetLaunchDataSize_entry(mapped_u32 size_ptr) {
 
 u32 XamLoaderGetLaunchData_entry(mapped_void buffer_ptr, u32 buffer_size) {
   auto xam = REX_KERNEL_STATE()->GetKernelModule<XamModule>("xam.xex");
+  TakeRelaunchData(xam.get());  // port 205
   auto& loader_data = xam->loader_data();
   if (!loader_data.launch_data_present) {
     return X_ERROR_NOT_FOUND;
@@ -268,7 +405,10 @@ void XamLoaderLaunchTitle_entry(mapped_string raw_name_ptr, u32 flags) {
 
   // Translate the launch path to a full path.
   if (raw_name_ptr) {
-    auto path = raw_name_ptr.value();
+    // pgr3-nx (2026-12-01): a std::string, not the string_view value gives: the join below returns a temporary
+    // std::string, and a string_view assigned from it pointed into freed memory when launch_path was copied from it
+    // (a title launched by bare name; clang: -Wdangling-assignment-gsl).
+    std::string path(raw_name_ptr.value());
     if (path.empty()) {
       loader_data.launch_path = "game:\\default.xex";
     } else {
@@ -283,6 +423,80 @@ void XamLoaderLaunchTitle_entry(mapped_string raw_name_ptr, u32 flags) {
   } else {
     assert_always("Game requested exit to dashboard via XamLoaderLaunchTitle");
   }
+  REXKRNL_INFO("[loader] XamLoaderLaunchTitle '{}' flags {:08X}, {} bytes of launch data", loader_data.launch_path,
+               uint32_t(flags), loader_data.launch_data_present ? loader_data.launch_data.size() : 0);
+
+  // pgr3-nx (xam_relaunch_titles): another executable this program carries, or the main one again from it.
+  const std::string relaunch_title = raw_name_ptr ? RelaunchTitleName(loader_data.launch_path) : "";
+  if (!relaunch_title.empty()) {
+    if (FILE* f = std::fopen(RelaunchTitleFile().c_str(), "wb")) {
+      std::fwrite(relaunch_title.data(), 1, relaunch_title.size(), f);
+      std::fclose(f);
+    }
+    REXKRNL_INFO("[loader] '{}' is carried by this program: starting it again with it (relaunch_title.txt)",
+                 relaunch_title);
+  }
+#if defined(_WIN32)
+  if (!relaunch_title.empty()) {
+    if (FILE* f = std::fopen(RelaunchFile().c_str(), "wb")) {
+      if (loader_data.launch_data_present && !loader_data.launch_data.empty()) {
+        std::fwrite(loader_data.launch_data.data(), 1, loader_data.launch_data.size(), f);
+      }
+      std::fclose(f);
+    }
+    // The same program and command line, then this process ends at once (guest threads still run).
+    wchar_t exe_path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmd = GetCommandLineW();
+    if (CreateProcessW(exe_path, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+    }
+    rex::FlushLogging();
+    TerminateProcess(GetCurrentProcess(), 0);
+  }
+#endif
+
+#if defined(__SWITCH__)
+  // Port 205: the title's own executable again (not another XEX, not the dashboard): leave the launch data beside the
+  // NRO, ask the homebrew loader to load the NRO again, and exit now (guest threads still run, so no static
+  // destructors). Every other guest thread is paused first: the loader unmaps this NRO, and a thread still running its
+  // code crashed (sims3-nx's Instruction Abort). pgr3-nx: also for an executable of xam_relaunch_titles.
+  const auto* exe = REX_KERNEL_STATE()->GetExecutableModule().get();
+  const bool own = raw_name_ptr && exe &&
+                   rex::string::utf8_find_name_from_guest_path(loader_data.launch_path) ==
+                       rex::string::utf8_find_name_from_guest_path(exe->path());
+  if (((own && REXCVAR_GET(xam_relaunch_self)) || !relaunch_title.empty()) && __system_argv && __system_argv[0] &&
+      __system_argv[0][0]) {
+    if (FILE* f = std::fopen(RelaunchFile().c_str(), "wb")) {
+      if (loader_data.launch_data_present && !loader_data.launch_data.empty()) {
+        std::fwrite(loader_data.launch_data.data(), 1, loader_data.launch_data.size(), f);
+      }
+      std::fclose(f);
+    }
+    envSetNextLoad(__system_argv[0], __system_argv[0]);
+    const RexSwitchHandle self = RexSwitchHandleFor(pthread_self());
+    auto threads = REX_KERNEL_OBJECTS()->GetObjectsByType<rex::system::XThread>();
+    uint32_t paused = 0;
+    for (auto& thread : threads) {
+      if (!thread->thread()) continue;
+      const RexSwitchHandle handle =
+          RexSwitchHandleFor(reinterpret_cast<pthread_t>(thread->thread()->native_handle()));
+      if (handle == REX_SWITCH_INVALID_HANDLE || handle == self) continue;
+      if (svcSetThreadActivity(handle, 1) == 0) ++paused;
+    }
+    REXKRNL_INFO("[loader] paused {} threads, loading the NRO again", paused);
+    rex::FlushLogging();
+    // Port 935 (mua2-nx): every host thread paused too, then the code blocks' swap undone (each behind its key). Nothing is logged
+    // after the pause: the log writer is paused. A swap that cannot be undone (non-zero) leaves things as before this port.
+    if (REXCVAR_GET(xam_relaunch_pause_host_threads)) RexSwitchPauseOtherThreads();
+    if (REXCVAR_GET(xam_relaunch_restore_code_blocks)) RexCodeBlocksRestore();
+    _exit(0);
+  }
+#endif
 
   // This function does not return.
   REX_KERNEL_STATE()->TerminateTitle();
@@ -322,9 +536,19 @@ u32 XamLoaderGetDvdTrayState_entry(mapped_u32 out_state) {
   return X_STATUS_SUCCESS;
 }
 
-u32 XamSwapDisc_entry(u32 disc_number) {
+// XamSwapDisc(disc, the completion event, the dialog's texts). Port 143 (tw2de_nx, xam_swap_disc_signal): the event
+// set, as the swap is done; without it a multi-disc game waits on it for ever.
+u32 XamSwapDisc_entry(u32 disc_number, ppc_ptr_t<X_KEVENT> completion, u32 texts) {
+  (void)texts;
   // Stub for multi-disc games. Single-disc games (like Blue Dragon's reblue test)
   // don't need this, but the game may look it up dynamically via XexGetProcedureAddress.
+  static const bool signal = REXCVAR_GET(xam_swap_disc_signal);
+  if (signal && completion) {
+    REXKRNL_INFO("XamSwapDisc({}): every disc is the game folder, the swap is done (xam_swap_disc_signal)",
+                 (uint32_t)disc_number);
+    rex::kernel::xboxkrnl::xeKeSetEvent(completion, 1, 0);
+    return X_ERROR_SUCCESS;
+  }
   REXKRNL_DEBUG("XamSwapDisc({}) - stub, returning success", (uint32_t)disc_number);
   return X_STATUS_SUCCESS;
 }
@@ -362,4 +586,19 @@ REX_EXPORT(__imp__XamAlloc, rex::kernel::xam::XamAlloc_entry)
 REX_EXPORT(__imp__XamFree, rex::kernel::xam::XamFree_entry)
 REX_EXPORT(__imp__XamQueryLiveHiveW, rex::kernel::xam::XamQueryLiveHiveW_entry)
 REX_EXPORT(__imp__XamLoaderGetDvdTrayState, rex::kernel::xam::XamLoaderGetDvdTrayState_entry)
-REX_EXPORT(__imp__XamSwapDisc, rex::kernel::xam::XamSwapDisc_entry)
+// ds3-nx (2026-10-24, sdk-patches/0014; port 57): a multi-disc title can take the request over (switch its disc
+// mounts, signal the completion event the guest passes in r4) with rex::kernel::xam::SetSwapDiscHandler (module.h);
+// the stub above stays the default. The handler gets the guest call as it is.
+namespace rex::kernel::xam {
+static void (*g_swap_disc_handler)(PPCContext& ctx, uint8_t* base) = nullptr;
+void SetSwapDiscHandler(void (*handler)(PPCContext& ctx, uint8_t* base)) { g_swap_disc_handler = handler; }
+}  // namespace rex::kernel::xam
+extern "C" REX_FUNC(__imp__XamSwapDisc) {
+  REX_EXPORT_CENSUS("__imp__XamSwapDisc");
+  if (rex::kernel::xam::g_swap_disc_handler) {
+    rex::kernel::xam::g_swap_disc_handler(ctx, base);
+    return;
+  }
+  rex::ppc::HostToGuestFunction<rex::kernel::xam::XamSwapDisc_entry>(ctx, base);
+}
+static rex::ppc::detail::PPCFuncRegistrar _ppc_reg___imp__XamSwapDisc("__imp__XamSwapDisc", &__imp__XamSwapDisc);

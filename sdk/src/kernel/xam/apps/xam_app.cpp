@@ -72,7 +72,7 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
     case 0x00020021: {
       struct message_data {
         char unk_00[64];
-        rex::be<uint32_t> unk_40;  // KeGetCurrentProcessType() < 1 ? 1 : 0
+        rex::be<uint32_t> unk_40;  // KeGetCurrentProcessType < 1 ? 1 : 0
         rex::be<uint32_t> unk_44;  // ? output_ptr ?
         rex::be<uint32_t> unk_48;  // ? overlapped_ptr ?
       }* data = reinterpret_cast<message_data*>(buffer);
