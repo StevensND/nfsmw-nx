@@ -1,11 +1,15 @@
 # How the port draws the game (the native renderer)
 
+> This document describes version 1.0.0 (the Vulkan renderer, one NRO per edition). Its sources are under the tag
+> [`v1.0.0`](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0). Version 2.0.0: [building](../building.md),
+> [renderer](../renderer.md), [editions](../editions.md).
+
 ## In short
 
-- [ReXGlue](glossary.md#rexglue) normally imitates the Xbox 360 GPU. On the Switch that was far too slow for this game:
+- [ReXGlue](../glossary.md#rexglue) normally imitates the Xbox 360 GPU. On the Switch that was far too slow for this game:
   a race ran at about 2 frames per second.
 - So this port draws the game its own way. The game still believes it is talking to an Xbox 360 GPU; the port reads
-  the game's GPU commands and draws the same frame with [Vulkan](glossary.md#vulkan).
+  the game's GPU commands and draws the same frame with [Vulkan](../glossary.md#vulkan).
 - This page explains why the imitation was replaced, how the new renderer works, and what made it fast.
 - The code is in `app/src/nfsmw_nativo_*` ("nativo" means native).
 
@@ -22,9 +26,9 @@ Measured on the console in September 2026, with the first build that worked:
 What the numbers say:
 
 - Removing **all** the GPU work did not make the race faster. So the problem was the CPU: about 80 µs of CPU per draw
-  to imitate the GPU, plus the game's own [Direct3D](glossary.md#direct3d), plus handling the memory faults of the
-  game's memory (see [platform-notes.md](platform-notes.md#exceptions)).
-- Each [resolve](glossary.md#resolve) cost 3 to 4 ms of GPU time.
+  to imitate the GPU, plus the game's own [Direct3D](../glossary.md#direct3d), plus handling the memory faults of the
+  game's memory (see [platform-notes.md](../platform-notes.md#exceptions)).
+- Each [resolve](../glossary.md#resolve) cost 3 to 4 ms of GPU time.
 - Two days of cuts on the imitation side (turning off the game's drawing in strips, removing passes in races, updating
   the shadows less often) only reached about 3.7 FPS in a race.
 
@@ -36,7 +40,7 @@ directly.
 ### The idea: read the game's commands, keep its Direct3D
 
 Other recompiled ports, like Sonic Unleashed and Marathon, replace the game's Direct3D functions: they put their own
-objects in the game's memory and [hook](glossary.md#hook) the functions that create and lock resources. That does not
+objects in the game's memory and [hook](../glossary.md#hook) the functions that create and lock resources. That does not
 fit this game:
 
 - many textures come with their Direct3D description already inside the game data, so they never go through
@@ -45,8 +49,8 @@ fit this game:
 - the device keeps its own copy of the GPU's settings, which the game updates itself.
 
 So the port lets the game's Direct3D run as it is, and reads what it writes: the list of GPU commands (the
-[PM4 ring](glossary.md#pm4-ring)), with its settings, draws, copies and the "frame finished" command (Swap). It never
-imitates the [EDRAM](glossary.md#edram).
+[PM4 ring](../glossary.md#pm4-ring)), with its settings, draws, copies and the "frame finished" command (Swap). It never
+imitates the [EDRAM](../glossary.md#edram).
 
 A few hooks on the game's thread add what the command list does not say:
 
@@ -63,8 +67,8 @@ A few hooks on the game's thread add what the command list does not say:
 
 | Thread | What it does |
 |---|---|
-| Game threads ([guest](glossary.md#guest)) | Run the game and its Direct3D, which writes the command list |
-| [Ring thread](glossary.md#ring-thread) | Reads the commands, keeps track of the GPU settings and records the Vulkan commands |
+| Game threads ([guest](../glossary.md#guest)) | Run the game and its Direct3D, which writes the command list |
+| [Ring thread](../glossary.md#ring-thread) | Reads the commands, keeps track of the GPU settings and records the Vulkan commands |
 | Vertex copy thread | Copies vertex data into the upload buffer, turning the Xbox 360's byte order into the Switch's |
 | Presentation | Composes the final image and shows it |
 
@@ -77,7 +81,7 @@ that thread.
   fence (a signal the GPU gives when it finishes), a 64 MB upload buffer and its own read-back buffers. So the CPU
   records the next frame while the GPU draws the current one, and only waits if the slot it needs is still busy. The
   read-back buffers must be per slot, or two frames would write over each other.
-- **Render targets instead of EDRAM.** The game's [render targets](glossary.md#render-target) become normal Vulkan
+- **Render targets instead of EDRAM.** The game's [render targets](../glossary.md#render-target) become normal Vulkan
   images, and resolves become copies into textures. Many of those copies are not needed: when the next thing the game
   does is clear the target anyway, the port swaps the two images instead of copying ("resolve without copy"). If the
   old content is needed later, it is brought back.
@@ -85,13 +89,13 @@ that thread.
   reading a small image on the CPU. So a few resolved images are written back into the game's memory, in the exact
   Xbox 360 format. Only the 64x64 ones are needed for the exposure to look right, which removed 98 % of this cost.
 - **Showing the frame** goes through ReXGlue's presenter in IMMEDIATE mode (see
-  [platform-notes.md](platform-notes.md#presentation)).
+  [platform-notes.md](../platform-notes.md#presentation)).
 
 ### Each draw
 
 For each draw, the ring thread:
 
-1. reads the drawing settings from its copy of the GPU settings, and works out which [pipeline](glossary.md#pipeline)
+1. reads the drawing settings from its copy of the GPU settings, and works out which [pipeline](../glossary.md#pipeline)
    it needs;
 2. finds the textures in a two-level cache;
 3. copies the vertices (without duplicates) and the indices into the upload buffer, turning their byte order;
@@ -101,7 +105,7 @@ For each draw, the ring thread:
 Lessons that shaped the code (each one cost time to find):
 
 - **Check textures cheaply.** Each texture gets a fingerprint (a hash) of its raw bytes in the game's memory, and is
-  only put back in normal order ("untiled", see [tiling](glossary.md#tiling)) when the fingerprint changes. Textures
+  only put back in normal order ("untiled", see [tiling](../glossary.md#tiling)) when the fingerprint changes. Textures
   that do not change are checked less and less often, down to once every 32 frames. On the PC this took the texture
   work from 66 µs to 4.2 µs per draw in the menu.
 - **Structures that are fingerprinted or compared byte by byte must have no gaps.** A pipeline key with four
@@ -112,7 +116,7 @@ Lessons that shaped the code (each one cost time to find):
   destination and the count from a structure passed by reference got 1.9 times slower: the compiler could not be sure
   that the writes did not change the structure, so it read it again every time.
 - **Do not time everything.** Timers are only read on a sample: one in 128 packets, and one in 8 or 64 draws depending
-  on the timer. See [measuring.md](measuring.md#counters-that-lie).
+  on the timer. See [measuring.md](../measuring.md#counters-that-lie).
 - **Counters that only one thread uses must not be atomic.** The Switch's processor (Cortex-A57, ARMv8.0) has no fast
   atomic instructions, so each atomic `fetch_add` is a slow loop that also disturbs the other cores. About 83,000
   packets per frame were counted that way: 1.1 ms per frame. Before removing an atomic, check every place that writes
@@ -120,8 +124,8 @@ Lessons that shaped the code (each one cost time to find):
 
 ### Pipelines
 
-- A [pipeline](glossary.md#pipeline) is found by its drawing settings, shaders and specialization constants, and
-  created through a Vulkan [pipeline cache](glossary.md#pipeline-cache) saved on the SD card. Without it, creating one
+- A [pipeline](../glossary.md#pipeline) is found by its drawing settings, shaders and specialization constants, and
+  created through a Vulkan [pipeline cache](../glossary.md#pipeline-cache) saved on the SD card. Without it, creating one
   on NVK took about 59 ms (82 ms for the ones created during the first race).
 - On top of that, the port saves **the list of pipelines the game uses** and creates them again on a background thread
   when the game starts, so the first race does not stutter: 113 of 113 pipelines ready in 0.3 s, and none created
@@ -138,17 +142,17 @@ Lessons that shaped the code (each one cost time to find):
   about 20 MB every 40 s of racing, because the game streams new textures into new addresses as the car drives through
   the city.
 - Textures take their memory from big blocks (16 MB each in the released settings) instead of one allocation each,
-  because every allocation is slow on the Switch (see [platform-notes.md](platform-notes.md#nvk-on-horizon)).
+  because every allocation is slow on the Switch (see [platform-notes.md](../platform-notes.md#nvk-on-horizon)).
 - Untiling works on groups of 16 bytes with NEON (the processor's instructions for several values at once). The first
   version, block by block, cost around 30 ms each time a burst of new textures arrived.
 
 ### Game functions in native code
 
 Where the game's own thread was the slowest part, some of its busiest functions were rewritten in C++ and installed as
-[hooks](glossary.md#hook): the material setup, the effect setup, the matrices of each draw, the visibility check, the
+[hooks](../glossary.md#hook): the material setup, the effect setup, the matrices of each draw, the visibility check, the
 drawing of the scenery, the dump of Direct3D settings into the command list, and the code that issues each draw.
 
-Every one is protected by the same [guard](glossary.md#guard):
+Every one is protected by the same [guard](../glossary.md#guard):
 
 - for the first 50,000 to 200,000 calls, and then one in 4,096, the port runs both the native and the original
   function and compares everything they produce;
@@ -179,13 +183,13 @@ moving the sky pass without checking first.
 
 From the first native build to the release, the work went back and forth between two limits: the GPU (shading pixels,
 at 307.2 MHz in handheld mode for most of the project) and the ring thread (CPU time per draw).
-[performance-history.md](performance-history.md) tells it step by step, with the measurements. The main changes:
+[performance-history.md](../performance-history.md) tells it step by step, with the measurements. The main changes:
 
 **GPU**
 
 - shader constants through one buffer (a dynamic uniform buffer) instead of reading them from memory one by one;
 - resolves without copies, and one shadow map copy replaced by taking the minimum of two shadow maps;
-- [ZCULL](glossary.md#zcull) turned on in the driver;
+- [ZCULL](../glossary.md#zcull) turned on in the driver;
 - cleaner translated shaders: merged conditional blocks, no `max(a, a)` moves, no texture size queries;
 - resetting only the GPU query pools the frame will use (2,144 resets per frame were costing 1.2 ms of GPU idle time);
 - less geometry in the shadow map: level of detail and distance limits;
@@ -205,5 +209,5 @@ at 307.2 MHz in handheld mode for most of the project) and the ring thread (CPU 
 
 **Build**
 
-- registers as C++ variables, direct calls, [LTO](glossary.md#lto), [PGO](glossary.md#pgo) and
-  [function ordering](glossary.md#function-ordering) (see [toolchain.md](toolchain.md)).
+- registers as C++ variables, direct calls, [LTO](../glossary.md#lto), [PGO](../glossary.md#pgo) and
+  [function ordering](../glossary.md#function-ordering) (see [toolchain.md](toolchain.md)).

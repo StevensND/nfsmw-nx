@@ -1,10 +1,14 @@
 # How the game's shaders are translated
 
+> This document describes version 1.0.0 (the Vulkan renderer, one NRO per edition). Its sources are under the tag
+> [`v1.0.0`](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0). Version 2.0.0: [building](../building.md),
+> [renderer](../renderer.md), [editions](../editions.md).
+
 ## In short
 
-- The game's [shaders](glossary.md#shader) are small GPU programs written for the Xbox 360 GPU. The Switch GPU cannot
-  run them, so they are translated before playing into [SPIR-V](glossary.md#spir-v), the format Vulkan uses.
-- The translator is [XenosRecomp](glossary.md#xenosrecomp). This port's version is in [`shaders/`](../shaders), and
+- The game's [shaders](../glossary.md#shader) are small GPU programs written for the Xbox 360 GPU. The Switch GPU cannot
+  run them, so they are translated before playing into [SPIR-V](../glossary.md#spir-v), the format Vulkan uses.
+- The translator is [XenosRecomp](../glossary.md#xenosrecomp). This port's version is in [`shaders/`](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0/shaders), and
   every change is inside code marked `NFSMW_RECOMP`, so it can be compared with the original tool.
 - This page explains the path from the disc to the GPU, the fixes needed for the image to look right, the changes
   that made the shaders faster, and how each change was checked.
@@ -20,11 +24,11 @@
    size and physical size, then where the definitions (+12), the constant table (+16) and the microcode (+20) start.
    XenosRecomp expects the later 2008 format, so a small converter rewrites the header first. Older Xbox 360 games
    probably need the same.
-3. **Translate** the [microcode](glossary.md#microcode) to [HLSL](glossary.md#hlsl) with XenosRecomp and a shared
+3. **Translate** the [microcode](../glossary.md#microcode) to [HLSL](../glossary.md#hlsl) with XenosRecomp and a shared
    header file, `shader_common.h`.
-4. **Compile** the HLSL to SPIR-V with [DXC](glossary.md#dxc).
+4. **Compile** the HLSL to SPIR-V with [DXC](../glossary.md#dxc).
 5. **Pack** all the SPIR-V shaders, and the extra information the renderer needs, into one file: `nfsmw_shaders.nfsp`,
-   the [shader library](glossary.md#shader-library). Each shader is found in it by a fingerprint (a hash) of its
+   the [shader library](../glossary.md#shader-library). Each shader is found in it by a fingerprint (a hash) of its
    microcode.
 
 The library is made from the game's data, so it cannot be shared. The installer page does steps 1 to 5 in the browser,
@@ -34,7 +38,7 @@ The page then checks the SHA-256 of the result against the value expected for th
 While playing, the renderer finds the pixel shader of each draw by its microcode. **Vertex shaders cannot be found
 that way**: when the game's Direct3D uses a vertex shader, it changes its microcode on the spot (it reorders the
 instructions that read the vertices, rewrites how they read them for each vertex layout, and replaces the outputs the
-pixel shader does not use). So the renderer [hooks](glossary.md#hook) the functions that create shaders and notes which
+pixel shader does not use). So the renderer [hooks](../glossary.md#hook) the functions that create shaders and notes which
 original container each one comes from (see [native-renderer.md](native-renderer.md)).
 
 Small variations of a shader are chosen with **specialization constants** (values fixed when the pipeline is created)
@@ -65,12 +69,12 @@ Each of these caused a visible defect before it was found.
 ## Changes that made the shaders faster
 
 On the console, the GPU's limit was shading pixels (at 307.2 MHz in handheld mode for most of the project, see
-[performance-history.md](performance-history.md)), so the quality of the translated shaders matters directly.
+[performance-history.md](../performance-history.md)), so the quality of the translated shaders matters directly.
 
 ### Constants through a uniform buffer
 
-Before, the translated shaders read every constant through a 64-bit pointer (`RawBufferLoad`). [NAK](glossary.md#nak)
-turns that into loads from main memory: 12 to 81 of them per pixel shader. [NVK](glossary.md#nvk) can put a dynamic
+Before, the translated shaders read every constant through a 64-bit pointer (`RawBufferLoad`). [NAK](../glossary.md#nak)
+turns that into loads from main memory: 12 to 81 of them per pixel shader. [NVK](../glossary.md#nvk) can put a dynamic
 uniform buffer into the GPU's fast constant memory, even on this old GPU generation. Reading the constants from a
 dynamic uniform buffer instead:
 
@@ -142,7 +146,7 @@ is the package version, so otherwise the console keeps using the old compiled sh
   alter the result. This proved the block merging correct on all 207 shaders.
 - **Same memory reads both ways**, as with the constant buffer change.
 - **Comparing images in a paused race**, switching the setting every few seconds in the same session and comparing
-  only the pixels that do not change within each mode (see [measuring.md](measuring.md)).
+  only the pixels that do not change within each mode (see [measuring.md](../measuring.md)).
 - **Diagnostic shaders.** Replace one output with bands of in-between values, to see which step goes wrong on the
   console.
 - **Count instructions on specialized SPIR-V**, with the specialization values the pipelines really use. Counting on

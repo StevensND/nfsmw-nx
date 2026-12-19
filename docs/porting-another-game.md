@@ -35,7 +35,7 @@ Two things from this repository help here:
 - **`share_registers`**, an option of the code generator (in `sdk/src/codegen/builders`). The translated code keeps
   the Xbox 360 processor's registers (its working slots) in normal C++ variables. This option lets the pieces of a
   split function share those variables, which is what makes it safe, and it saves a lot of CPU on the Switch's slow
-  cores. [toolchain.md](toolchain.md) explains it.
+  cores. [toolchain.md](1.0/toolchain.md) explains it.
 
 ## 2. Move it to the Switch system
 
@@ -60,7 +60,7 @@ The problems that cost the most time are explained in [platform-notes.md](platfo
 ReXGlue's graphics imitate the Xbox 360 GPU: they translate its commands, imitate its [EDRAM](glossary.md#edram) and
 convert shaders while playing. That works on the Switch, and it is the right way to see the first frames and check that
 the game logic runs. But on the Switch it was far too slow for this game, a few frames per second.
-[native-renderer.md](native-renderer.md) explains why.
+[native-renderer.md](1.0/native-renderer.md) explains why.
 
 So the port has its own renderer. The game keeps using its own [Direct3D](glossary.md#direct3d), which writes its
 list of GPU commands (the [PM4 ring](glossary.md#pm4-ring)) as always. A thread of the port, the
@@ -88,7 +88,7 @@ replace anything.
    [XenosRecomp](glossary.md#xenosrecomp) turns it into [HLSL](glossary.md#hlsl), and [DXC](glossary.md#dxc) turns
    the HLSL into [SPIR-V](glossary.md#spir-v).
 2. Put everything in a [shader library](glossary.md#shader-library), where each shader is found by a fingerprint (a
-   hash) of its microcode. The tools are in `shaders/`, and [shaders.md](shaders.md) explains them.
+   hash) of its microcode. The tools are in `shaders/`, and [shaders.md](1.0/shaders.md) explains them.
 
 XenosRecomp needed several fixes for this game. Some translation choices also changed the GPU time a lot: passing
 the shader constants in one buffer, and turning conditional blocks into straight code. The installer page shows how to
@@ -110,11 +110,11 @@ Read [measuring.md](measuring.md) before you optimize anything. The key points:
 In the order they paid off here ([performance-history.md](performance-history.md) has the numbers):
 
 - **The build:** direct calls between translated functions, [LTO](glossary.md#lto), [PGO](glossary.md#pgo) and
-  [function ordering](glossary.md#function-ordering). See [toolchain.md](toolchain.md).
+  [function ordering](glossary.md#function-ordering). See [toolchain.md](1.0/toolchain.md).
 - **The game's own busy waits.** The Xbox 360 Direct3D waits for the GPU and for other threads by spinning: checking
   again and again without resting. On three slow cores, that steals time from the threads that do real work.
 - **CPU cost of each draw in the renderer:** caches instead of repeating work, no memory allocations and no log lines
-  on the ring thread, no duplicate uploads, and a cheaper path through the driver (see [mesa.md](mesa.md)).
+  on the ring thread, no duplicate uploads, and a cheaper path through the driver (see [mesa.md](1.0/mesa.md)).
 - **GPU time:** fewer pixels shaded ([ZCULL](glossary.md#zcull)), cheaper shaders, and skipping work the Xbox 360
   needed but the Switch does not, like drawing in strips for the EDRAM.
 - **Native replacements** of the busiest game functions, each with its guard.
@@ -123,7 +123,7 @@ In the order they paid off here ([performance-history.md](performance-history.md
 
 - Lowering the internal resolution did not help: the frame was not limited by resolution, and it cost time.
 - Half-precision math at double speed (FP16) and variable rate shading: the shader compiler, NAK, does not support them
-  on this GPU (see [mesa.md](mesa.md)).
+  on this GPU (see [mesa.md](1.0/mesa.md)).
 - Extended dynamic state in NVK, to change pipelines less often: each change got slower, so it was a loss.
 - Overclocking hides problems instead of solving them. This port was measured and tuned at the console's normal
   clocks.

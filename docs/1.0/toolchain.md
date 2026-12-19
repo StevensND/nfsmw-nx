@@ -1,16 +1,20 @@
 # From the game's code to the NRO (the toolchain)
 
+> This document describes version 1.0.0 (the Vulkan renderer, one NRO per edition). Its sources are under the tag
+> [`v1.0.0`](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0). Version 2.0.0: [building](../building.md),
+> [renderer](../renderer.md), [editions](../editions.md).
+
 ## In short
 
-- This page explains how the game's Xbox 360 code becomes a Switch program (an [NRO](glossary.md#nro)), and the
+- This page explains how the game's Xbox 360 code becomes a Switch program (an [NRO](../glossary.md#nro)), and the
   compiler options that make it faster.
-- Almost all of it works the same for any other game built with [ReXGlue](glossary.md#rexglue) for the Switch.
-- For the exact commands, see [building.md](building.md). This page explains what those commands do and why.
+- Almost all of it works the same for any other game built with [ReXGlue](../glossary.md#rexglue) for the Switch.
+- For the exact commands, see [building.md](../building.md). This page explains what those commands do and why.
 
 ## The path from the game to the NRO
 
 1. **Translate the game to C++, on the PC.** ReXGlue's code generator (`rexglue codegen`, built for Windows from
-   [`sdk/`](../sdk), which has this port's changes) reads the game's `default.xex` and writes C++: one C++ function for
+   [`sdk/`](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0/sdk), which has this port's changes) reads the game's `default.xex` and writes C++: one C++ function for
    each function of the game. This code is made from the game, so it is never shared: everyone makes it from their own
    copy.
 2. **Fix up the generated code.** Two tools run after every code generation:
@@ -18,14 +22,14 @@
      were split in pieces (see [Registers as C++ locals](#registers-as-c-locals)).
    - `tools/llamadas_directas.py` ("direct calls") makes calls between game functions direct, so the compiler can
      optimize them (see [Direct calls](#direct-calls)).
-3. **Compile for the Switch** with devkitA64 (GCC 16), through CMake and Ninja, with [LTO](glossary.md#lto),
-   [PGO](glossary.md#pgo) and [function ordering](glossary.md#function-ordering). The result is packed as an NRO.
+3. **Compile for the Switch** with devkitA64 (GCC 16), through CMake and Ninja, with [LTO](../glossary.md#lto),
+   [PGO](../glossary.md#pgo) and [function ordering](../glossary.md#function-ordering). The result is packed as an NRO.
 4. **Check the result** before you share a build:
    - `nm nfsmw | grep " _start$"` must print the address `0000000000000000`. If not, the NRO will not start (see
      [Function ordering](#function-ordering)).
    - `tools/comprobar_clave_textura.py` ("check texture key") checks one piece of compiled code in the final program
      (see [the xxHash pitfall](#an-lto-and-pgo-pitfall-strict-aliasing-in-xxhash)).
-   - The number of installed [hooks](glossary.md#hook) must be the same as in the build you started from.
+   - The number of installed [hooks](../glossary.md#hook) must be the same as in the build you started from.
 
 ## CMake on Windows
 
@@ -88,7 +92,7 @@ reads `ctx.lr` in 21 places).
 ## Direct calls
 
 **The problem:** with GCC, `DEFINE_REX_FUNC` makes each game function `sub_XXXXXXXX` a **weak** alias of
-`__imp__sub_XXXXXXXX`. A weak alias is a name that a [hook](glossary.md#hook) (`REX_HOOK_RAW`) can replace when the
+`__imp__sub_XXXXXXXX`. A weak alias is a name that a [hook](../glossary.md#hook) (`REX_HOOK_RAW`) can replace when the
 program is linked. The generated code always calls `sub_XXXXXXXX`. But the compiler can never inline a call through a
 weak alias (copy the called function into the caller), not in the same file and not with LTO, so LTO could barely
 improve the game code.
@@ -106,13 +110,13 @@ has no hook: 79,612 of the 83,077 calls in this game.
 
 ## LTO
 
-[LTO](glossary.md#lto) is only used for the Switch build. Both the translated game and the app are compiled with
+[LTO](../glossary.md#lto) is only used for the Switch build. Both the translated game and the app are compiled with
 `-flto -fno-fat-lto-objects` and linked with `-flto=2 -flto-partition=balanced`. The link needs a lot of memory on the
 build machine: watch the free memory, and keep the number of LTO jobs low.
 
 ## PGO with GCC 16 on Horizon
 
-[PGO](glossary.md#pgo) takes two builds, from the same build folder, with the same generated code and the same
+[PGO](../glossary.md#pgo) takes two builds, from the same build folder, with the same generated code and the same
 sources:
 
 1. **The recording build** (`-fprofile-generate`, LTO off). For this game it took 66 minutes to build, and made an
@@ -146,10 +150,10 @@ Traps, each of which cost a build:
   through a macro in a system header. Use `-Wsystem-headers` to see them, and try a deliberately broken profile once,
   to prove that the matching really works.
 
-**Using the profile for another edition.** Other [editions](glossary.md#edition) of the game are different programs,
+**Using the profile for another edition.** Other [editions](../glossary.md#edition) of the game are different programs,
 with their functions at other addresses, so the function names are different. `tools/editions` translates the profile
 of the main edition to another one: it renames the counters of each function using the address map between the two
-programs. The other edition is then built from the same folder paths as the main one. See [editions.md](editions.md).
+programs. The other edition is then built from the same folder paths as the main one. See [editions.md](../editions.md).
 
 ## Function ordering
 
@@ -195,6 +199,6 @@ against 1,743).
 ## Rebuilding the Vulkan driver
 
 The NRO includes Mesa, taken from an SDK folder on your PC (see [mesa.md](mesa.md) and
-[mesa/README.md](../mesa/README.md)). After you install a new build of the driver, **delete the linked program**
+[mesa/README.md](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0/mesa/README.md)). After you install a new build of the driver, **delete the linked program**
 before you build the NRO. Ninja does not watch that library, so it says "no work to do" and packs the old driver.
 Check that the new code is really in the program, for example by looking for a text that only the new code has.

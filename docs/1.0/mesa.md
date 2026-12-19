@@ -1,16 +1,20 @@
 # The graphics driver: Mesa, NVK and NAK on the Switch
 
+> This document describes version 1.0.0 (the Vulkan renderer, one NRO per edition). Its sources are under the tag
+> [`v1.0.0`](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0). Version 2.0.0: [building](../building.md),
+> [renderer](../renderer.md), [editions](../editions.md).
+
 ## In short
 
-- The port draws with [Vulkan](glossary.md#vulkan). On the Switch, the Vulkan driver is [NVK](glossary.md#nvk), the
-  open source driver for NVIDIA GPUs from the [Mesa](glossary.md#mesa) project. Its shader compiler is
-  [NAK](glossary.md#nak).
+- The port draws with [Vulkan](../glossary.md#vulkan). On the Switch, the Vulkan driver is [NVK](../glossary.md#nvk), the
+  open source driver for NVIDIA GPUs from the [Mesa](../glossary.md#mesa) project. Its shader compiler is
+  [NAK](../glossary.md#nak).
 - It runs on the Switch thanks to [danfromtico/mesa-switch](https://github.com/danfromtico/mesa-switch), which adds
   the Switch-specific part (it talks to the Switch's GPU driver: channels, memory through NvMap, fences) and builds one
   library, `libvulkan.a`, for homebrew programs. That library, with NAK inside, is included in the NRO.
-- Everything this port changed is in one file, [mesa/mesa-switch-nfsmw.patch](../mesa/mesa-switch-nfsmw.patch),
+- Everything this port changed is in one file, [mesa/mesa-switch-nfsmw.patch](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0/mesa/mesa-switch-nfsmw.patch),
   made against commit `1a8c1a66d6f` of mesa-switch.
-- This page explains why each change was made and what it gained. [mesa/README.md](../mesa/README.md) has the steps to
+- This page explains why each change was made and what it gained. [mesa/README.md](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0/mesa/README.md) has the steps to
   get the source, the list of files and how to rebuild.
 
 ## Building Mesa for the Switch on Windows
@@ -50,7 +54,7 @@ not notice a library that changed outside its build folder, and would keep the o
 
 **Why it matters:** a race frame is dominated by shading pixels. At one point the scene pass alone was half of the GPU
 time: millions of pixels, with a few hundred operations each. Anything that does not remove pixels, or make them
-cheaper, barely changes the frame rate. [ZCULL](glossary.md#zcull) is the GPU's own early depth test: it throws away
+cheaper, barely changes the frame rate. [ZCULL](../glossary.md#zcull) is the GPU's own early depth test: it throws away
 pixels that are hidden behind others before their shader runs.
 
 In mesa-switch, the ZCULL code was left out for the Switch (`#ifndef __SWITCH__` in `nvk_image.c`). Turning it back on
@@ -121,13 +125,13 @@ The patch also brings fixes from later versions of mesa-switch, among them:
 - query pools without GPU caching;
 - a GPU hang with a memory read inside a hardware loop.
 
-[platform-notes.md](platform-notes.md) explains what Vulkan calls cost on this platform (fences, submits, memory
+[platform-notes.md](../platform-notes.md) explains what Vulkan calls cost on this platform (fences, submits, memory
 allocation).
 
 ## The draw path: less CPU per draw
 
 A race frame records about 2,000 draws on the CPU, and the thread that records them (the
-[ring thread](glossary.md#ring-thread)) was the slowest part for a long time (see
+[ring thread](../glossary.md#ring-thread)) was the slowest part for a long time (see
 [native-renderer.md](native-renderer.md)). Part of the cost of each draw is inside NVK: binding the pipeline, the
 descriptor sets and the constant buffers, and writing the GPU state. The patch adds, only for the Switch:
 

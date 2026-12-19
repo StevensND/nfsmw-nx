@@ -1,7 +1,11 @@
 # Building on Linux (and WSL)
 
-[building.md](building.md) describes the build as it was done on Windows. Everything except the graphics driver works
-on Linux too, with a few differences, and the driver has its own Linux build in [`mesa/linux/`](../mesa/linux). This
+> This document describes version 1.0.0 (the Vulkan renderer, one NRO per edition). Its sources are under the tag
+> [`v1.0.0`](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0). Version 2.0.0: [building](../building.md),
+> [renderer](../renderer.md), [editions](../editions.md).
+
+[building.md](../building.md) describes the build as it was done on Windows. Everything except the graphics driver works
+on Linux too, with a few differences, and the driver has its own Linux build in [`mesa/linux/`](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0/mesa/linux). This
 page is the whole route on Linux. It was done on Ubuntu 24.04 inside WSL 2, building the USA edition; steps that are
 the same as in building.md link there.
 
@@ -80,8 +84,8 @@ The scripts are run with `bash` and Python is `python3`:
 REXGLUE=sdk/out/linux-amd64/rexglue PYTHON=python3 bash tools/codegen.sh app
 ```
 
-For another edition, follow [editions.md](editions.md). The USA edition does not need the Spanish executable: see
-[Building the USA edition with only a USA executable](editions.md#building-the-usa-edition-with-only-a-usa-executable).
+For another edition, follow [editions.md](../editions.md). The USA edition does not need the Spanish executable: see
+[Building the USA edition with only a USA executable](../editions.md#building-the-usa-edition-with-only-a-usa-executable).
 Matching a new edition (`emparejar.py`) needs the decompressed images of both executables. The code generator writes
 the image of the executable in a manifest and stops, without translating anything, when `REXGLUE_VOLCAR_IMAGEN` names
 a file:
@@ -146,4 +150,4 @@ Then run the checks of [toolchain.md](toolchain.md) (`_start` at address 0 with
 ## 7. Shaders and the SD card
 
 The shader library is the same for a build made on Linux: use the one the installer page made from your disc, or
-build it as in building.md. Copy the NRO to the SD card as in [step 8 of building.md](building.md#8-copy-it-to-the-sd-card).
+build it as in building.md. Copy the NRO to the SD card as in [step 8 of building.md](../building.md#8-copy-it-to-the-sd-card).

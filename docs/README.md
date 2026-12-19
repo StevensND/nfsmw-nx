@@ -12,26 +12,26 @@ This is the path the game follows, from the Xbox 360 disc to the Switch screen:
 
 1. **The game's code is translated.** The game's program, `default.xex`, is written for the Xbox 360's processor. It
    is translated to C++ with [ReXGlue](glossary.md#rexglue) and compiled into an NRO for the Switch.
-   See [toolchain.md](toolchain.md).
+   See [building.md](building.md).
 2. **The game gets a fake Xbox 360 around it.** When the game runs, ReXGlue gives it what it would find on an Xbox 360:
    files, memory, threads, audio and controllers. The Switch part of that is in `sdk/`.
    See [platform-notes.md](platform-notes.md).
-3. **The game draws as usual, and the port draws the same thing on the Switch.** The game writes its list of GPU
-   commands, as it always did. The port's renderer reads that list and draws the same frame with Vulkan.
-   See [native-renderer.md](native-renderer.md).
+3. **The game draws as usual, and the port draws the same thing on the Switch.** The port takes the place of the
+   Direct3D functions inside the game and draws each frame with deko3d, the Switch's native graphics API.
+   See [renderer.md](renderer.md).
 4. **The shaders are translated ahead of time.** The game's small GPU programs are converted before playing. The
-   installer page does it from the user's own disc. See [shaders.md](shaders.md).
-5. **Vulkan runs on a driver inside the NRO.** The driver is NVK, from the Mesa project, with this port's changes.
-   See [mesa.md](mesa.md).
+   installer page does it from the user's own disc, and the console compiles them the first time they are used.
+5. **One NRO runs every edition.** It moves the data of the player's `default.xex` to the layout its code expects.
+   See [editions.md](editions.md).
 6. **Audio and cutscenes are decoded on the Switch.** See [audio-and-video.md](audio-and-video.md).
 
 ## What to read, depending on what you want
 
 | You want to... | Read |
 |---|---|
-| Build the port yourself | [building.md](building.md), or [building-linux.md](building-linux.md) on Linux and WSL |
-| Port another Xbox 360 game | [porting-another-game.md](porting-another-game.md), then [native-renderer.md](native-renderer.md), [shaders.md](shaders.md) and [platform-notes.md](platform-notes.md) |
-| Make a port faster | [measuring.md](measuring.md) first, then [performance-history.md](performance-history.md), [toolchain.md](toolchain.md) and [mesa.md](mesa.md) |
+| Build the port yourself | [building.md](building.md) |
+| Port another Xbox 360 game | [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base), the base this port is built on, then [porting-another-game.md](porting-another-game.md) and [platform-notes.md](platform-notes.md) |
+| Make a port faster | [measuring.md](measuring.md) first, then [performance-history.md](performance-history.md) |
 | Support another edition or language of the game | [editions.md](editions.md) |
 | Make SaltyNX (FPS, resolution, ReverseNX-RT) work with your homebrew program | [console-overlays.md](console-overlays.md) |
 
@@ -40,16 +40,19 @@ This is the path the game follows, from the Xbox 360 disc to the Switch screen:
 | Document | What it explains |
 |---|---|
 | [glossary.md](glossary.md) | Every technical word, in plain words |
-| [building.md](building.md) | How to build the NRO, the driver and the shader library, step by step |
-| [building-linux.md](building-linux.md) | The same build on Linux and WSL, and what is different there |
+| [building.md](building.md) | How to build the NRO and the shader file, step by step |
 | [porting-another-game.md](porting-another-game.md) | What you can reuse for another game, and in which order to work |
-| [native-renderer.md](native-renderer.md) | How the port draws the game with Vulkan |
-| [shaders.md](shaders.md) | How the game's shaders are translated, and what had to be fixed |
-| [toolchain.md](toolchain.md) | How the game's code is translated and compiled, and the build options that make it faster |
-| [mesa.md](mesa.md) | The graphics driver and this port's changes to it |
+| [renderer.md](renderer.md) | How the port draws the game with deko3d |
 | [platform-notes.md](platform-notes.md) | Things about the Switch system that cost a lot of time to find out |
 | [audio-and-video.md](audio-and-video.md) | The game's audio and cutscenes on the Switch |
 | [console-overlays.md](console-overlays.md) | How to make SaltyNX work with a homebrew program: FPS and resolution in the console overlays, and ReverseNX-RT |
 | [editions.md](editions.md) | How every edition and language of the game is supported |
 | [measuring.md](measuring.md) | How to measure performance on the console without being misled |
 | [performance-history.md](performance-history.md) | How the frame rate went from a few FPS to about 30, step by step |
+
+## Version 1.0.0
+
+[1.0/](1.0/) keeps the documents of the first version, which are still useful for a port that draws with Vulkan:
+[its renderer](1.0/native-renderer.md), [the shader translation](1.0/shaders.md), [the Mesa driver](1.0/mesa.md),
+[the build options](1.0/toolchain.md) and [the build on Linux and WSL](1.0/building-linux.md). The audio, platform,
+measuring and overlay documents were written for it too, and most of what they say still holds.

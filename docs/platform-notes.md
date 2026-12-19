@@ -64,7 +64,7 @@ measure and optimise against them:
   stacks and Mesa, GPU memory included. The GPU part can be read from Vulkan's memory budget
   (`VK_EXT_memory_budget`): in a race, about 480-515 MB used of 1.4-1.5 GB budgeted. So there is room for more
   buffers: each work slot of the renderer (the buffers of one more frame in flight, see
-  [native-renderer.md](native-renderer.md)) costs 64 MB, and the renderer uses three.
+  [native-renderer.md](1.0/native-renderer.md)) costs 64 MB, and the renderer uses three.
 
 ## Guest memory
 
@@ -164,7 +164,7 @@ These notes are for programs that change the console's clock speeds.
 
 ## NVK on Horizon
 
-This port uses danfromtico's Switch port of Mesa 26.2.1, with the changes described in [mesa.md](mesa.md). This is
+This port uses danfromtico's Switch port of Mesa 26.2.1, with the changes described in [mesa.md](1.0/mesa.md). This is
 how that driver behaves on the console:
 
 - **GPU timestamps run at another rate than the driver says.** `timestampPeriod` says one unit is 1 ns, but the
@@ -206,7 +206,7 @@ how that driver behaves on the console:
   entries, not by megabytes. Its size setting, `NOUVEAU_HORIZON_BO_CACHE_MB`, is 128 MB by default.
 - **Driver options are environment variables.** The driver reads them with `getenv` when the Vulkan instance and the
   devices are created, so they must be set before creating the instance. In this port you write them in the setting
-  `nfsmw_mesa_entorno` of `nfsmw.toml` (see [mesa/README.md](../mesa/README.md)). Useful ones:
+  `nfsmw_mesa_entorno` of `nfsmw.toml` (see [mesa/README.md](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0/mesa/README.md)). Useful ones:
   `MESA_SHADER_CACHE_DISABLE` (turns off the shader cache on the SD card, below), `NVK_SWITCH_PERF_LOG` (counters and
   timers of the driver's Horizon code, for diagnostics), `NVK_SWITCH_CPU_WRITE_MEM_UNCACHED` (whether memory the CPU
   only writes to skips the CPU cache; on by default) and `NOUVEAU_HORIZON_BO_CACHE_MB`.
@@ -215,13 +215,13 @@ how that driver behaves on the console:
   threads with 8 MB stacks. If the application keeps its own [pipeline cache](glossary.md#pipeline-cache)
   (`VkPipelineCache`), the disk cache only duplicates it: turn it off with `MESA_SHADER_CACHE_DISABLE`. This port
   turns it off by default (setting `nfsmw_mesa_cache_disco`). Both caches are thrown away when the compiler revision
-  in the driver's compiler flags changes (the number in `nvk_shader.c`, see [mesa/README.md](../mesa/README.md)).
+  in the driver's compiler flags changes (the number in `nvk_shader.c`, see [mesa/README.md](https://github.com/StevensND/nfsmw-nx/tree/v1.0.0/mesa/README.md)).
 - **Creating a pipeline is slow.** (A [pipeline](glossary.md#pipeline) is the shaders and GPU state of a draw,
   compiled together.) Without a cache it took about 59 ms per pipeline on the console: 112 pipelines in 6.6 s. Save a
   `VkPipelineCache` and, on top of it, a list of the pipelines the game uses, so they can be created on a background
-  thread before they are needed. See [native-renderer.md](native-renderer.md).
+  thread before they are needed. See [native-renderer.md](1.0/native-renderer.md).
 - **[ZCULL](glossary.md#zcull) is compiled out** of the Switch build of NVK in danfromtico's port. ZCULL (hierarchical
-  Z) lets the GPU skip pixels hidden behind others before shading them. See [mesa.md](mesa.md) for what it takes to
+  Z) lets the GPU skip pixels hidden behind others before shading them. See [mesa.md](1.0/mesa.md) for what it takes to
   enable it and what it gave.
 
 ## Presentation
