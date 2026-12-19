@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 
+#include <rex/memory/utils.h>  // port 615: GetTLSValueFast (load_and_swap)
 #include <rex/platform.h>
 #include <rex/thread/fiber.h>
 #include <rex/system/thread_state.h>
@@ -289,6 +290,11 @@ struct X_KTHREAD {
 };
 static_assert_size(X_KTHREAD, 0xAB0);
 
+// culdcept-nx (2026-11-19): a function every game thread runs as it enters a kernel wait or a sleep (XObject::Wait,
+// SignalAndWait, WaitMultiple, XThread::Delay); nullptr = none. Renut sets it to run the GPU callbacks the render
+// thread has reached (xthread.cpp, ApplyGuestCoreLayoutAtWait).
+void SetGuestWaitHook(void (*hook)());
+
 class XThread : public XObject {
  public:
   static const XObject::Type kObjectType = XObject::Type::Thread;
@@ -314,6 +320,9 @@ class XThread : public XObject {
   static bool IsInThread(XThread* other);
   static bool IsInThread();
   static XThread* GetCurrentThread();
+  // prototype-nx (2026-12-06): the guest stack's bounds (high, low) for a back-chain walk
+  uint32_t guest_stack_top() const { return stack_base_; }
+  uint32_t guest_stack_bottom() const { return stack_limit_; }
   static uint32_t GetCurrentThreadHandle();
   static uint32_t GetCurrentThreadId();
 
@@ -323,6 +332,10 @@ class XThread : public XObject {
 
   static uint32_t GetLastError();
   static void SetLastError(uint32_t error_code);
+
+  // pokersmash-nx (kernel_main_thread_cpu0): takes the round-robin's next processor number (the one a thread created
+  // without a processor mask gets) and drops it.
+  static void SkipFakeCpuNumber();
 
   const CreationParams* creation_params() const { return &creation_params_; }
   uint32_t tls_ptr() const { return tls_static_address_; }
@@ -371,6 +384,14 @@ class XThread : public XObject {
 
   bool GetTLSValue(uint32_t slot, uint32_t* value_out);
   bool SetTLSValue(uint32_t slot, uint32_t value);
+  // Port 615 (f3-nx v1.0.2, kernel_tls_get_value_fast): GetTLSValue's read from the guest memory base the caller has (no
+  // memory lookup), 0 where GetTLSValue fails. Its bound is GetTLSValue's (slot * 4 up to the TLS's total size, as
+  // xboxkrnl, which has no error branch), counted in 64 bits: a slot past 2^30 answers 0 instead of wrapping.
+  uint32_t GetTLSValueFast(uint32_t slot, const uint8_t* base) const {
+    if (uint64_t(slot) * 4 > tls_total_size_)
+      return 0;
+    return rex::memory::load_and_swap<uint32_t>(base + uint32_t(tls_dynamic_address_ + slot * 4));
+  }
 
   uint32_t suspend_count();
   X_STATUS Resume(uint32_t* out_suspend_count = nullptr);

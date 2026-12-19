@@ -10,6 +10,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 #pragma once
+#include <memory>
 #include <rex/ui/imgui_dialog.h>
 #include <array>
 #include <cstdint>
@@ -26,7 +27,18 @@ struct FrameStats {
 
 // true while the debug overlay exists. On Switch, with it open, L+R and the right stick move it, and
 // the input driver does not pass L, R or that stick to the game while L and R are held.
-bool DebugOverlayAbierto();
+bool DebugOverlayOpen();
+
+// nfsmw-nx (its SDK of 04/11): the app can give another overlay for this shortcut (NFSMW's performance panels). When
+// the factory returns nullptr the usual one shows.
+using OverlayFactory =
+    std::function<std::unique_ptr<ImGuiDialog>(ImGuiDrawer*, const std::filesystem::path& config)>;
+void RegisterOwnOverlay(OverlayFactory factory);
+OverlayFactory& OwnOverlay();
+// So the input driver treats that overlay as this one: L, R and the sticks do not reach the game while L and R are held.
+void MarkDebugOverlay(int delta);
+// From its drawing, which cannot destroy itself: done afterwards, on the UI thread.
+void RequestCloseDebugOverlay();
 
 class DebugOverlayDialog : public ImGuiDialog {
  public:

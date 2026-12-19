@@ -251,6 +251,10 @@ class CommandProcessor {
   uint32_t read_ptr_index_ = 0;
   uint32_t read_ptr_update_freq_ = 0;
   uint32_t read_ptr_writeback_ptr_ = 0;
+  // Port 770: the primary buffer being read (null outside ExecutePrimaryBuffer) and where its current packet starts, for
+  // WAIT_REG_MEM. The command processor's thread only.
+  memory::RingBuffer* primary_reader_ = nullptr;
+  uint32_t primary_packet_start_ = 0;
 
   std::unique_ptr<rex::thread::Event> write_ptr_index_event_;
   std::atomic<uint32_t> write_ptr_index_;

@@ -13,7 +13,14 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <random>
+#include <thread>
 
+#include <rex/cvar.h>
+#include <rex/kernel/guest_random.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
@@ -39,6 +46,40 @@
 extern "C" {
 #include "aes_128/aes.h"
 }
+
+// Port 522 (lp3-nx, 2026-11-30): rex/kernel/guest_random.h.
+REXCVAR_DEFINE_BOOL(lp3_guest_random, true, "Kernel",
+                    "XNetRandom and XeCryptRandom give random bytes, as the console does (lp3-nx: the constant fills "
+                    "gave every GUID a game made the same value, and Unreal Engine 3's checkpoints, which keep actors "
+                    "by GUID, mixed them up on a reload). false: the constant fills (0xBB, 0xFD) as before. Read once")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace rex::kernel {
+
+bool GuestRandomOn() {
+  static const bool on = REXCVAR_GET(lp3_guest_random);
+  return on;
+}
+
+void FillGuestRandom(void *out, size_t n) {
+  thread_local GuestRandomState state;
+  thread_local bool seeded = false;
+  if (!seeded) {
+    uint64_t seed = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                    (uint64_t(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 1) ^
+                    uint64_t(reinterpret_cast<uintptr_t>(&state));
+    try {  // a C library without a random device throws here: the clock, the thread and the address then
+      std::random_device device;
+      seed ^= (uint64_t(device()) << 32) ^ uint64_t(device());
+    } catch (...) {
+    }
+    GuestRandomSeed(state, seed);
+    seeded = true;
+  }
+  GuestRandomFill(state, static_cast<uint8_t *>(out), n);
+}
+
+}  // namespace rex::kernel
 
 namespace rex::kernel::xboxkrnl {
 
@@ -327,7 +368,14 @@ u32 XeCryptBnDwLePkcs1Verify_entry(mapped_void hash, mapped_void sig, u32 size) 
 }
 
 void XeCryptRandom_entry(mapped_void buf, u32 buf_size) {
-  std::memset(buf, 0xFD, buf_size);
+  // Port 522 (lp3-nx, 2026-11-30; rex/kernel/guest_random.h): random bytes, as the console gives; the constant fill with
+  // lp3_guest_random off.
+  if (!buf || !buf_size)
+    return;
+  if (GuestRandomOn())
+    FillGuestRandom(static_cast<void *>(buf), buf_size);
+  else
+    std::memset(buf, 0xFD, buf_size);
 }
 
 struct XECRYPT_DES_STATE {

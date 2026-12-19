@@ -15,6 +15,7 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
+#include <rex/system/kernel_exact_rules.h>
 #include <rex/system/lzx.h>
 #include <rex/system/util/xex2_info.h>
 #include <rex/types.h>
@@ -147,17 +148,35 @@ int lzx_decompress(const void* lzx_data, size_t lzx_len, void* dest, size_t dest
   return result_code;
 }
 
+// Port 584 (upstream ReXGlue SDK v0.13.0 1ee4530, github.com/rexglue/rexglue-sdk, BSD-3-Clause): dest_size non-zero
+// (the XEX loader's xex_delta_patch_bounds, on by default): each entry is checked to lie in its patch, and its target
+// and source in dest_size bytes, before it is applied; one that doesn't fails the patch (1, upstream's code) where the
+// base wrote past the header or image. The list also ends where fewer than an entry header's 12 bytes are left.
+// 0: as before (unchecked).
 int lzxdelta_apply_patch(rex::xex2_delta_patch* patch, size_t patch_len, uint32_t window_size,
-                         void* dest) {
+                         void* dest, size_t dest_size) {
   void* patch_end = (char*)patch + patch_len;
   auto* cur_patch = patch;
 
   while (patch_end > cur_patch) {
+    const size_t entry_offset = size_t((char*)cur_patch - (char*)patch);
+    if (dest_size && patch_len - entry_offset < 12)
+      break;
     int patch_sz = -4;  // 0 byte patches need us to remove 4 byte from next
                         // patch addr because of patch_data field
     if (cur_patch->compressed_len == 0 && cur_patch->uncompressed_len == 0 &&
         cur_patch->new_addr == 0 && cur_patch->old_addr == 0)
       break;
+    if (dest_size &&
+        !rex::kernel_exact::DeltaEntryFits(entry_offset, patch_len, cur_patch->old_addr, cur_patch->new_addr,
+                                           cur_patch->uncompressed_len, cur_patch->compressed_len, dest_size)) {
+      REXLOG_ERROR(
+          "XEX delta entry at {:#x} of {:#x} is out of range (old {:08X} new {:08X} length {:#x} compressed {:#x}, "
+          "buffer {:#x}); the patch is not applied (xex_delta_patch_bounds)",
+          entry_offset, patch_len, uint32_t(cur_patch->old_addr), uint32_t(cur_patch->new_addr),
+          uint32_t(cur_patch->uncompressed_len), uint32_t(cur_patch->compressed_len), dest_size);
+      return 1;
+    }
     switch (cur_patch->compressed_len) {
       case 0:  // fill with 0
         std::memset((char*)dest + cur_patch->new_addr, 0, cur_patch->uncompressed_len);

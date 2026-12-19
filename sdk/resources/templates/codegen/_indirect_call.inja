@@ -16,8 +16,30 @@
 #define REX_PROFILE_INDIRECT_DISPATCH()
 #endif
 
+// renut-ultimate (2026-12-09, game-code idea 5): the table address as one pointer plus the target times two:
+// (uintptr_t)base + (IMAGE_BASE + IMAGE_SIZE - 2 * CODE_BASE) + 2 * target is the old form's address for every
+// target inside the range its callers check first (modulo 2^64). On AArch64 the add takes the target as a shifted,
+// extended register (add x, x, w, uxtw #1), so a lookup is four instructions where the subtract, shift and add made
+// it five. REX_LOOKUP_FUNC_PLAIN (CMake RENUT_LOOKUP_BASE_RELATIVE=OFF): the old form.
+#if defined(REX_LOOKUP_FUNC_PLAIN)
 #define REX_LOOKUP_FUNC(x, y) \
   (*(PPCFunc**)(x + REX_IMAGE_BASE + REX_IMAGE_SIZE + (u64(u32(y) - REX_CODE_BASE) * 2)))
+#else
+#define REX_LOOKUP_FUNC(x, y)                                                                    \
+  (*(PPCFunc**)((uintptr_t)(x) + (uintptr_t)(REX_IMAGE_BASE + REX_IMAGE_SIZE - 2 * REX_CODE_BASE) + \
+                ((uintptr_t)(u32)(y) << 1)))
+#endif
+
+// renut-ultimate (2026-12-09, game-code idea 56): the range checked before the table is read, rounded up to 4 KB
+// (rex::runtime::FunctionDispatcher::DispatchCheckSize, which sizes the table to cover it, its tail null): one compare
+// with an encodable immediate instead of a constant built at each call. REX_DISPATCH_CHECK_EXACT: the exact range.
+#ifndef REX_DISPATCH_CHECK_SIZE
+#if defined(REX_DISPATCH_CHECK_EXACT)
+#define REX_DISPATCH_CHECK_SIZE (REX_CODE_SIZE + REX_THUNK_RESERVE_SIZE)
+#else
+#define REX_DISPATCH_CHECK_SIZE ((REX_CODE_SIZE + REX_THUNK_RESERVE_SIZE + 0xFFFull) & ~0xFFFull)
+#endif
+#endif
 
 #define REX_CALL_INDIRECT_FUNC(x)                                                          \
   do {                                                                                     \
@@ -25,7 +47,7 @@
     uint32_t rex_indirect_target_ = (uint32_t)(x);                                         \
     PPCFunc* rex_indirect_func_;                                                           \
     if ((uint32_t)(rex_indirect_target_ - REX_CODE_BASE) <                                 \
-        REX_CODE_SIZE + REX_THUNK_RESERVE_SIZE) [[likely]] {                               \
+        REX_DISPATCH_CHECK_SIZE) [[likely]] {                                              \
       rex_indirect_func_ = REX_LOOKUP_FUNC(base, rex_indirect_target_);                    \
     } else {                                                                               \
       rex_indirect_func_ = nullptr;                                                        \

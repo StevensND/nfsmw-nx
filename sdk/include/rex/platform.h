@@ -157,3 +157,13 @@ inline constexpr char kPathSeparator = '/';
 #endif  // REX_PLATFORM_WIN32
 
 }  // namespace rex::platform
+
+// renut-ultimate (2026-12-14; batch 4 of docs/game-code-ideas.md, idea 258): every declaration after this header is hidden
+// on the Switch. The program is one static executable, so nothing outside it can ever provide a symbol, but GCC must
+// assume that for a variable another file defines: it loads the variable's address from the global offset table before
+// every access, an 8-byte entry on a cache line of its own (Beautiful Katamari's render thread spent 5 % of its samples on those
+// loads). Hidden, the address is formed in the code. A release build with LTO knows this already; a plain one now does
+// too. The same values from the same variables. -DREX_DEFAULT_VISIBILITY (CMake RENUT_HIDDEN_SYMBOLS=OFF): as before.
+#if REX_PLATFORM_SWITCH && defined(__GNUC__) && !defined(REX_DEFAULT_VISIBILITY)
+#pragma GCC visibility push(hidden)
+#endif

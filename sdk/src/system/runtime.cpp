@@ -35,6 +35,11 @@ REXCVAR_DEFINE_STRING(cache_root, "", "Runtime", "Override shader cache path");
 REXCVAR_DEFINE_STRING(metadata_root, "", "Runtime", "Override metadata path");
 
 namespace rex {
+#if defined(__SWITCH__)
+namespace filesystem {
+void SetReadOnlyGameRoot(const std::filesystem::path& root);  // core/filesystem_posix.cpp (port 203)
+}  // namespace filesystem
+#endif
 
 // Static instance for global access
 Runtime* Runtime::instance_ = nullptr;
@@ -207,7 +212,8 @@ X_STATUS Runtime::Setup(const rex::PPCImageInfo& image_info, RuntimeConfig confi
 
   if (!function_dispatcher_->InitializeFunctionTable(image_info.code_base, image_info.code_size,
                                                      image_info.image_base, image_info.image_size,
-                                                     /*is_entrypoint=*/true)) {
+                                                     /*is_entrypoint=*/true,
+                                                     image_info.function_table_base)) {
     REXSYS_ERROR("Failed to initialize function table");
     Shutdown();
     return X_STATUS_UNSUCCESSFUL;
@@ -296,6 +302,20 @@ bool Runtime::SetupVfs() {
     REXSYS_WARN("Runtime::SetupVfs: No game_data_root specified, skipping VFS setup");
     return true;
   }
+#if defined(__SWITCH__)
+  {
+    std::string g_str = game_data_root_.string();
+    if (g_str.rfind("sdmc:/", 0) == 0) {
+      game_data_root_ = g_str.substr(5);
+    }
+    if (!update_data_root_.empty()) {
+      std::string u_str = update_data_root_.string();
+      if (u_str.rfind("sdmc:/", 0) == 0) {
+        update_data_root_ = u_str.substr(5);
+      }
+    }
+  }
+#endif
 
   auto abs_game_root = std::filesystem::absolute(game_data_root_);
   if (!std::filesystem::exists(abs_game_root)) {
@@ -316,6 +336,10 @@ bool Runtime::SetupVfs() {
     return false;
   }
   REXSYS_DEBUG("  Mounted {} at {}", abs_game_root.string(), mount_path);
+#if defined(__SWITCH__)
+  // Port 203: the game's own files keep a descriptor per read-only handle (filesystem_shared_handles).
+  rex::filesystem::SetReadOnlyGameRoot(abs_game_root);
+#endif
 
   // Register symbolic links for game: and D:
   file_system_->RegisterSymbolicLink("game:", mount_path);
@@ -331,6 +355,9 @@ bool Runtime::SetupVfs() {
           std::make_unique<rex::filesystem::HostPathDevice>(update_mount, abs_update_root, true);
       if (update_device->Initialize() && file_system_->RegisterDevice(std::move(update_device))) {
         file_system_->RegisterSymbolicLink("update:", update_mount);
+#if defined(__SWITCH__)
+        rex::filesystem::SetReadOnlyGameRoot(abs_update_root);  // port 203: a read-only device's files
+#endif
         REXSYS_DEBUG("  Mounted {} at update:", abs_update_root.string());
       }
     }

@@ -14,9 +14,13 @@
 #include <rex/string.h>
 #include <rex/string/numeric.h>
 #include <rex/ui/keybinds.h>
+#include <rex/ui/overlay/debug_overlay.h>
+#include <rex/ui/window.h>
+#include <rex/ui/windowed_app_context.h>
 #include <imgui.h>
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -25,27 +29,95 @@
 
 namespace rex::ui {
 
-// nfsmw: cvars the app removes from the menu (OcultarAjustesEnMenu).
+// Fork addition: cvars the app removes from the menu (HideSettingsInMenu).
 namespace {
-std::mutex& MutexAjustesOcultos() {
+std::mutex& MutexHiddenSettings() {
   static std::mutex mutex;
   return mutex;
 }
-std::set<std::string>& AjustesOcultos() {
-  static std::set<std::string> ocultos;
-  return ocultos;
+std::set<std::string>& HiddenSettings() {
+  static std::set<std::string> hidden;
+  return hidden;
 }
+// nfsmw-nx (its SDK of 10/10): the app's own sections (RegisterMenuSection).
+std::map<std::string, std::function<void()>>& MenuSections() {
+  static std::map<std::string, std::function<void()>> sections;
+  return sections;
+}
+// nfsmw-nx (its SDK of 04/11): the app's own menu (RegisterMainMenu).
+std::function<bool(const std::filesystem::path&)> g_main_menu_draw;
+std::function<void(const std::filesystem::path&)> g_main_menu_on_close;
+Window* g_menu_window = nullptr;
 }  // namespace
 
-void OcultarAjustesEnMenu(const std::vector<std::string>& nombres) {
-  std::lock_guard<std::mutex> cerrojo(MutexAjustesOcultos());
-  AjustesOcultos().insert(nombres.begin(), nombres.end());
+void RegisterMainMenu(std::function<bool(const std::filesystem::path&)> draw,
+                      std::function<void(const std::filesystem::path&)> on_close) {
+  g_main_menu_draw = std::move(draw);
+  g_main_menu_on_close = std::move(on_close);
+}
+
+bool DrawMenuSection(const std::string& name) {
+  std::function<void()> draw;
+  {
+    std::lock_guard<std::mutex> latch(MutexHiddenSettings());
+    const auto it = MenuSections().find(name);
+    if (it == MenuSections().end()) {
+      return false;
+    }
+    draw = it->second;
+  }
+  draw();
+  return true;
+}
+
+void RequestCloseSettings() {
+  if (Window* window = g_menu_window) {
+    // The same way as the L + R + Right shortcut, which owns the dialog.
+    window->app_context().CallInUIThreadDeferred([] {
+      KeyEvent key(nullptr, VirtualKey::kF4, 1, false, false, false, false, false);
+      ProcessKeyEvent(key);
+    });
+  }
+}
+
+void RequestCloseDebugOverlay() {
+  if (Window* window = g_menu_window) {
+    window->app_context().CallInUIThreadDeferred([] {
+      KeyEvent key(nullptr, VirtualKey::kF3, 1, false, false, false, false, false);
+      ProcessKeyEvent(key);
+    });
+  }
+}
+
+void RequestQuitGame() {
+  if (Window* window = g_menu_window) {
+    // The same as quitting with HOME: closes the window, and ReXApp::OnClosing ends the process.
+    window->app_context().CallInUIThreadDeferred([window] { window->RequestClose(); });
+  }
+}
+
+void RegisterMenuSection(const std::string& name, std::function<void()> draw) {
+  std::lock_guard<std::mutex> latch(MutexHiddenSettings());
+  MenuSections()[name] = std::move(draw);
+}
+
+void RememberMenuWindow(Window* window) { g_menu_window = window; }
+
+void HideSettingsInMenu(const std::vector<std::string>& names) {
+  std::lock_guard<std::mutex> latch(MutexHiddenSettings());
+  HiddenSettings().insert(names.begin(), names.end());
 }
 
 SettingsDialog::SettingsDialog(ImGuiDrawer* imgui_drawer, std::filesystem::path config_path)
-    : ImGuiDialog(imgui_drawer), config_path_(std::move(config_path)) {}
+    : ImGuiDialog(imgui_drawer), config_path_(std::move(config_path)) {
+  g_menu_window = imgui_drawer->window();
+}
 
-SettingsDialog::~SettingsDialog() {}
+SettingsDialog::~SettingsDialog() {
+  if (g_main_menu_on_close) {
+    g_main_menu_on_close(config_path_);
+  }
+}
 
 static const char* LifecycleBadge(rex::cvar::Lifecycle lc) {
   switch (lc) {
@@ -175,21 +247,29 @@ static rex::ui::VirtualKey ImGuiKeyToVirtualKey(ImGuiKey key) {
 }
 
 void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
+  if (g_main_menu_draw && g_main_menu_draw(config_path_)) {
+    return;  // nfsmw-nx (its SDK of 04/11): the app's own menu
+  }
   auto& registry = rex::cvar::GetRegistry();
-  // nfsmw: hidden cvars are not listed, and a category with nothing visible does not show either.
-  std::set<std::string> ocultos;
+  // Fork addition: hidden cvars are not listed, and a category with nothing visible does not show either.
+  std::set<std::string> hidden;
+  std::map<std::string, std::function<void()>> sections;
   {
-    std::lock_guard<std::mutex> cerrojo(MutexAjustesOcultos());
-    ocultos = AjustesOcultos();
+    std::lock_guard<std::mutex> latch(MutexHiddenSettings());
+    hidden = HiddenSettings();
+    sections = MenuSections();
   }
 
   // Collect sorted unique category paths.
   std::set<std::string> category_set;
   for (auto& entry : registry) {
-    if (ocultos.count(entry.name)) {
+    if (hidden.count(entry.name)) {
       continue;
     }
     category_set.insert(entry.category);
+  }
+  for (const auto& section : sections) {
+    category_set.insert(section.first);  // nfsmw-nx (its SDK of 10/10)
   }
 
   // Build tree: for each category path like "Input/Keybinds/Controller",
@@ -322,9 +402,17 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
   // enters at its first value and not at a remembered one that is no longer shown.
   ImGui::PushID(selected_category_.c_str());
   ImGui::BeginChild("##cvars", ImVec2(0, -30.0f), false);
+  // nfsmw-nx (its SDK of 10/10): an app section draws itself (cvars of the same category, if any, are not listed).
+  const auto section = searching ? sections.end() : sections.find(selected_category_);
+  if (section != sections.end()) {
+    section->second();
+  }
   for (auto& entry : registry) {
-    if (ocultos.count(entry.name)) {
-      continue;  // nfsmw: OcultarAjustesEnMenu
+    if (section != sections.end()) {
+      break;
+    }
+    if (hidden.count(entry.name)) {
+      continue;  // Fork addition: HideSettingsInMenu
     }
     // Filter by category (unless searching).
     if (!searching) {
@@ -508,8 +596,8 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
         }
       } else if (entry.type == rex::cvar::FlagType::Double) {
         double v = std::atof(current_val.c_str());
-        // With a step ImGui adds - and + buttons, as InputInt does: without them the value could only be typed,
-        // and the Switch has no keyboard here.
+        // nfsmw-nx (its SDK): with a step ImGui adds - and + buttons, as InputInt does: without them the value could
+        // only be typed, and the Switch has no keyboard here.
         if (ImGui::InputDouble("##v", &v, 0.01, 0.1, "%.4f")) {
           if (entry.constraints.min)
             v = std::max(v, *entry.constraints.min);

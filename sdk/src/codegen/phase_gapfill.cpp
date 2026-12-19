@@ -15,6 +15,7 @@
 
 #include <rex/codegen/phases.h>
 #include "phase_helpers.h"
+#include "gapfill_index.h"
 
 #include <rex/logging.h>
 
@@ -178,30 +179,9 @@ void gapFillCodeRegions(CodegenContext& ctx) {
 
 void cleanupAbsorbedGapFills(CodegenContext& ctx) {
   auto& graph = ctx.graph;
-  std::vector<uint32_t> toRemove;
-
-  for (const auto& [addr, node] : graph.functions()) {
-    if (node->authority() != FunctionAuthority::GAP_FILL)
-      continue;
-
-    for (const auto& [otherAddr, otherNode] : graph.functions()) {
-      if (otherAddr == addr)
-        continue;
-      if (!otherNode->containsAddress(addr))
-        continue;
-
-      // This GAP_FILL is inside another function's blocks
-      if (otherNode->authority() != FunctionAuthority::GAP_FILL) {
-        // Absorbed by higher authority - remove
-        toRemove.push_back(addr);
-        break;
-      } else if (otherAddr < addr) {
-        // Both GAP_FILL, other has lower address - it survives
-        toRemove.push_back(addr);
-        break;
-      }
-    }
-  }
+  // Port 555: indexed (gapfill_index.h); REXGLUE_CODEGEN_PLAIN_SCANS=1, the original pair loop.
+  auto toRemove = detail::CodegenPlainScans() ? detail::FindAbsorbedGapFillsPlain(graph)
+                                              : detail::FindAbsorbedGapFills(graph);
 
   for (uint32_t addr : toRemove) {
     graph.removeFunction(addr);

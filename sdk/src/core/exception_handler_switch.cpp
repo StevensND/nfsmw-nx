@@ -58,7 +58,7 @@
  * mutex pointer turned into 1. The latter killed the process (report in
  * rex_crash.log, 2345-0102).
  *
- * Fix: REX_EXC_RANURAS stack + dump sets. The entry takes a free one with
+ * Fix: REX_EXC_SLOTS stack + dump sets. The entry takes a free one with
  * ldaxr/stlxr, points the dump and sp at it, and stores the slot number in pad[0] of
  * the dump. On resume, the trap branch reads it from the copy and releases the slot:
  * at that point the thread no longer runs on that stack, so another one can take it
@@ -85,6 +85,7 @@
 #include "guest_memory_switch.h"
 #include "resume_ctx.h"
 #include "rex_decode.h"
+#include "commit_first_touch_rule.h"  // port 960
 
 /* Provided by seh_switch.cpp. Returns true if it redirected execution. */
 extern "C" bool RexSwitchSehHandleFault(ThreadExceptionDump* ctx);
@@ -93,6 +94,7 @@ extern "C" bool RexSwitchSehHandleFault(ThreadExceptionDump* ctx);
 extern "C" void RexSwitchPerfCount(unsigned id);
 // rexglue log folder, ending in '/' (switch_crash_hooks.c).
 extern "C" const char* RexSwitchLogDir(void);
+extern "C" size_t RexLogUnwrittenTail(char* out, size_t cap);  // logging.cpp (log_file_writer)
 
 /*
  * The exception slots: one stack and one dump per thread faulting at the same time. See the header.
@@ -102,19 +104,118 @@ extern "C" const char* RexSwitchLogDir(void);
  * Eight is plenty: measurements never showed more than two threads inside the handler at once, and
  * they are 512 KB of .bss, which take no space in the NRO.
  */
-#define REX_EXC_RANURAS 8
-#define REX_EXC_PILA 0x10000   /* 64 KB per slot -> shift of 16 */
-#define REX_EXC_VOLCADO 0x400  /* the dump takes 0x340 -> shift of 10 */
+#define REX_EXC_SLOTS 8
+#define REX_EXC_STACK 0x10000   /* 64 KB per slot -> shift of 16 */
+#define REX_EXC_DUMP 0x400  /* the dump takes 0x340 -> shift of 10 */
 
 extern "C" {
-alignas(16) uint8_t g_rex_exc_pilas[REX_EXC_RANURAS][REX_EXC_PILA];
-alignas(16) uint8_t g_rex_exc_volcados[REX_EXC_RANURAS][REX_EXC_VOLCADO];
-alignas(16) uint32_t g_rex_exc_ocupadas[REX_EXC_RANURAS];
+alignas(16) uint8_t g_rex_exc_stacks[REX_EXC_SLOTS][REX_EXC_STACK];
+alignas(16) uint8_t g_rex_exc_dumped[REX_EXC_SLOTS][REX_EXC_DUMP];
+alignas(16) uint32_t g_rex_exc_busy[REX_EXC_SLOTS];
+/*
+ * NEON across the user exception windows.
+ *
+ * Measured in the Horizon kernel sources (mesosphere kern_k_scheduler_asm.s): when a thread that is
+ * inside a user exception handler is preempted outside an SVC, only the callee-saved FPU registers
+ * (q8-q15) are saved; q0-q7 and q16-q31 come back from a stale save area. The entry below runs in
+ * that state until its first svcReturnFromException, and the resume branch runs in it again until
+ * the last one. Mass Effect crashed on a guest pointer that a recompiled function held in v29 across
+ * three emulated reads: it came back as {0, 0x3ECCCCCD}.
+ *
+ * With g_rex_exc_neon_fix set, the entry stores NEON first thing (the kernel lets only one thread of
+ * the process be in a user exception at a time, so one buffer is enough) and dumps from that copy,
+ * and the resume branch reloads NEON from the dump copy right before svcReturnFromException. That
+ * narrows both windows to a few instructions; RexSwitchNeonProbe measures the effect.
+ */
+alignas(16) uint8_t g_rex_exc_neon_tmp[512];
+uint32_t g_rex_exc_neon_fix = 1;
+
+/*
+ * Set by the guest memory layer (xmemory.cpp). Called from the fault handler, in normal mode, when a
+ * watched page has been read through emulation kHotReadThreshold times in a row: it treats the page
+ * as written (the GPU caches drop that one page and re-upload it on next use) so it is mapped again
+ * and further reads stop faulting. Returns whether a watch was removed.
+ */
+bool (*g_rex_hot_read_hook)(uint64_t host_address) = nullptr;
+uint64_t g_rex_hot_read_unwatches = 0;
+
+/*
+ * kanelynch-nx (2026-12-05): the emulated-read census (the title's cvar switch_read_fault_census, read by name in
+ * switch_perf.cpp). Kane & Lynch's first console profile had ~95,000 emulated reads a second with the hot-read
+ * unwatch in place: pages watched again as fast as they are read. Per 10 s the profile names the guest pages read
+ * through the shadow most often and the host code that read them, and how often the unwatch hook removed a watch.
+ * Only one thread of the process is inside a user exception at a time (above), so the tables need no atomics.
+ */
+uint32_t g_rex_read_census = 0;
+// Port 960 (renut-ultimate, 2026-12-19): step (3) also commits the guest window's uncommitted physical memory that
+// RexGmQueryProtect answers as found with no access (commit_first_touch_rule.h). 1 from the start; the app's key
+// switch_commit_on_first_touch (LatchUltimateSwitches) may turn it off.
+uint32_t g_rex_commit_first_touch = 1;
+struct RexReadCensusSlot {
+  uint64_t key;
+  uint32_t count;
+};
+RexReadCensusSlot g_rex_read_pages[2048];
+RexReadCensusSlot g_rex_read_pcs[2048];
+uint64_t g_rex_read_census_total = 0, g_rex_read_census_unwatched = 0, g_rex_read_census_dropped = 0;
 }
 
-static_assert(sizeof(ThreadExceptionDump) <= REX_EXC_VOLCADO,
-              "el volcado ya no cabe en la ranura");
-static_assert(REX_EXC_RANURAS == 8, "el ensamblador compara contra 8 a mano");
+namespace {
+void ReadCensusAdd(RexReadCensusSlot* table, uint64_t key) {
+  const uint64_t h = (key * 0x9E3779B97F4A7C15ull) >> 53;  // 11 bits
+  for (uint32_t probe = 0; probe < 16; ++probe) {
+    RexReadCensusSlot& s = table[(h + probe) & 2047];
+    if (s.count == 0) {
+      s.key = key;
+      s.count = 1;
+      return;
+    }
+    if (s.key == key) {
+      ++s.count;
+      return;
+    }
+  }
+  ++g_rex_read_census_dropped;
+}
+}  // namespace
+
+extern "C" void RexReadCensusDump(FILE* f) {
+  if (!g_rex_read_census || !f) return;
+  const auto top = [&](RexReadCensusSlot* table, const char* what, bool pc) {
+    RexReadCensusSlot best[16] = {};
+    for (uint32_t i = 0; i < 2048; ++i) {
+      const RexReadCensusSlot s = table[i];
+      if (!s.count) continue;
+      for (int k = 0; k < 16; ++k) {
+        if (s.count > best[k].count) {
+          for (int m = 15; m > k; --m) best[m] = best[m - 1];
+          best[k] = s;
+          break;
+        }
+      }
+      table[i] = {};
+    }
+    std::fprintf(f, "     read census, %s:", what);
+    for (const auto& b : best) {
+      if (!b.count) break;
+      if (pc)
+        std::fprintf(f, " image+0x%" PRIx64 " x%u;", b.key, b.count);
+      else
+        std::fprintf(f, " %08" PRIx64 " x%u;", b.key << 12, b.count);
+    }
+    std::fprintf(f, "\n");
+  };
+  std::fprintf(f, "     read census (switch_read_fault_census): %" PRIu64 " emulated reads, %" PRIu64
+               " of them unwatched their page, %" PRIu64 " not tallied (tables full)\n",
+               g_rex_read_census_total, g_rex_read_census_unwatched, g_rex_read_census_dropped);
+  top(g_rex_read_pages, "guest pages", false);
+  top(g_rex_read_pcs, "the reading code", true);
+  g_rex_read_census_total = g_rex_read_census_unwatched = g_rex_read_census_dropped = 0;
+}
+
+static_assert(sizeof(ThreadExceptionDump) <= REX_EXC_DUMP,
+              "the dump no longer fits in the slot");
+static_assert(REX_EXC_SLOTS == 8, "the assembly compares against 8 by hand");
 
 /*
  * The exception entry, replacing libnx's
@@ -129,13 +230,46 @@ static_assert(REX_EXC_RANURAS == 8, "el ensamblador compara contra 8 a mano");
  * The rest is libnx's: bail out if a debugger is attached (unless __nx_exception_ignoredebug), copy
  * the frame and the live registers to __nx_exceptiondump, and return from the kernel to
  * RexExceptionReturnEntry on the exception stack with x0 pointing to the dump.
+ *
+ * renut-ultimate port 738 (pgr4-nx, 2026-12-12): in a .text.unlikely section, the group libnx's switch.ld (and the
+ * RENUT_SWITCH_BOLT layout's switch-bolt.ld, which keeps libnx's .text) puts right after crt0. Not .crt0 itself: crt0
+ * comes from libnx.a, after the game's objects, so a .crt0 of ours went in front of it and _start was no longer at
+ * offset 0. crt0 reaches this entry with a plain `b`, whose range is 128 MB: in a bigger binary (pgr4-nx's
+ * instrumented PGO build, 221 MB, the entry at 163 MB) the linker put a veneer in between (adrp x16 / add x16 / br x16),
+ * so every exception reached here with x16 already overwritten by the entry's address, the dump kept that value and
+ * the resume gave it back: a handled fault (a dcbz128 on a watched page, in sub_826A4F50's copy loop) left the game's
+ * code with x16 wrong, and its next load read a host address as a guest one. For the same reason the way out is the
+ * svc itself (svcReturnFromException is `svc 0x28`), not a `bl` that can need a veneer of its own. Check a build with
+ * tools/tests/exception_entry_reach_test.py.
  */
-__asm__(".text\n"
+__asm__(".pushsection .text.unlikely.rex_exception_entry, \"ax\", %progbits\n"
         ".balign 4\n"
         ".global __libnx_exception_entry\n"
         ".type __libnx_exception_entry, %function\n"
         "__libnx_exception_entry:\n"
         "    cbz  x1, .Lrex_exc_abort\n"
+        "    adrp x2, g_rex_exc_neon_fix\n"
+        "    ldr  w3, [x2, :lo12:g_rex_exc_neon_fix]\n"
+        "    cbz  w3, .Lrex_exc_neon_saved\n"
+        "    adrp x2, g_rex_exc_neon_tmp\n"
+        "    add  x2, x2, :lo12:g_rex_exc_neon_tmp\n"
+        "    stp  q0, q1, [x2, #0]\n"
+        "    stp  q2, q3, [x2, #32]\n"
+        "    stp  q4, q5, [x2, #64]\n"
+        "    stp  q6, q7, [x2, #96]\n"
+        "    stp  q8, q9, [x2, #128]\n"
+        "    stp  q10, q11, [x2, #160]\n"
+        "    stp  q12, q13, [x2, #192]\n"
+        "    stp  q14, q15, [x2, #224]\n"
+        "    stp  q16, q17, [x2, #256]\n"
+        "    stp  q18, q19, [x2, #288]\n"
+        "    stp  q20, q21, [x2, #320]\n"
+        "    stp  q22, q23, [x2, #352]\n"
+        "    stp  q24, q25, [x2, #384]\n"
+        "    stp  q26, q27, [x2, #416]\n"
+        "    stp  q28, q29, [x2, #448]\n"
+        "    stp  q30, q31, [x2, #480]\n"
+        ".Lrex_exc_neon_saved:\n"
         "    ldr  x2, [x1, #88]\n"
         "    adrp x3, RexResumeTrap\n"
         "    add  x3, x3, :lo12:RexResumeTrap\n"
@@ -176,35 +310,35 @@ __asm__(".text\n"
          * the kernel frame, and both are needed below.
          */
         ".Lrex_exc_dump:\n"
-        "    adrp x6, g_rex_exc_ocupadas\n"
-        "    add  x6, x6, :lo12:g_rex_exc_ocupadas\n"
+        "    adrp x6, g_rex_exc_busy\n"
+        "    add  x6, x6, :lo12:g_rex_exc_busy\n"
         "    mov  w7, wzr\n"
-        ".Lrex_exc_pide:\n"
+        ".Lrex_exc_requests:\n"
         "    add  x5, x6, x7, lsl #2\n"
         "    ldaxr w4, [x5]\n"
-        "    cbnz w4, .Lrex_exc_siguiente\n"
+        "    cbnz w4, .Lrex_exc_next\n"
         "    mov  w3, #1\n"
         "    stlxr w4, w3, [x5]\n"
-        "    cbz  w4, .Lrex_exc_cogida\n"
-        "    b    .Lrex_exc_pide\n"
-        ".Lrex_exc_siguiente:\n"
+        "    cbz  w4, .Lrex_exc_taken\n"
+        "    b    .Lrex_exc_requests\n"
+        ".Lrex_exc_next:\n"
         "    clrex\n"
         "    add  w7, w7, #1\n"
         "    cmp  w7, #8\n"
-        "    b.lo .Lrex_exc_pide\n"
+        "    b.lo .Lrex_exc_requests\n"
         /*
          * All taken: go back to the first one and wait. A thread stalled here is far
          * less harmful than two writing to the same dump.
          */
         "    mov  w7, wzr\n"
-        "    b    .Lrex_exc_pide\n"
-        ".Lrex_exc_cogida:\n"
+        "    b    .Lrex_exc_requests\n"
+        ".Lrex_exc_taken:\n"
         /*
          * This slot's dump, with the slot number in pad[0], which the resume branch
          * reads from the copy to release it.
          */
-        "    adrp x2, g_rex_exc_volcados\n"
-        "    add  x2, x2, :lo12:g_rex_exc_volcados\n"
+        "    adrp x2, g_rex_exc_dumped\n"
+        "    add  x2, x2, :lo12:g_rex_exc_dumped\n"
         "    add  x2, x2, x7, lsl #10\n"
         "    mov  x5, x2\n"
         "    str  w0,  [x2], #4\n"
@@ -236,9 +370,9 @@ __asm__(".text\n"
         "    str  x29, [x2], #8\n"
         "    ldr  x3, [x1], #8\n"
         "    str  x3, [x2], #8\n"
-        /* Top of this slot's stack: base + (ranura + 1) * 64 KB. */
-        "    adrp x4, g_rex_exc_pilas\n"
-        "    add  x4, x4, :lo12:g_rex_exc_pilas\n"
+        /* Top of this slot's stack: base + (slot + 1) * 64 KB. */
+        "    adrp x4, g_rex_exc_stacks\n"
+        "    add  x4, x4, :lo12:g_rex_exc_stacks\n"
         "    add  x7, x7, #1\n"
         "    add  x4, x4, x7, lsl #16\n"
         "    ldr  x3, [x1]\n"
@@ -250,6 +384,28 @@ __asm__(".text\n"
         "    str  x4, [x1], #8\n"
         "    str  x3, [x2], #8\n"
         "    str  xzr, [x2], #8\n"
+        "    adrp x3, g_rex_exc_neon_fix\n"
+        "    ldr  w3, [x3, :lo12:g_rex_exc_neon_fix]\n"
+        "    cbz  w3, .Lrex_exc_neon_live\n"
+        "    adrp x3, g_rex_exc_neon_tmp\n"
+        "    add  x3, x3, :lo12:g_rex_exc_neon_tmp\n"
+        "    ldp  q0, q1, [x3, #0]\n"
+        "    ldp  q2, q3, [x3, #32]\n"
+        "    ldp  q4, q5, [x3, #64]\n"
+        "    ldp  q6, q7, [x3, #96]\n"
+        "    ldp  q8, q9, [x3, #128]\n"
+        "    ldp  q10, q11, [x3, #160]\n"
+        "    ldp  q12, q13, [x3, #192]\n"
+        "    ldp  q14, q15, [x3, #224]\n"
+        "    ldp  q16, q17, [x3, #256]\n"
+        "    ldp  q18, q19, [x3, #288]\n"
+        "    ldp  q20, q21, [x3, #320]\n"
+        "    ldp  q22, q23, [x3, #352]\n"
+        "    ldp  q24, q25, [x3, #384]\n"
+        "    ldp  q26, q27, [x3, #416]\n"
+        "    ldp  q28, q29, [x3, #448]\n"
+        "    ldp  q30, q31, [x3, #480]\n"
+        ".Lrex_exc_neon_live:\n"
         "    stp  q0,  q1,  [x2], #32\n"
         "    stp  q2,  q3,  [x2], #32\n"
         "    stp  q4,  q5,  [x2], #32\n"
@@ -289,8 +445,8 @@ __asm__(".text\n"
          */
         "    ldr  w3, [x2, #4]\n"
         "    and  w3, w3, #7\n"
-        "    adrp x4, g_rex_exc_ocupadas\n"
-        "    add  x4, x4, :lo12:g_rex_exc_ocupadas\n"
+        "    adrp x4, g_rex_exc_busy\n"
+        "    add  x4, x4, :lo12:g_rex_exc_busy\n"
         "    add  x4, x4, x3, lsl #2\n"
         "    stlr wzr, [x4]\n"
         "    ldp  x3, x4, [x2, #16]\n"
@@ -309,12 +465,33 @@ __asm__(".text\n"
         "    str  x3, [x1, #88]\n"
         "    ldr  w3, [x2, #800]\n"
         "    str  w3, [x1, #96]\n"
+        "    adrp x3, g_rex_exc_neon_fix\n"
+        "    ldr  w3, [x3, :lo12:g_rex_exc_neon_fix]\n"
+        "    cbz  w3, .Lrex_exc_resume_go\n"
+        "    add  x3, x2, #288\n"
+        "    ldp  q0, q1, [x3, #0]\n"
+        "    ldp  q2, q3, [x3, #32]\n"
+        "    ldp  q4, q5, [x3, #64]\n"
+        "    ldp  q6, q7, [x3, #96]\n"
+        "    ldp  q8, q9, [x3, #128]\n"
+        "    ldp  q10, q11, [x3, #160]\n"
+        "    ldp  q12, q13, [x3, #192]\n"
+        "    ldp  q14, q15, [x3, #224]\n"
+        "    ldp  q16, q17, [x3, #256]\n"
+        "    ldp  q18, q19, [x3, #288]\n"
+        "    ldp  q20, q21, [x3, #320]\n"
+        "    ldp  q22, q23, [x3, #352]\n"
+        "    ldp  q24, q25, [x3, #384]\n"
+        "    ldp  q26, q27, [x3, #416]\n"
+        "    ldp  q28, q29, [x3, #448]\n"
+        "    ldp  q30, q31, [x3, #480]\n"
+        ".Lrex_exc_resume_go:\n"
         "    mov  w0, wzr\n"
         "    b    .Lrex_exc_end\n"
         ".Lrex_exc_abort:\n"
         "    mov  w0, #0xf801\n"
         ".Lrex_exc_end:\n"
-        "    bl   svcReturnFromException\n"
+        "    svc  0x28\n"  /* svcReturnFromException, inline: a bl to it could need an x16 veneer */
         "    b    .\n"
         ".size __libnx_exception_entry, .-__libnx_exception_entry\n"
         "\n"
@@ -327,10 +504,11 @@ __asm__(".text\n"
         "    mov  x2, #0\n"
         "    bl   svcBreak\n"
         "    b    .\n"
-        ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n");
+        ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n"
+        ".popsection\n");
 
 /*
- * NFSMW's first boot went back to the HOME menu right after creating the GPU threads: no error on
+ * A first boot went back to the HOME menu right after creating the GPU threads: no error on
  * screen, no Atmosphere report and the log cut off abruptly. The previous stop (a brk inside the
  * handler, with the data in x24..x27 for the report) left nothing to read. So the fault is written
  * right here, to <NRO folder>/logs/rex/rex_crash.log.
@@ -338,10 +516,12 @@ __asm__(".text\n"
  * It is written with the fs service directly, not with stdio: the faulting thread may have been left
  * halfway inside newlib, holding its locks.
  *
- * abort() and exit() use it too, see switch_crash_hooks.c. That is why ctx can be null: then there
+ * abort and exit use it too, see switch_crash_hooks.c. That is why ctx can be null: then there
  * are no registers, only the stack from 'stack'.
  */
-extern "C" void _start(void);
+// renut-ultimate (2026-11-12, port 89; sasrt-nx): a variable, as switch_code_blocks.cpp and guest_memory_switch.cpp
+// declare it: in one LTO link lto1 refuses a function and a variable of the same name. Only its address is used.
+extern "C" char _start;
 
 namespace {
 
@@ -383,11 +563,11 @@ void ScanStack(CrashBuf& b, uint64_t stack, uint64_t base, uint64_t text_lo, uin
   stack &= ~uint64_t(7);
   MemoryInfo mi;
   if (!QueryReadable(stack, 8, &mi)) {
-    Append(b, "pila ilegible en 0x%016" PRIx64 "\n", stack);
+    Append(b, "unreadable stack at 0x%016" PRIx64 "\n", stack);
     return;
   }
   const uint64_t end = std::min(mi.addr + mi.size, stack + 0x10000);
-  Append(b, "posibles retornos en la pila (0x%016" PRIx64 "):\n", stack);
+  Append(b, "possible returns on the stack (0x%016" PRIx64 "):\n", stack);
   int hits = 0;
   for (uint64_t p = stack; p + 8 <= end && hits < 48; p += 8) {
     const uint64_t v = *reinterpret_cast<const uint64_t*>(p);
@@ -400,7 +580,7 @@ void ScanStack(CrashBuf& b, uint64_t stack, uint64_t base, uint64_t text_lo, uin
     if (!bl && !blr) {
       continue;
     }
-    Append(b, "  sp+0x%05" PRIx64 "  imagen+0x%" PRIx64 "\n", p - stack, v - base);
+    Append(b, "  sp+0x%05" PRIx64 "  image+0x%" PRIx64 "\n", p - stack, v - base);
     ++hits;
   }
 }
@@ -410,9 +590,9 @@ void WriteCrashFile(const char* data, size_t len) {
   char path[FS_MAX_PATH];
   // In <NRO folder>/logs/rex/ (switch_crash_hooks.c computes it at startup, without allocating here).
   // If that path cannot be translated, the default one.
-  char ruta[FS_MAX_PATH];
-  std::snprintf(ruta, sizeof(ruta), "%srex_crash.log", RexSwitchLogDir());
-  if ((fsdevTranslatePath(ruta, &fs, path) < 0 || !fs) &&
+  char file_path[FS_MAX_PATH];
+  std::snprintf(file_path, sizeof(file_path), "%srex_crash.log", RexSwitchLogDir());
+  if ((fsdevTranslatePath(file_path, &fs, path) < 0 || !fs) &&
       (fsdevTranslatePath("sdmc:/switch/rex_crash.log", &fs, path) < 0 || !fs)) {
     return;
   }
@@ -428,6 +608,12 @@ void WriteCrashFile(const char* data, size_t len) {
 }
 
 }  // namespace
+
+// blur-nx (2026-11-18): sdk/src/ui/switch_crash_hooks.c's (weak: an executable without the crash hooks has none).
+extern "C" __attribute__((weak)) const char* RexSwitchStderrRecent(size_t* len);
+
+extern "C" const char* RexAppBuildStamp(void);  // port 193: switch_crash_hooks.c (weak), app/src/build_stamp.cpp
+extern "C" int RexCrashCurrentGuestBacktrace(uint32_t* out_addrs, int max_frames);
 
 extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump* ctx,
                                   uint64_t stack, uint64_t pc) {
@@ -451,28 +637,29 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
   svcGetThreadId(&tid, CUR_THREAD_HANDLE);
 
   Append(b, "==== %s ====\n", reason ? reason : "?");
-  Append(b, "hilo %" PRIu64 ", imagen 0x%016" PRIx64 " (codigo hasta 0x%016" PRIx64 ")\n", tid,
+  Append(b, "%s\n", RexAppBuildStamp());  // port 193 (TFU-nx's): ties the report to its NRO and ELF
+  Append(b, "thread %" PRIu64 ", image 0x%016" PRIx64 " (code up to 0x%016" PRIx64 ")\n", tid,
          base, text_hi);
-  Append(b, "pc 0x%016" PRIx64 " = imagen+0x%" PRIx64 "\n", pc, pc - base);
+  Append(b, "pc 0x%016" PRIx64 " = image+0x%" PRIx64 "\n", pc, pc - base);
 
   if (ctx) {
     const uint32_t esr = ctx->esr;
-    Append(b, "lr 0x%016" PRIx64 " = imagen+0x%" PRIx64 "\n", ctx->lr.x, ctx->lr.x - base);
+    Append(b, "lr 0x%016" PRIx64 " = image+0x%" PRIx64 "\n", ctx->lr.x, ctx->lr.x - base);
     Append(b, "esr 0x%08x (EC 0x%02x)  far 0x%016" PRIx64 "  error_desc 0x%x  pstate 0x%08x\n",
            esr, esr >> 26, ctx->far.x, ctx->error_desc, ctx->pstate);
     if (QueryReadable(pc, 4, &mi) && (mi.perm & Perm_X)) {
-      Append(b, "instruccion 0x%08x\n", *reinterpret_cast<const uint32_t*>(pc));
+      Append(b, "instruction 0x%08x\n", *reinterpret_cast<const uint32_t*>(pc));
     }
     MemoryInfo fm;
     u32 page_info = 0;
     if (R_SUCCEEDED(svcQueryMemory(&fm, &page_info, ctx->far.x))) {
       Append(b,
-             "far en region 0x%016" PRIx64 "+0x%" PRIx64 " tipo 0x%x permisos 0x%x\n",
+             "far in region 0x%016" PRIx64 "+0x%" PRIx64 " type 0x%x permissions 0x%x\n",
              fm.addr, fm.size, fm.type, fm.perm);
     }
     const uint64_t gm = reinterpret_cast<uint64_t>(RexGmBase());
     if (gm && ctx->far.x >= gm && ctx->far.x < gm + RexGmSize()) {
-      Append(b, "far dentro de la memoria del invitado: 0x%08" PRIx64 "\n", ctx->far.x - gm);
+      Append(b, "far inside the guest memory: 0x%08" PRIx64 "\n", ctx->far.x - gm);
     }
     for (int i = 0; i < 29; ++i) {
       Append(b, "x%-2d 0x%016" PRIx64 "%s", i, ctx->cpu_gprs[i].x, (i % 3 == 2) ? "\n" : "  ");
@@ -483,13 +670,13 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
   // Frame chain: the ELF keeps x29 as the frame pointer (the Atmosphere report of
   // the first abort walked it completely). More reliable than the scan below,
   // which remains as a fallback for when the chain breaks.
-  Append(b, "cadena de marcos:\n");
+  Append(b, "frame chain:\n");
   uint64_t frame = ctx ? ctx->fp.x : stack;
   for (int i = 0; i < 40 && (frame & 7) == 0 && QueryReadable(frame, 16, &mi); ++i) {
     const uint64_t next = reinterpret_cast<const uint64_t*>(frame)[0];
     const uint64_t ret = reinterpret_cast<const uint64_t*>(frame)[1];
     if (ret >= text_lo && ret < text_hi) {
-      Append(b, "  #%02d imagen+0x%" PRIx64 "\n", i, ret - base);
+      Append(b, "  #%02d image+0x%" PRIx64 "\n", i, ret - base);
     } else {
       Append(b, "  #%02d 0x%016" PRIx64 "\n", i, ret);
     }
@@ -500,15 +687,48 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
   }
 
   ScanStack(b, ctx ? ctx->sp.x : stack, base, text_lo, text_hi);
+  {
+    uint32_t guest_frames[24];
+    const int n_guest = RexCrashCurrentGuestBacktrace(guest_frames, 24);
+    if (n_guest > 0) {
+      Append(b, "guest backtrace (PPC LR + stack):\n");
+      for (int i = 0; i < n_guest; ++i) {
+        Append(b, "  #%02d 0x%08x\n", i, guest_frames[i]);
+      }
+    }
+  }
   Append(b, "\n");
   WriteCrashFile(b.data, b.len);
+  // blur-nx (2026-11-18): with every log off, stderr is kept in memory (switch_crash_hooks.c): its last lines go into
+  // the crash report, the one file a release writes.
+  size_t recent_len = 0;
+  const char* recent = RexSwitchStderrRecent ? RexSwitchStderrRecent(&recent_len) : nullptr;
+  if (recent && recent_len) {
+    static const char kHead[] = "==== stderr before the crash (kept in memory: logging is off) ====\n";
+    WriteCrashFile(kHead, sizeof(kHead) - 1);
+    WriteCrashFile(recent, recent_len);
+    WriteCrashFile("\n", 1);
+  }
+  // The log's last lines, which its writer thread had not put in the log file yet (log_file_writer).
+  static char tail[12288];
+  const size_t tail_len = RexLogUnwrittenTail(tail, sizeof(tail));
+  if (tail_len) {
+    static const char kHead[] = "log lines not yet in the log file (newest last):\n";
+    WriteCrashFile(kHead, sizeof(kHead) - 1);
+    WriteCrashFile(tail, tail_len);
+    WriteCrashFile("\n", 1);
+  }
   busy.clear();
 }
 
+// The table of the loads made through a guess (SkipSpeculativeLoad below); the linker gives a section of this name its ends.
+extern "C" __attribute__((weak, visibility("hidden"))) const int32_t __start_rex_spec_load[];
+extern "C" __attribute__((weak, visibility("hidden"))) const int32_t __stop_rex_spec_load[];
+
 namespace rex::arch {
 
-static_assert(sizeof(vec128_t) == 16, "vec128_t ya no mide 16 bytes");
-static_assert(sizeof(FpuRegister) == 16, "FpuRegister ya no mide 16 bytes");
+static_assert(sizeof(vec128_t) == 16, "vec128_t is no longer 16 bytes");
+static_assert(sizeof(FpuRegister) == 16, "FpuRegister is no longer 16 bytes");
 
 namespace {
 
@@ -536,6 +756,52 @@ bool InGuestWindow(uint64_t addr) {
  * access that crosses into another backing chunk (the shadow is not contiguous across chunks, so it
  * cannot be emulated in one go).
  */
+/*
+ * Every emulated read is a round trip through a user exception, and each one risks the NEON state
+ * of the faulting thread (see g_rex_exc_neon_fix): measured with RexSwitchNeonProbe, 3.6 % of the
+ * emulated reads came back with q0-q7/q16-q31 corrupted under preemption, 1.2 % with the entry
+ * fix. Mass Effect's CPU reads GPU-watched memory (vertex buffers for collision) ~390,000 times a
+ * second, so the reads themselves have to go. A page read kHotReadThreshold times in a row is
+ * unwatched exactly (only that page); the GPU re-uploads it when it next uses it.
+ */
+// 16 cut the menu from thousands of emulated reads per second to tens, but the NEON loss still
+// came back after ~7 minutes of play (bursts of 60,000/s remained during videos). Every read of a
+// watched page is a risk, so the first one already unwatches it.
+constexpr uint32_t kHotReadThreshold = 1;
+struct HotReadEntry {
+  std::atomic<uint32_t> page{0};
+  std::atomic<uint32_t> count{0};
+};
+HotReadEntry g_hot_reads[4096];
+
+void NoteWatchedRead(uint64_t far) {
+  auto hook = g_rex_hot_read_hook;
+  if (!hook) {
+    return;
+  }
+  if (kHotReadThreshold <= 1) {
+    if (hook(far)) {
+      __atomic_fetch_add(&g_rex_hot_read_unwatches, 1, __ATOMIC_RELAXED);
+    }
+    return;
+  }
+  const uint64_t page = far >> 12;
+  HotReadEntry& e = g_hot_reads[(page ^ (page >> 12)) & 4095];
+  const uint32_t tag = static_cast<uint32_t>(page);
+  if (e.page.load(std::memory_order_relaxed) != tag) {
+    e.page.store(tag, std::memory_order_relaxed);
+    e.count.store(1, std::memory_order_relaxed);
+    return;
+  }
+  if (e.count.fetch_add(1, std::memory_order_relaxed) + 1 < kHotReadThreshold) {
+    return;
+  }
+  e.count.store(0, std::memory_order_relaxed);
+  if (hook(far)) {
+    __atomic_fetch_add(&g_rex_hot_read_unwatches, 1, __ATOMIC_RELAXED);
+  }
+}
+
 bool EmulateViaShadow(ThreadExceptionDump* ctx) {
   const uint32_t insn = *reinterpret_cast<const uint32_t*>(ctx->pc.x);
   RexAccess acc;
@@ -544,8 +810,8 @@ bool EmulateViaShadow(ThreadExceptionDump* ctx) {
   }
   const size_t total = static_cast<size_t>(acc.bytes) * (acc.rt2 != 0xFF ? 2 : 1);
   void* ini = RexGmShadowFor(acc.address);
-  void* fin = RexGmShadowFor(acc.address + total - 1);
-  if (!ini || !fin || static_cast<uint8_t*>(fin) != static_cast<uint8_t*>(ini) + total - 1) {
+  void* end = RexGmShadowFor(acc.address + total - 1);
+  if (!ini || !end || static_cast<uint8_t*>(end) != static_cast<uint8_t*>(ini) + total - 1) {
     return false;
   }
   RexEmulateAccess(ctx, &acc, ini);
@@ -603,6 +869,43 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
   ctx->pstate = static_cast<u32>(tc.pstate);
 }
 
+// renut-ultimate (2026-12-13, game-code ideas 174 to 177): the loads a prefetch's look-ahead makes through a guessed pointer
+// (tools/prefetch_ahead.py, rex_pf_peek_): each has its place in the table rex_spec_load. One that faults gets 0 and the
+// program goes on behind it: nothing is committed for a guess. A fault is a way through the kernel, some thousand cycles, and
+// they are not as rare as hoped: builds B8 and B9 had 1,000 to 4,000 a second in Beautiful Katamari's demos, a list's last
+// entries again and again. So a page that is there and only not mapped in this view is mapped (the next time there is no
+// fault), and the faults are counted by load, for the report (RexSpecLoadReport, logs/rex/rex_profile.log): a rule whose
+// guesses fault is a bad rule. No such loads in the program: no table.
+struct SpecFaults {
+  std::atomic<uint32_t> skipped{0}, mapped{0};
+  uint32_t last = 0, before = 0;  // guest addresses, the last two
+};
+SpecFaults g_spec_faults[256];
+
+bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
+  const int32_t* const first = __start_rex_spec_load;
+  const int32_t* const last = __stop_rex_spec_load;
+  if (!first) return false;
+  for (const int32_t* e = first; e < last; ++e) {
+    if (reinterpret_cast<uint64_t>(e) + uint64_t(int64_t(*e)) != ctx->pc.x) continue;
+    SpecFaults& n = g_spec_faults[std::min<ptrdiff_t>(e - first, 255)];
+    n.before = n.last;
+    n.last = uint32_t(ctx->far.x - reinterpret_cast<uint64_t>(RexGmBase()));
+    if (InGuestWindow(ctx->far.x) && RexGmFaultIn(ctx->far.x)) {
+      n.mapped.fetch_add(1, std::memory_order_relaxed);
+      return true;  // the load is made again
+    }
+    n.skipped.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t insn = *reinterpret_cast<const uint32_t*>(ctx->pc.x);  // ldr wT, [...]
+    if (const uint32_t t = insn & 31; t < 29) ctx->cpu_gprs[t].x = 0;
+    else if (t == 29) ctx->fp.x = 0;
+    else if (t == 30) ctx->lr.x = 0;
+    ctx->pc.x += 4;
+    return true;
+  }
+  return false;
+}
+
 [[noreturn]] void HandleSwitchException(ThreadExceptionDump* ctx) {
   const uint64_t pc = ctx->pc.x;
   const uint64_t far = ctx->far.x;
@@ -632,19 +935,33 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
    * Now it asks once, at the top, and the common case (reading from a watched page) is resolved right
    * there with the shadow. Two remain: the query and the shadow.
    */
+  if (data_abort && !is_write && SkipSpeculativeLoad(ctx)) {
+    RexResumeFromException(ctx);
+  }
+
   if (data_abort && in_window) {
-    size_t largo = 0x1000;
-    RexGmAccess acceso = REX_GM_NONE;
-    const bool hay_permiso =
-        RexGmQueryProtect(reinterpret_cast<uint8_t*>(far), &largo, &acceso);
+    size_t long_value = 0x1000;
+    RexGmAccess access = REX_GM_NONE;
+    const bool has_permission =
+        RexGmQueryProtect(reinterpret_cast<uint8_t*>(far), &long_value, &access);
 
     /*
      * (1) Read from a watched page. By far the common case, so it goes first and asks nothing
      * again. It is still emulated through the shadow: see below for why treating it as a write
      * does not work.
      */
-    if (!is_write && hay_permiso && acceso == REX_GM_READ && EmulateViaShadow(ctx)) {
+    if (!is_write && has_permission && access == REX_GM_READ && EmulateViaShadow(ctx)) {
       RexSwitchPerfCount(1);
+      if (g_rex_read_census) {  // kanelynch-nx (2026-12-05): switch_read_fault_census
+        const uint64_t before = g_rex_hot_read_unwatches;
+        ++g_rex_read_census_total;
+        ReadCensusAdd(g_rex_read_pages, (far - reinterpret_cast<uint64_t>(RexGmBase())) >> 12);
+        ReadCensusAdd(g_rex_read_pcs, (ctx->pc.x - 4) - reinterpret_cast<uint64_t>(&_start));
+        NoteWatchedRead(far);
+        g_rex_read_census_unwatched += g_rex_hot_read_unwatches - before;
+      } else {
+        NoteWatchedRead(far);
+      }
       RexResumeFromException(ctx);
     }
 
@@ -662,13 +979,17 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
      * with the 360's five views are about 640 mappings (1 MB chunks gave about 2,500); with 64 KB pages
      * it would be 40,000 and the kernel runs out of blocks. The same instruction is retried, without touching the PC.
      */
-    if (!hay_permiso) {
-      constexpr size_t kFisicaIni = 0x100000000ull;
-      constexpr size_t kFisicaFin = 0x120000000ull;
-      constexpr size_t kTrozo = 0x400000;  // 4 MB: fewer chunks and fewer mappings
+    // Port 960: a page the query answered as found with no access and nothing committed behind it is this case too
+    // (inside the window it always is: the step never ran there, and the first touch was fatal on the console).
+    if (rex::switch_fault::CommitStepTakes(has_permission, access == REX_GM_NONE,
+                                           has_permission && access == REX_GM_NONE && RexGmIsCommitted(far),
+                                           g_rex_commit_first_touch != 0)) {
+      constexpr size_t kPhysicalIni = 0x100000000ull;
+      constexpr size_t kPhysicalEnd = 0x120000000ull;
+      constexpr size_t kChunk = 0x400000;  // 4 MB: fewer chunks and fewer mappings
       size_t offset = 0;
-      if (RexGmWindowToOffset(far, &offset) && offset >= kFisicaIni && offset < kFisicaFin) {
-        if (RexGmCommit(offset & ~(kTrozo - 1), kTrozo, REX_GM_WRITE) && RexGmFaultIn(far)) {
+      if (RexGmWindowToOffset(far, &offset) && offset >= kPhysicalIni && offset < kPhysicalEnd) {
+        if (RexGmCommit(offset & ~(kChunk - 1), kChunk, REX_GM_WRITE) && RexGmFaultIn(far)) {
           RexSwitchPerfCount(17);
           RexResumeFromException(ctx);
         }
@@ -701,7 +1022,7 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
   HostThreadContext tc;
   FillContext(tc, ctx);
   Exception ex;
-  bool clasificado = true;
+  bool classified = true;
   if (data_abort) {
     ex.InitializeAccessViolation(&tc, far,
                                  is_write ? Exception::AccessViolationOperation::kWrite
@@ -709,10 +1030,10 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
   } else if (ec == kEcUnknown) {
     ex.InitializeIllegalInstruction(&tc);
   } else {
-    clasificado = false;
+    classified = false;
   }
 
-  if (clasificado) {
+  if (classified) {
     for (size_t i = 0; i < kMaxHandlerCount && handlers_[i].first; ++i) {
       if (!handlers_[i].first(&ex, handlers_[i].second)) {
         continue;
@@ -727,13 +1048,13 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
         const bool ok = RexGmQueryProtect(reinterpret_cast<uint8_t*>(far), &len, &a);
         // A read can be retried on REX_GM_READ: it will fault again, but it will land
         // in step 1 and be emulated. A write needs WRITE.
-        const bool reintentable = ok && (is_write ? a == REX_GM_WRITE : a != REX_GM_NONE);
-        if (!reintentable) {
+        const bool retryable = ok && (is_write ? a == REX_GM_WRITE : a != REX_GM_NONE);
+        if (!retryable) {
           if (EmulateViaShadow(ctx)) {
             RexSwitchPerfCount(3);
             RexResumeFromException(ctx);
           }
-          break;  // ni reintentable ni emulable: sigue a SEH y a fatal
+          break;  // neither retryable nor emulable: goes on to SEH and to fatal
         }
       }
       RexSwitchPerfCount(2);
@@ -752,12 +1073,53 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
   // not another exception: it ends with error 2345-0102.
   (void)far;
   (void)esr;
-  RexSwitchCrashLog(data_abort ? "fallo de acceso a memoria" : "excepcion de CPU", ctx,
+  RexSwitchCrashLog(data_abort ? "memory access fault" : "CPU exception", ctx,
                     ctx->sp.x, pc);
   diagAbortWithResult(MAKERESULT(Module_Libnx, 102));
 }
 
 }  // namespace
+
+// The faults of the look-aheads' loads since the last call, the most first, a line each.
+extern "C" void RexSpecLoadReport(FILE* f) {
+  static uint32_t seen[256][2];
+  const int32_t* const first = __start_rex_spec_load;
+  if (!first) return;
+  const size_t n = std::min<size_t>(size_t(__stop_rex_spec_load - first), 256);
+  uint32_t all = 0, mapped = 0, now[256][2];
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t s = g_spec_faults[i].skipped.load(std::memory_order_relaxed), m = g_spec_faults[i].mapped.load(std::memory_order_relaxed);
+    now[i][0] = s - seen[i][0];
+    now[i][1] = m - seen[i][1];
+    seen[i][0] = s;
+    seen[i][1] = m;
+    all += now[i][0];
+    mapped += now[i][1];
+  }
+  std::fprintf(f, "     look-aheads' reads (%zu in the program): %u could not be made, %u mapped a page\n", n, all, mapped);
+  for (int k = 0; k < 6; ++k) {
+    size_t top = 0;
+    for (size_t i = 1; i < n; ++i)
+      if (now[i][0] > now[top][0]) top = i;
+    if (!now[top][0]) break;
+    std::fprintf(f, "       pc image+0x%llx: %u, at guest %08X, %08X\n",
+                 (unsigned long long)(reinterpret_cast<uint64_t>(first + top) + uint64_t(int64_t(first[top])) - reinterpret_cast<uint64_t>(&_start)), now[top][0],
+                 g_spec_faults[top].last, g_spec_faults[top].before);
+    now[top][0] = 0;
+  }
+}
+
+// One such load where nothing is (behind the last physical view's end), for the log at the start: 0, or the program is gone and
+// the crash report says where. The only place the handler's way out is taken on purpose.
+extern "C" uint32_t RexSpecLoadSelfTest(void) {
+  if (!RexGmBase()) return 0xFFFFFFFFu;
+  uint32_t v = 0xFFFFFFFFu;
+  __asm__ __volatile__(
+      "1:\tldr %w0, [%1]\n\t.pushsection rex_spec_load, \"a\", %%progbits\n\t.balign 4\n\t.word 1b - .\n\t.popsection"
+      : "=r"(v)
+      : "r"(reinterpret_cast<const uint8_t*>(RexGmBase()) + 0xFFE00000u));
+  return v;
+}
 
 void ExceptionHandler::Install(Handler fn, void* data) {
   // There is nothing to install in the system: __libnx_exception_handler exists
@@ -786,6 +1148,206 @@ void ExceptionHandler::Uninstall(Handler fn, void* data) {
 }
 
 }  // namespace rex::arch
+
+
+/*
+ * NEON probe (diagnostic, only with <log folder>/neon_probe.flag on the SD card).
+ *
+ * Loads a known pattern into q0-q31, reads a watched guest page (every read is an emulated fault,
+ * the same path as the game's reads of GPU-watched memory) and checks that q0-q31 come back intact.
+ * A higher-priority thread on the same core wakes every few microseconds and dirties NEON, so the
+ * faulting thread is preempted inside the exception windows now and then. It runs twice, without
+ * and with g_rex_exc_neon_fix, and writes the counts to <log folder>/neon_probe.log.
+ */
+namespace {
+
+struct NeonProbeState {
+  volatile bool stop = false;
+  const uint8_t* page = nullptr;
+  uint64_t iterations = 0;
+  uint64_t bad_iterations = 0;
+  uint64_t bad_regs[32] = {};
+  uint64_t duration_ns = 0;
+};
+
+uint32_t NeonProbeOnce(const uint8_t* page, const uint8_t* pat, uint8_t* out) {
+  uint32_t v;
+  __asm__ volatile(
+      "ldp q0, q1, [%[p], #0]\n"
+      "ldp q2, q3, [%[p], #32]\n"
+      "ldp q4, q5, [%[p], #64]\n"
+      "ldp q6, q7, [%[p], #96]\n"
+      "ldp q8, q9, [%[p], #128]\n"
+      "ldp q10, q11, [%[p], #160]\n"
+      "ldp q12, q13, [%[p], #192]\n"
+      "ldp q14, q15, [%[p], #224]\n"
+      "ldp q16, q17, [%[p], #256]\n"
+      "ldp q18, q19, [%[p], #288]\n"
+      "ldp q20, q21, [%[p], #320]\n"
+      "ldp q22, q23, [%[p], #352]\n"
+      "ldp q24, q25, [%[p], #384]\n"
+      "ldp q26, q27, [%[p], #416]\n"
+      "ldp q28, q29, [%[p], #448]\n"
+      "ldp q30, q31, [%[p], #480]\n"
+      "ldr %w[v], [%[a]]\n"
+      "stp q0, q1, [%[o], #0]\n"
+      "stp q2, q3, [%[o], #32]\n"
+      "stp q4, q5, [%[o], #64]\n"
+      "stp q6, q7, [%[o], #96]\n"
+      "stp q8, q9, [%[o], #128]\n"
+      "stp q10, q11, [%[o], #160]\n"
+      "stp q12, q13, [%[o], #192]\n"
+      "stp q14, q15, [%[o], #224]\n"
+      "stp q16, q17, [%[o], #256]\n"
+      "stp q18, q19, [%[o], #288]\n"
+      "stp q20, q21, [%[o], #320]\n"
+      "stp q22, q23, [%[o], #352]\n"
+      "stp q24, q25, [%[o], #384]\n"
+      "stp q26, q27, [%[o], #416]\n"
+      "stp q28, q29, [%[o], #448]\n"
+      "stp q30, q31, [%[o], #480]\n"
+      : [v] "=&r"(v)
+      : [p] "r"(pat), [a] "r"(page), [o] "r"(out)
+      : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+  return v;
+}
+
+void NeonProbeWaker(void* arg) {
+  auto* st = static_cast<NeonProbeState*>(arg);
+  uint32_t j = 0x5A5A0000;
+  while (!st->stop) {
+    ++j;
+    __asm__ volatile(
+        "dup v0.4s, %w[j]\n"
+        "dup v1.4s, %w[j]\n"
+        "dup v2.4s, %w[j]\n"
+        "dup v3.4s, %w[j]\n"
+        "dup v4.4s, %w[j]\n"
+        "dup v5.4s, %w[j]\n"
+        "dup v6.4s, %w[j]\n"
+        "dup v7.4s, %w[j]\n"
+        "dup v8.4s, %w[j]\n"
+        "dup v9.4s, %w[j]\n"
+        "dup v10.4s, %w[j]\n"
+        "dup v11.4s, %w[j]\n"
+        "dup v12.4s, %w[j]\n"
+        "dup v13.4s, %w[j]\n"
+        "dup v14.4s, %w[j]\n"
+        "dup v15.4s, %w[j]\n"
+        "dup v16.4s, %w[j]\n"
+        "dup v17.4s, %w[j]\n"
+        "dup v18.4s, %w[j]\n"
+        "dup v19.4s, %w[j]\n"
+        "dup v20.4s, %w[j]\n"
+        "dup v21.4s, %w[j]\n"
+        "dup v22.4s, %w[j]\n"
+        "dup v23.4s, %w[j]\n"
+        "dup v24.4s, %w[j]\n"
+        "dup v25.4s, %w[j]\n"
+        "dup v26.4s, %w[j]\n"
+        "dup v27.4s, %w[j]\n"
+        "dup v28.4s, %w[j]\n"
+        "dup v29.4s, %w[j]\n"
+        "dup v30.4s, %w[j]\n"
+        "dup v31.4s, %w[j]\n"
+        :
+        : [j] "r"(j)
+        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+    svcSleepThread(20000);
+  }
+}
+
+void NeonProbeWorker(void* arg) {
+  auto* st = static_cast<NeonProbeState*>(arg);
+  alignas(16) uint32_t pat[128];
+  alignas(16) uint32_t out[128];
+  const uint64_t t0 = armTicksToNs(armGetSystemTick());
+  for (uint64_t i = 0; !st->stop; ++i) {
+    for (uint32_t k = 0; k < 128; ++k) {
+      pat[k] = static_cast<uint32_t>(i) * 0x9E3779B1u + k * 0x85EBCA77u + 1;
+    }
+    NeonProbeOnce(st->page, reinterpret_cast<const uint8_t*>(pat), reinterpret_cast<uint8_t*>(out));
+    ++st->iterations;
+    if (std::memcmp(pat, out, sizeof(pat)) != 0) {
+      ++st->bad_iterations;
+      for (int r = 0; r < 32; ++r) {
+        if (std::memcmp(pat + r * 4, out + r * 4, 16) != 0) {
+          ++st->bad_regs[r];
+        }
+      }
+    }
+    if (armTicksToNs(armGetSystemTick()) - t0 > 3000000000ull) {
+      break;
+    }
+  }
+  st->duration_ns = armTicksToNs(armGetSystemTick()) - t0;
+}
+
+void NeonProbePhase(const uint8_t* page, uint32_t fix, FILE* log) {
+  g_rex_exc_neon_fix = fix;
+  NeonProbeState st;
+  st.page = page;
+  Thread waker, worker;
+  const int core = 2;
+  if (R_FAILED(threadCreate(&waker, NeonProbeWaker, &st, nullptr, 0x10000, 0x20, core)) ||
+      R_FAILED(threadCreate(&worker, NeonProbeWorker, &st, nullptr, 0x10000, 0x2C, core))) {
+    std::fprintf(log, "fix=%u: threadCreate failed\n", fix);
+    return;
+  }
+  threadStart(&worker);
+  threadStart(&waker);
+  threadWaitForExit(&worker);
+  st.stop = true;
+  threadWaitForExit(&waker);
+  threadClose(&worker);
+  threadClose(&waker);
+  std::fprintf(log, "fix=%u: %" PRIu64 " emulated reads in %" PRIu64 " ms, %" PRIu64
+               " with NEON corrupted\n", fix, st.iterations, st.duration_ns / 1000000,
+               st.bad_iterations);
+  for (int r = 0; r < 32; ++r) {
+    if (st.bad_regs[r]) {
+      std::fprintf(log, "  q%-2d corrupted %" PRIu64 " times\n", r, st.bad_regs[r]);
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" void RexSwitchNeonProbe(void) {
+  char path[FS_MAX_PATH];
+  std::snprintf(path, sizeof(path), "%sneon_probe.flag", RexSwitchLogDir());
+  FILE* flag = std::fopen(path, "r");
+  if (!flag) {
+    return;
+  }
+  std::fclose(flag);
+  std::snprintf(path, sizeof(path), "%sneon_probe.log", RexSwitchLogDir());
+  FILE* log = std::fopen(path, "w");
+  if (!log) {
+    return;
+  }
+  uint8_t* base = RexGmBase();
+  uint8_t* page = base ? base + 0x9FFF0000u : nullptr;
+  size_t offset = 0;
+  if (!page || !RexGmWindowToOffset(reinterpret_cast<uint64_t>(page), &offset) ||
+      !RexGmCommit(offset & ~size_t(0xFFF), 0x1000, REX_GM_WRITE)) {
+    std::fprintf(log, "could not commit the probe page\n");
+    std::fclose(log);
+    return;
+  }
+  (void)*reinterpret_cast<volatile uint32_t*>(page);  // map it into this view
+  if (!RexGmProtect(page, 0x1000, REX_GM_READ, nullptr)) {
+    std::fprintf(log, "could not watch the probe page\n");
+    std::fclose(log);
+    return;
+  }
+  const uint32_t saved = g_rex_exc_neon_fix;
+  NeonProbePhase(page, 0, log);
+  NeonProbePhase(page, 1, log);
+  g_rex_exc_neon_fix = saved;
+  RexGmProtect(page, 0x1000, REX_GM_WRITE, nullptr);
+  std::fclose(log);
+}
 
 /*
  * The libnx entry point.

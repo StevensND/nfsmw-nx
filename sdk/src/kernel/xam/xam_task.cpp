@@ -26,6 +26,16 @@
 #endif
 
 #include <fmt/format.h>
+#include <rex/cvar.h>  // port 725
+
+// Port 725 (upstream ReXGlue v0.14.0, its 5899c92): XamTaskSchedule gives the task thread's handle (12345 before, a
+// value no object has: a wait on it failed at once, as if the task were done, and every task's thread handle
+// leaked), and XamTaskCloseHandle closes it. No handle pointer: the handle is closed here (the thread keeps running,
+// as a closed thread handle's does). false: 12345 and a close that does nothing, as before.
+REXCVAR_DEFINE_BOOL(xam_task_handle_exact, true, "Kernel",
+                    "XamTaskSchedule gives the task thread's handle and XamTaskCloseHandle closes it. false: the "
+                    "handle 12345 and a close that does nothing, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
 namespace kernel {
@@ -46,8 +56,11 @@ static_assert_size(XTASK_MESSAGE, 0x1C);
 
 u32 XamTaskSchedule_entry(mapped_void callback, ppc_ptr_t<XTASK_MESSAGE> message,
                           mapped_u32 unknown, mapped_u32 handle_ptr) {
+  static const bool exact = REXCVAR_GET(xam_task_handle_exact);  // port 725
   // TODO(gibbed): figure out what this is for
-  *handle_ptr = 12345;
+  if (!exact && handle_ptr) {
+    *handle_ptr = 12345;
+  }
 
   uint32_t stack_size = REX_KERNEL_STATE()->GetExecutableModule()->stack_size();
 
@@ -63,7 +76,18 @@ u32 XamTaskSchedule_entry(mapped_void callback, ppc_ptr_t<XTASK_MESSAGE> message
   if (XFAILED(result)) {
     // Failed!
     REXKRNL_ERROR("XAM task creation failed: {:08X}", result);
+    if (exact && handle_ptr) {
+      *handle_ptr = 0;  // port 725
+    }
     return result;
+  }
+  if (exact) {
+    // Port 725: the creation's handle is the caller's to close (XamTaskCloseHandle), or closed now.
+    if (handle_ptr) {
+      *handle_ptr = thread->handle();
+    } else {
+      REX_KERNEL_OBJECTS()->ReleaseHandle(thread->handle());
+    }
   }
 
   REXKRNL_DEBUG("XAM task ({:08X}) scheduled asynchronously", callback.guest_address());
@@ -76,6 +100,10 @@ u32 XamTaskShouldExit_entry(u32 r3) {
 }
 
 u32 XamTaskCloseHandle_entry(u32 handle) {
+  static const bool exact = REXCVAR_GET(xam_task_handle_exact);  // port 725
+  if (exact) {
+    return REX_KERNEL_OBJECTS()->ReleaseHandle(handle);
+  }
   REXKRNL_DEBUG("XamTaskCloseHandle({:#x}) - stub", (uint32_t)handle);
   return X_STATUS_SUCCESS;
 }

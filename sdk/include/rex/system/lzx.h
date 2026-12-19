@@ -22,5 +22,6 @@ struct xex2_delta_patch;
 int lzx_decompress(const void* lzx_data, size_t lzx_len, void* dest, size_t dest_len,
                    uint32_t window_size, void* window_data, size_t window_data_len);
 
+// dest_size: the bytes at dest the entries may touch (port 584); 0: unchecked, as before.
 int lzxdelta_apply_patch(rex::xex2_delta_patch* patch, size_t patch_len, uint32_t window_size,
-                         void* dest);
+                         void* dest, size_t dest_size = 0);

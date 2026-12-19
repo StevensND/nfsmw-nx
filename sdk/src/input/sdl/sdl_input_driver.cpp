@@ -313,7 +313,7 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
 
   // If input is not active (e.g. due to a dialog overlay), force buttons to
   // "unpressed". The algorithm will automatically send UP events when
-  // 'is_active()' goes low and DOWN events when it goes high again.
+  // 'is_active' goes low and DOWN events when it goes high again.
   const uint64_t curr_butts =
       is_active ? (static_cast<uint64_t>(static_cast<uint16_t>(controller->state.gamepad.buttons)) |
                    AnalogToKeyfield(controller->state.gamepad))
@@ -631,7 +631,7 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
 
   // The RAWINPUT driver combines and enhances input from different APIs. For
   // details, see `SDL_rawinputjoystick.c`. This correlation however has latency
-  // which might confuse games calling `GetCapabilities()` (The power level is
+  // which might confuse games calling `GetCapabilities` (The power level is
   // only available after the controller has been "touched"). Generally that
   // should not be a problem, when in doubt disable the RAWINPUT driver via hint
   // (env var).

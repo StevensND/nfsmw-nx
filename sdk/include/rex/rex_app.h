@@ -34,7 +34,7 @@ namespace rex {
 
 class LogCaptureSink;
 
-/// Content path configuration, passed to OnConfigurePaths().
+/// Content path configuration, passed to OnConfigurePaths.
 /// All paths start with sensible defaults derived from CLI args and cvars.
 /// Subclasses may override any field before Runtime is constructed.
 struct PathConfig {
@@ -95,10 +95,13 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
 
   // --- Virtual hooks for customization ---
 
-  /// Called before Runtime::Setup(). Override to modify backend config.
+  /// Called right after built-in and user TOML configs load, before system/logging init.
+  virtual void OnPostConfig() {}
+
+  /// Called before Runtime::Setup. Override to modify backend config.
   virtual void OnPreSetup(RuntimeConfig& config) {}
 
-  /// Called before Runtime::LoadXexImage(). Override to modify xex image.
+  /// Called before Runtime::LoadXexImage. Override to modify xex image.
   virtual void OnLoadXexImage(std::string& xex_image) {}
 
   /// Called after runtime is fully initialized, before window creation.
@@ -131,12 +134,18 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
     return defaults;
   }
 
-  /// Called from the ImGui drawer's Initialize() after the default font is
+  /// Called from the ImGui drawer's Initialize after the default font is
   /// registered and before the atlas is built. Override to add additional
-  /// fonts via AddFontFromMemoryTTF() or similar.
+  /// fonts via AddFontFromMemoryTTF or similar.
   virtual void OnConfigureFonts(ImFontAtlas* atlas) { (void)atlas; }
 
-  /// Called from the ImGui drawer's Initialize() after the SDK defaults have
+  /// sa2-nx: TOML applied before the config file (<name>.toml), as defaults it overrides key by key. Empty = none.
+  virtual std::string_view BuiltInConfig() const { return {}; }
+
+  /// sa2-nx: written as the config file (<name>.toml) when there is none, so the player has one to edit. Empty = none.
+  virtual std::string_view DefaultConfigFile() const { return {}; }
+
+  /// Called from the ImGui drawer's Initialize after the SDK defaults have
   /// been applied. `imgui_style` is the live global ImGuiStyle: patch fields,
   /// or call ImGui::StyleColorsDark(&imgui_style) first to start from a clean
   /// slate. `ui_style` carries the per-overlay colors that ImGuiStyle cannot
@@ -149,7 +158,7 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// Called after logging is initialized. Add log sinks here.
   virtual void OnPostInitLogging() {}
 
-  /// Called after Runtime::LoadXexImage() succeeds. The XEX is loaded and
+  /// Called after Runtime::LoadXexImage succeeds. The XEX is loaded and
   /// mapped into guest memory but the module has not launched.
   /// Use this for data patches and recomp-specific achievement registration.
   virtual void OnPostLoadXexImage() {}
@@ -178,8 +187,8 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// override MUST return nullptr (never crash or assert) when its GPU device
   /// is not yet available, because the SDK uploads the ImGui font atlas lazily
   /// on the first Draw and the device may only come up later (e.g. in the guest
-  /// D3D device-creation hook). NOTE: ImmediateDrawer::OnEnterPresenter() /
-  /// OnLeavePresenter() are NOT invoked in detached mode (the SDK never calls
+  /// D3D device-creation hook). NOTE: ImmediateDrawer::OnEnterPresenter /
+  /// OnLeavePresenter are NOT invoked in detached mode (the SDK never calls
   /// SetPresenter with a non-null presenter on your drawer), so perform any
   /// per-renderer GPU init lazily (on first CreateTexture/Begin), not in
   /// OnEnterPresenter. You also own present timing / vsync / letterbox in this
@@ -204,7 +213,7 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   }
 
   /// The user asked to close the window (close button, Alt+F4). Return false
-  /// to veto and close later explicitly (window()->RequestClose()) after
+  /// to veto and close later explicitly (window->RequestClose) after
   /// stopping guest threads and draining renderers. Default accepts; the
   /// window then closes and the app quits via the OnClosing path.
   virtual bool OnWindowCloseRequested() { return true; }
@@ -252,6 +261,8 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   ui::ImmediateDrawer* immediate_drawer() const { return immediate_drawer_.get(); }
   system::AchievementManager& achievements() const;
 
+  // blur-nx (2026-11-18): the config file the app reads (an app's own menu writes the player's settings into it).
+  const std::filesystem::path& config_path() const { return config_path_; }
   const std::filesystem::path& game_data_root() const { return game_data_root_; }
   const std::filesystem::path& user_data_root() const { return user_data_root_; }
   const std::filesystem::path& update_data_root() const { return update_data_root_; }
@@ -304,6 +315,7 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   // Built-in overlays
   std::shared_ptr<LogCaptureSink> log_sink_;
   std::unique_ptr<ui::DebugOverlayDialog> debug_overlay_;
+  std::unique_ptr<ui::ImGuiDialog> own_overlay_;  // nfsmw-nx (its SDK of 04/11): RegisterOwnOverlay
   std::unique_ptr<ui::ConsoleDialog> console_overlay_;
   std::unique_ptr<ui::SettingsDialog> settings_overlay_;
   std::unique_ptr<ui::ImGuiDialog> achievements_overlay_;

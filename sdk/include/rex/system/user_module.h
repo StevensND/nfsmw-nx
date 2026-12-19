@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <functional>  // port 622: XexConverter
 #include <string>
 
 #include <rex/system/util/xex2_info.h>
@@ -63,6 +64,13 @@ class UserModule : public XModule {
   uint32_t stack_size() const { return stack_size_; }
 
   X_STATUS LoadFromFile(const std::string_view path);
+  // Port 622 (f3-nx v1.0.2, YottaImoto/F3NX 5c276b60): a port's converter, called by LoadFromFile for an XEX with no patch
+  // (.xexp) found for it, between XexModule::Load and LoadContinue; it may replace the module's header and image
+  // (XexModule::ReplaceHeaderAndImage) and returns whether it did (F3NX: the disc's version 1 executable to title update
+  // 3's). It is called for every module loaded from a file with no patch found, a patch file itself included, so it
+  // checks the module it is given (its image's hash, say) and leaves any other alone. None set: nothing, as before.
+  using XexConverter = std::function<bool(rex::runtime::XexModule* module)>;
+  static void SetXexConverter(XexConverter converter);
   X_STATUS LoadFromMemory(const void* addr, const size_t length);
   X_STATUS Unload();
 

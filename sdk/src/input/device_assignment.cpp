@@ -53,4 +53,11 @@ void SharedAssignment::DevicesForUser(uint32_t user_index, std::vector<DeviceId>
   out = user0_;
 }
 
+std::unique_ptr<DeviceAssignment> MakeDeviceAssignment(bool single_player) {
+  if (single_player) {
+    return std::make_unique<SharedAssignment>();
+  }
+  return std::make_unique<SlotAssignment>();
+}
+
 }  // namespace rex::input

@@ -14,6 +14,7 @@
  */
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
@@ -34,7 +35,25 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
 
 }  // namespace
 
-static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
+// S4ep2-XBLA-nx (github.com/FurryLilManChild/S4ep2-XBLA-nx, GPL-3.0, 0.5.0; its c81b202b and 25c48cea): "Mark's first
+// boot stopped right after the device was created on a call to 0x80C10054 (an instruction word, not a function) with
+// no sign of the caller." The registers the context holds at the bad call go to the log before the stop; that line
+// placed the caller (a device setter table filled from the other episode's address). Log only: the stop is the same.
+// The generated code keeps some registers in locals, so a few can be stale. No stack walk (its first try read past the
+// stack's top).
+REXCVAR_DEFINE_BOOL(s4ep2_bad_call_registers, true, "Kernel",
+                    "A call to an invalid or unregistered guest function logs the target, lr, ctr and r1, r3-r5, r9-r12, "
+                    "r30, r31 as the context holds them before the stop (S4ep2-XBLA-nx). false: the stop alone, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
+  static const bool registers = REXCVAR_GET(s4ep2_bad_call_registers);
+  if (registers && base) {
+    REXLOG_ERROR("[bad call] target {:08X} lr {:08X} ctr {:08X} r1 {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r9 {:08X} "
+                 "r10 {:08X} r11 {:08X} r12 {:08X} r30 {:08X} r31 {:08X}",
+                 ctx.last_indirect_target, uint32_t(ctx.lr), ctx.ctr.u32, ctx.r1.u32, ctx.r3.u32, ctx.r4.u32,
+                 ctx.r5.u32, ctx.r9.u32, ctx.r10.u32, ctx.r11.u32, ctx.r12.u32, ctx.r30.u32, ctx.r31.u32);
+  }
   REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
             ctx.last_indirect_target);
 }
@@ -79,7 +98,7 @@ bool FunctionDispatcher::Execute(ThreadState* thread_state, uint32_t address) {
   uint64_t previous_lr = ctx->lr;
   ctx->lr = 0xBCBCBCBC;
 
-  fn(*ctx, memory_->virtual_membase());
+  rex::ppc::CallGuest(fn, *ctx, memory_->virtual_membase());
 
   ctx->lr = previous_lr;
   ctx->r1.u64 += 64 + 112;
@@ -181,7 +200,7 @@ uint64_t FunctionDispatcher::ExecuteInterrupt(ThreadState* thread_state, uint32_
 
 bool FunctionDispatcher::InitializeFunctionTable(uint32_t code_base, uint32_t code_size,
                                                  uint32_t image_base, uint32_t image_size,
-                                                 bool is_entrypoint) {
+                                                 bool is_entrypoint, uint32_t table_base) {
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
 
   if (is_entrypoint && entrypoint_code_base_ != 0) {
@@ -190,15 +209,29 @@ bool FunctionDispatcher::InitializeFunctionTable(uint32_t code_base, uint32_t co
     return false;
   }
 
-  uint32_t new_table_end = image_base + image_size + (code_size + kThunkReserveSize) * 2;
+  // street12-nx (2026-11-28): the image and the table as two ranges, the table where the generator put it
+  // (table_base) or at the image end; each checked against every registered module's image and table. The table's
+  // size is the whole range the generated code checks (game-code idea 56: DispatchCheckSize).
+  if (table_base == 0) {
+    table_base = image_base + image_size;
+  }
+  const uint32_t new_image_end = image_base + image_size;
+  const uint32_t new_table_end = table_base + DispatchCheckSize(code_size) * 2;  // game-code idea 56
   uint32_t new_code_end = code_base + code_size + kThunkReserveSize;
+  auto ranges_overlap = [](uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) { return a0 < b1 && b0 < a1; };
   for (const auto& existing : module_tables_) {
-    uint32_t existing_table_end =
-        existing.image_base + existing.image_size + (existing.code_size + kThunkReserveSize) * 2;
-    uint32_t existing_code_end = existing.code_base + existing.code_size + kThunkReserveSize;
-    if (image_base < existing_table_end && new_table_end > existing.image_base) {
-      REXLOG_ERROR("Module image range [{:08X}, {:08X}) overlaps existing [{:08X}, {:08X})",
-                   image_base, new_table_end, existing.image_base, existing_table_end);
+    const uint32_t existing_image_end = existing.image_base + existing.image_size;
+    const uint32_t existing_table_end =
+        existing.table_base + DispatchCheckSize(existing.code_size) * 2;  // game-code idea 56
+    const uint32_t existing_code_end = existing.code_base + existing.code_size + kThunkReserveSize;
+    if (ranges_overlap(image_base, new_image_end, existing.image_base, existing_image_end) ||
+        ranges_overlap(image_base, new_image_end, existing.table_base, existing_table_end) ||
+        ranges_overlap(table_base, new_table_end, existing.image_base, existing_image_end) ||
+        ranges_overlap(table_base, new_table_end, existing.table_base, existing_table_end)) {
+      REXLOG_ERROR("Module image [{:08X}, {:08X}) or table [{:08X}, {:08X}) overlaps existing image [{:08X}, {:08X}) "
+                   "or table [{:08X}, {:08X})",
+                   image_base, new_image_end, table_base, new_table_end, existing.image_base,
+                   existing_image_end, existing.table_base, existing_table_end);
       return false;
     }
     if (code_base < existing_code_end && new_code_end > existing.code_base) {
@@ -208,7 +241,7 @@ bool FunctionDispatcher::InitializeFunctionTable(uint32_t code_base, uint32_t co
     }
   }
 
-  if (!memory_->InitializeFunctionTable(code_base, code_size, image_base, image_size)) {
+  if (!memory_->InitializeFunctionTable(code_base, code_size, image_base, image_size, table_base)) {
     REXLOG_ERROR("Failed to initialize guest memory function table");
     return false;
   }
@@ -218,6 +251,7 @@ bool FunctionDispatcher::InitializeFunctionTable(uint32_t code_base, uint32_t co
       .code_size = code_size,
       .image_base = image_base,
       .image_size = image_size,
+      .table_base = table_base,
       .next_thunk_address = code_base + code_size,
       .thunk_limit = code_base + code_size + kThunkReserveSize,
   });
@@ -226,8 +260,8 @@ bool FunctionDispatcher::InitializeFunctionTable(uint32_t code_base, uint32_t co
     entrypoint_code_base_ = code_base;
   }
 
-  REXLOG_INFO("Function table initialized for module: code={:08X}-{:08X}, image={:08X}-{:08X}",
-              code_base, code_base + code_size, image_base, image_base + image_size);
+  REXLOG_INFO("Function table initialized for module: code={:08X}-{:08X}, image={:08X}-{:08X}, table={:08X}",
+              code_base, code_base + code_size, image_base, image_base + image_size, table_base);
   return true;
 }
 
@@ -280,6 +314,18 @@ bool FunctionDispatcher::SetFunction(uint32_t guest_address, ::PPCFunc* func) {
     return it->second;
   }
   return nullptr;
+}
+
+size_t FunctionDispatcher::RewriteFunctionTable() {
+  std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  size_t differed = 0;
+  for (const auto& [address, func] : function_table_) {
+    if (memory_->TableFunction(address) != func) {
+      ++differed;
+      memory_->SetFunction(address, func);
+    }
+  }
+  return differed;
 }
 
 uint32_t FunctionDispatcher::AllocateThunk(::PPCFunc* func, uint32_t caller_address) {

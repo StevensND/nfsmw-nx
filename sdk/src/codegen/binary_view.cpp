@@ -104,6 +104,22 @@ BinaryView BinaryView::fromModule(const runtime::Module& module) {
   return view;
 }
 
+void BinaryView::addSection(std::string name, uint32_t baseAddress, std::vector<uint8_t> data,
+                            bool executable) {
+  const auto size = static_cast<uint32_t>(data.size());
+  sectionNames_.push_back(std::move(name));
+  sectionData_.push_back(std::move(data));
+  sections_.push_back(SectionView{.baseAddress = baseAddress, .size = size, .executable = executable});
+  // The views point into sectionNames_ and sectionData_, which may just have moved (a short name lives inside its
+  // std::string): point them all again.
+  for (size_t i = 0; i < sections_.size(); ++i) {
+    sections_[i].name = sectionNames_[i];
+    sections_[i].data = sectionData_[i].data();
+  }
+  REXCODEGEN_DEBUG("BinaryView: extra section '{}' at 0x{:08X} size 0x{:X} exec={}", sectionNames_.back(),
+                   baseAddress, size, executable);
+}
+
 const uint8_t* BinaryView::translate(uint32_t addr) const {
   for (const auto& section : sections_) {
     if (auto* ptr = section.translate(addr)) {

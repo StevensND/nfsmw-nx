@@ -89,9 +89,20 @@ class Entry {
   uint32_t attributes() const { return attributes_; }
   size_t size() const { return size_; }
   size_t allocation_size() const { return allocation_size_; }
-  uint64_t create_timestamp() const { return create_timestamp_; }
-  uint64_t access_timestamp() const { return access_timestamp_; }
-  uint64_t write_timestamp() const { return write_timestamp_; }
+  // Port 548 (fnxf_xiii-2, 2026-11-18): an entry made from a quick listing (ListFilesQuick) gets its timestamps from the
+  // disk the first time any of them is asked for (LoadTimes).
+  uint64_t create_timestamp() const {
+    if (times_pending_) const_cast<Entry*>(this)->LoadTimes();
+    return create_timestamp_;
+  }
+  uint64_t access_timestamp() const {
+    if (times_pending_) const_cast<Entry*>(this)->LoadTimes();
+    return access_timestamp_;
+  }
+  uint64_t write_timestamp() const {
+    if (times_pending_) const_cast<Entry*>(this)->LoadTimes();
+    return write_timestamp_;
+  }
   bool delete_on_close() const { return delete_on_close_; }
 
   virtual bool SetAttributes([[maybe_unused]] uint64_t attributes) { return false; }
@@ -132,6 +143,7 @@ class Entry {
     return nullptr;
   }
   virtual void update() { return; }
+  virtual void LoadTimes() { times_pending_ = false; }  // port 548: HostPathEntry reads them from the disk
 
  protected:
   Entry(Device* device, Entry* parent, const std::string_view path);
@@ -165,6 +177,7 @@ class Entry {
   uint64_t write_timestamp_;
   std::vector<std::unique_ptr<Entry>> children_;
   bool delete_on_close_ = false;
+  bool times_pending_ = false;  // port 548: made from a quick listing, LoadTimes not called yet
 };
 
 }  // namespace rex::filesystem

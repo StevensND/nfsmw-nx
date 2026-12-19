@@ -40,6 +40,9 @@
 #include <rex/ui/surface_gnulinux.h>
 #endif
 
+REXCVAR_DEFINE_BOOL(window_start_minimized, false, "UI",
+                    "Minimize the game window right after it opens (automated test runs)");
+
 namespace rex::ui {
 
 namespace {
@@ -197,6 +200,10 @@ bool WindowSDL::OpenImpl() {
   }
   if (SDL_GetWindowFlags(sdl_window_) & SDL_WINDOW_INPUT_FOCUS) {
     OnFocusUpdate(true, destruction_receiver);
+  }
+  // banjo-nx: automated test runs start out of the way (after the size above, so the presenter gets a real one).
+  if (REXCVAR_GET(window_start_minimized)) {
+    SDL_MinimizeWindow(sdl_window_);
   }
   return true;
 }

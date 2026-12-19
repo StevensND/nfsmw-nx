@@ -243,7 +243,9 @@ REX_EXPORT_STUB(__imp__XNetLogonGetServiceInfo);
 REX_EXPORT_STUB(__imp__XNetLogonGetServiceNetworkID);
 REX_EXPORT_STUB(__imp__XNetLogonGetState);
 REX_EXPORT_STUB(__imp__XNetLogonGetTicketOpt);
-REX_EXPORT_STUB(__imp__XNetLogonGetTitleID);
+// Port 582 (xam_offline_answers, upstream v0.13.0 2f9f23e): an offline console's answer.
+REXCVAR_DECLARE(bool, xam_offline_answers);
+REX_EXPORT_STUB_RETURN_IF(__imp__XNetLogonGetTitleID, REXCVAR_GET(xam_offline_answers), 0);
 REX_EXPORT_STUB(__imp__XNetLogonGetTitleVersion);
 REX_EXPORT_STUB(__imp__XNetLogonGetUserPrivileges);
 REX_EXPORT_STUB(__imp__XNetLogonInitOverrideInfo);

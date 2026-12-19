@@ -148,7 +148,9 @@ add_compile_options(
     $<$<CONFIG:DEBUG>:-O0>
     $<$<CONFIG:RELEASE>:-O3>
     $<$<CONFIG:RELEASE>:-DNDEBUG>
-    -fno-char8_t
+    # rr6-nx (2026-11-11): C++ only. The block codecs (src/filesystem's rexblockcodecs: ZXC, LZ4) are the SDK's C sources,
+    # and GCC warned that the option is not for C at each one.
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-char8_t>
 )
 
 # Platform detection (supports AMD64 and ARM64)
@@ -233,7 +235,21 @@ rex_version_channel(REXGLUE_VERSION_CHANNEL VERSION "${REXGLUE_FULL_VERSION}")
 
 # Generate version header -- must run after REX_PLATFORM is set
 # Timestamp is set at configure time -- intentionally not updated on every rebuild
-string(TIMESTAMP REXGLUE_BUILD_TIMESTAMP "%Y%m%d_%H%M")
+# Port 683 (prototype-nx, 2026-11-27, build time): set once per build folder (cached), not on every configure. A new
+# minute in version.h on each re-configure (any edit of the app's renut_config.toml re-runs CMake) rebuilt rexglue's
+# main.cpp, codegen_command.cpp and init_command.cpp and relinked rexglue.exe, an input of the codegen step: the whole
+# code generation and a full recompile (measured there: 1553 s for a touch of renut_config.toml). configure_file leaves
+# an unchanged file alone. -UREXGLUE_BUILD_TIMESTAMP (or a fresh folder) stamps a new time; -DREXGLUE_FRESH_TIMESTAMP=ON
+# stamps one at every configure, as before.
+option(REXGLUE_FRESH_TIMESTAMP "Stamp rex/version.h with the time of every configure (the cached stamp is used when OFF)" OFF)
+if(REXGLUE_FRESH_TIMESTAMP OR NOT DEFINED CACHE{REXGLUE_BUILD_TIMESTAMP})
+    string(TIMESTAMP _rexglue_stamp "%Y%m%d_%H%M")
+    if(REXGLUE_FRESH_TIMESTAMP)
+        set(REXGLUE_BUILD_TIMESTAMP "${_rexglue_stamp}")
+    else()
+        set(REXGLUE_BUILD_TIMESTAMP "${_rexglue_stamp}" CACHE STRING "Build timestamp in rex/version.h (set at the first configure)")
+    endif()
+endif()
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/include/rex/version.h.in
     ${CMAKE_CURRENT_BINARY_DIR}/include/rex/version.h
@@ -241,9 +257,18 @@ configure_file(
 )
 
 # Output directories (multi-config appends /<Config>/ automatically)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+# renut-ultimate (2026-11-07): REXGLUE_OUTPUT_IN_BUILD keeps them in this build folder. An app building the SDK from source
+# in several folders (the everyday one, PGO's instrumented and optimised builds) otherwise has every folder write the same
+# out/<platform> libraries, each replacing the others' (which kept the SDK out of the app's LTO and PGO).
+option(REXGLUE_OUTPUT_IN_BUILD "The SDK's libraries and tools in this build folder, not out/<platform> of the SDK" OFF)
+if(REXGLUE_OUTPUT_IN_BUILD)
+    set(REXGLUE_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/out")
+else()
+    set(REXGLUE_OUTPUT_DIR "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+endif()
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
 
 # Sanitizer support for debugging memory corruption and undefined behavior
 if(REXGLUE_ENABLE_SANITIZERS)

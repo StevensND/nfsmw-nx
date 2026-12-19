@@ -69,7 +69,7 @@ std::weak_ptr<TimerQueueWaitItem> QueueTimerOnce(std::function<void(void*)> call
 
 // Callback is first executed at due, then again repeatedly after interval
 // passes (unless interval == 0). The first callback will be scheduled at
-// `max(now() - interval, due)` to mitigate callback flooding.
+// `max(now - interval, due)` to mitigate callback flooding.
 std::weak_ptr<TimerQueueWaitItem> QueueTimerRecurring(std::function<void(void*)> callback,
                                                       void* userdata,
                                                       TimerQueueWaitItem::clock::time_point due,

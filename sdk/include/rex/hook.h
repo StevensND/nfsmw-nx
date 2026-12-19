@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <tuple>
 #include <type_traits>
@@ -21,8 +22,21 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/function.h>
 #include <rex/system/kernel_state.h>
+#include <rex/sys_counters.h>
 #include <rex/system/thread_state.h>
 #include <rex/types.h>
+
+// PC builds count the calls of every export (rex/sys_counters.h, ExportCensus: which host functions a game calls
+// most). Nothing on the Switch.
+#if defined(__SWITCH__)
+#define REX_EXPORT_CENSUS(name) ((void)0)
+#else
+#define REX_EXPORT_CENSUS(name)                                                                     \
+  do {                                                                                              \
+    static std::atomic<uint64_t>* const rex_export_count_ = ::rex::syscount::ExportCounter(name);   \
+    rex_export_count_->fetch_add(1, std::memory_order_relaxed);                                     \
+  } while (0)
+#endif
 
 //=============================================================================
 // Hook Macros
@@ -41,6 +55,7 @@
 #else
 #define REX_HOOK(subroutine, function)                  \
   extern "C" REX_FUNC(subroutine) {                     \
+    REX_EXPORT_CENSUS(#subroutine);                     \
     rex::ppc::HostToGuestFunction<function>(ctx, base); \
   }
 #endif
@@ -49,23 +64,41 @@
 #define REX_HOOK_RAW(name) extern "C" REX_FUNC(name)
 
 // Stub: logs a warning when called.
+// Port 468 (2026-12-01; upstream ReXGlue SDK v0.12, BSD-3-Clause, its ce511b35e7 and 15e5db88b4): once per stub, not at
+// every call (a game calling a missing export every frame wrote and formatted the line each time), and a stub's return
+// value evaluated once. -DREX_STUB_WARN_EVERY_CALL: a warning at every call, as before.
+#if defined(REX_STUB_WARN_EVERY_CALL)
+#define REX_STUB_FIRST_CALL() true
+#else
+#define REX_STUB_FIRST_CALL()                       \
+  ([]() noexcept {                                  \
+    static constinit ::std::atomic_flag seen_;      \
+    return !seen_.test_and_set(::std::memory_order_relaxed); \
+  }())
+#endif
+
 #define REX_STUB(subroutine)              \
   extern "C" REX_FUNC(subroutine) {       \
     (void)base;                           \
-    REXKRNL_WARN("{} STUB", #subroutine); \
+    if (REX_STUB_FIRST_CALL())            \
+      REXKRNL_WARN("{} STUB", #subroutine); \
   }
 
 #define REX_STUB_LOG(subroutine, msg)               \
   extern "C" REX_FUNC(subroutine) {                 \
     (void)base;                                     \
-    REXKRNL_WARN("{} STUB - {}", #subroutine, msg); \
+    if (REX_STUB_FIRST_CALL())                      \
+      REXKRNL_WARN("{} STUB - {}", #subroutine, msg); \
   }
 
 #define REX_STUB_RETURN(subroutine, value)                                                \
   extern "C" REX_FUNC(subroutine) {                                                       \
     (void)base;                                                                           \
-    REXKRNL_WARN("{} STUB - returning {:#x}", #subroutine, static_cast<uint32_t>(value)); \
-    ctx.r3.u64 = (value);                                                                 \
+    const auto rex_stub_value_ = (value);                                                 \
+    if (REX_STUB_FIRST_CALL())                                                            \
+      REXKRNL_WARN("{} STUB - returning {:#x}", #subroutine,                              \
+                   static_cast<uint32_t>(rex_stub_value_));                               \
+    ctx.r3.u64 = rex_stub_value_;                                                         \
   }
 
 // Export: hook + register in global registry for kernel ordinal lookup.
@@ -79,6 +112,18 @@
 
 #define REX_EXPORT_STUB_RETURN(name, retval) \
   REX_STUB_RETURN(name, retval)              \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
+// Port 582: a stub that returns `retval` while `on` (read at its first call: a key), else leaves r3 as REX_STUB does.
+#define REX_EXPORT_STUB_RETURN_IF(name, on, retval)                                   \
+  extern "C" REX_FUNC(name) {                                                         \
+    (void)base;                                                                       \
+    static const bool rex_stub_on_ = (on);                                            \
+    if (REX_STUB_FIRST_CALL())                                                        \
+      REXKRNL_WARN("{} STUB{}", #name, rex_stub_on_ ? " - the console's answer" : ""); \
+    if (rex_stub_on_)                                                                 \
+      ctx.r3.u64 = static_cast<uint32_t>(retval);                                     \
+  }                                                                                   \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
 
 namespace rex {
@@ -126,7 +171,7 @@ struct ImportFunction<R(Args...)> {
   R operator()(PPCContext& ctx, uint8_t* base, Args... args) const {
     auto tpl = std::make_tuple(args...);
     _translate_args_to_guest(ctx, base, tpl);
-    fn(ctx, base);
+    CallGuest(&fn, ctx, base);  // (game-code idea 267: rex/ppc/fixed_ctx.h)
     if constexpr (std::is_void_v<R>) {
       return;
     } else if constexpr (is_precise_v<R>) {
@@ -157,7 +202,7 @@ struct ImportFunction<R(Args...)> {
 
     auto tpl = std::make_tuple(args...);
     _translate_args_to_guest(ctx, base, tpl);
-    fn(ctx, base);
+    CallGuest(&fn, ctx, base);  // (game-code idea 267: rex/ppc/fixed_ctx.h)
 
     parentCtx->fpscr = ctx.fpscr;
 

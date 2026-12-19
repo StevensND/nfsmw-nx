@@ -6,6 +6,7 @@
  * @license     BSD 3-Clause License
  */
 
+#include <cstdio>  // port 193
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -14,8 +15,13 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include <CLI/CLI.hpp>
 
@@ -55,6 +61,38 @@ std::unordered_map<std::string, size_t>& GetRegistryIndex() {
   return index;
 }
 
+// Serialize a string cvar value as a TOML value. Let toml++ choose the
+// representation and do the escaping for us (it uses a literal '...' string
+// for values like Windows paths, e.g. 'X:\\Game', and a basic "..." string
+// otherwise). Writing the value raw instead would produce invalid TOML that
+// toml++ rejects on the next LoadConfig, silently discarding the whole file
+// and reverting the game to stock defaults.
+std::string FormatTomlString(std::string_view value) {
+  std::ostringstream oss;
+  toml::value v = toml::value<std::string>(std::string(value));
+  oss << v;
+  return oss.str();
+}
+
+// Format a parsed TOML scalar node back into its TOML literal form so an
+// existing config key that the cvar registry does not own can be written back
+// verbatim when saving. Returns an empty string for unsupported types.
+std::string FormatTomlNode(const toml::node& value) {
+  if (value.is_boolean()) {
+    return value.as_boolean()->get() ? "true" : "false";
+  }
+  if (value.is_integer()) {
+    return std::to_string(value.as_integer()->get());
+  }
+  if (value.is_floating_point()) {
+    return std::to_string(value.as_floating_point()->get());
+  }
+  if (value.is_string()) {
+    return FormatTomlString(value.as_string()->get());
+  }
+  return std::string();
+}
+
 // Values that arrived before their cvar was registered; runtime-loaded
 // modules register cvars long after Init/LoadConfig.
 struct PendingValues {
@@ -92,6 +130,7 @@ bool ApplyFromSource(FlagEntry& entry, std::string_view value, Source source) {
   entry.source = source;
   return true;
 }
+
 
 // Recursively apply TOML values
 void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
@@ -535,19 +574,31 @@ std::vector<std::string> ListModifiedFlags() {
   return result;
 }
 
-std::string SerializeToTOML() {
+// Serialize the cvar registry to TOML. When `preserve_keys` is non-null, the
+// listed cvars are written even if they are currently at their default value.
+// SaveConfig uses this to keep keys that an external config file (for example
+// one written by the launcher) already had, so saving from the in-game menu
+// does not silently drop them.
+std::string SerializeCvars(const std::set<std::string>* preserve_keys) {
   std::lock_guard lock(GetRegistryMutex());
   std::string result;
   for (const auto& entry : GetRegistryStorage()) {
-    if (entry.getter() != entry.default_value) {
+    const bool preserved =
+        preserve_keys != nullptr && preserve_keys->count(entry.name) != 0;
+    if (entry.getter() != entry.default_value || preserved) {
+      const std::string &name = entry.name;
       if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + entry.getter() + "\"\n";
+        result += name + " = " + FormatTomlString(entry.getter()) + "\n";
       } else {
-        result += entry.name + " = " + entry.getter() + "\n";
+        result += name + " = " + entry.getter() + "\n";
       }
     }
   }
   return result;
+}
+
+std::string SerializeToTOML() {
+  return SerializeCvars(nullptr);
 }
 
 std::string SerializeToTOML(std::string_view category) {
@@ -556,7 +607,7 @@ std::string SerializeToTOML(std::string_view category) {
   for (const auto& entry : GetRegistryStorage()) {
     if (entry.category == category && entry.getter() != entry.default_value) {
       if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + entry.getter() + "\"\n";
+        result += entry.name + " = " + FormatTomlString(entry.getter()) + "\n";
       } else {
         result += entry.name + " = " + entry.getter() + "\n";
       }
@@ -583,7 +634,22 @@ std::vector<std::string> Init(int argc, char** argv) {
   CLI::App app{"", ""};
   app.allow_extras();
 
+  // pacman-nx (2026-11-03, 72c28ced): only the cvars the command line names. CLI11 checks each new option against every
+  // one before it, and each machine-made hot copy has a cvar: with 5,649 copies this loop held the console's main thread
+  // for about 90 s at every start, and a homebrew launch names none of them.
+  std::unordered_set<std::string_view> named;
+  for (int i = 1; i < argc; ++i) {
+    if (!argv || !argv[i]) continue;
+    std::string_view arg(argv[i]);
+    if (!arg.starts_with("--")) continue;
+    arg.remove_prefix(2);
+    arg = arg.substr(0, arg.find('='));
+    named.insert(arg);
+    if (arg.starts_with("no-")) named.insert(arg.substr(3));
+  }
+
   for (auto& entry : GetRegistryStorage()) {
+    if (!named.contains(std::string_view(entry.name))) continue;
     if (entry.type == FlagType::Boolean) {
       app.add_flag_function(
           "--" + entry.name + ",!--no-" + entry.name,
@@ -599,8 +665,14 @@ std::vector<std::string> Init(int argc, char** argv) {
     }
   }
 
+  // Homebrew loaders do not always pass a program name: an emulator (Ryujinx) starts NROs with argv[0] = null,
+  // and CLI11 takes strlen(argv[0]). Null entries become empty strings.
+  static char empty[] = "";
+  std::vector<char*> arguments;
+  for (int i = 0; i < argc; ++i) arguments.push_back(argv && argv[i] ? argv[i] : empty);
+  if (arguments.empty()) arguments.push_back(empty);
   try {
-    app.parse(argc, argv);
+    app.parse(int(arguments.size()), arguments.data());
   } catch (const CLI::ParseError& e) {
     // TODO(tomc): dumb workaround for the stupid chicken and its egg.
     //             dont call rex logging funcs here for now.
@@ -636,6 +708,20 @@ std::vector<std::string> Init(int argc, char** argv) {
   return positional;
 }
 
+void LoadConfigString(std::string_view toml_text, std::string_view origin) {
+  try {
+    auto config = toml::parse(toml_text, origin);
+    ApplyTomlTable(config, "");
+    REXLOG_DEBUG("Loaded config from {}", origin);
+  } catch (const toml::parse_error& err) {
+    REXLOG_ERROR("Failed to parse config {}: {}", origin, err.what());
+  }
+}
+
+namespace {
+std::string g_config_error;  // port 193: LoadConfig's last parse failure, empty when none
+}  // namespace
+
 void LoadConfig(const std::filesystem::path& config_path) {
   if (!std::filesystem::exists(config_path)) {
     REXLOG_DEBUG("Config file not found: {}", config_path.string());
@@ -648,7 +734,21 @@ void LoadConfig(const std::filesystem::path& config_path) {
     REXLOG_DEBUG("Loaded config from {}", config_path.string());
   } catch (const toml::parse_error& err) {
     REXLOG_ERROR("Failed to parse config {}: {}", config_path.string(), err.what());
+    // renut-ultimate (2026-11-20, port 193): TFU-nx's of 2026-11-12, as S4ep1-nx carries it
+    // (github.com/FurryLilManChild/S4ep1-nx, GPL-3.0, 0.5.1). The config loads before the log opens, so the line above
+    // was lost and a toml with one duplicate key silently applied nothing (TFU's first Switch test ran on defaults).
+    // stderr is open from the start (kept in memory with logging off, port 183, and in a crash report), and the reason
+    // is kept for the app to log again once the log is up (rex_app.cpp).
+    std::fprintf(stderr, "CONFIG NOT LOADED: %s: %s (line %u)\n", config_path.string().c_str(),
+                 std::string(err.description()).c_str(), static_cast<unsigned>(err.source().begin.line));
+    std::fflush(stderr);
+    g_config_error = config_path.string() + ": " + std::string(err.description()) + " (line " +
+                     std::to_string(err.source().begin.line) + ")";
   }
+}
+
+const std::string& LastConfigError() {
+  return g_config_error;
 }
 
 void ApplyEnvironment() {
@@ -691,9 +791,39 @@ bool IsFinalized() {
 }
 
 void SaveConfig(const std::filesystem::path& config_path) {
-  std::string content = SerializeToTOML();
+  // Preserve keys from the existing config file so saving here does not drop
+  // cvars that are currently at their default value (for example ones written
+  // by the launcher) and does not discard keys the registry does not own.
+  std::set<std::string> preserve_keys;
+  std::vector<std::pair<std::string, std::string>> preserved_unknowns;
+  if (std::filesystem::exists(config_path)) {
+    try {
+      for (const auto& [key, value] : toml::parse_file(config_path.string())) {
+        if (value.is_table()) {
+          continue;  // leave TOML sections as-is; only scalar cvars are merged
+        }
+        std::string name(key);
+        std::lock_guard lock(GetRegistryMutex());
+        preserve_keys.insert(name);
+        if (GetRegistryIndex().find(name) == GetRegistryIndex().end()) {
+          const std::string value_text = FormatTomlNode(value);
+          if (!value_text.empty()) {
+            preserved_unknowns.emplace_back(name, value_text);
+          }
+        }
+      }
+    } catch (const toml::parse_error&) {
+      // An unparseable existing config is not preserved.
+    }
+  }
+
+  std::string content = SerializeCvars(&preserve_keys);
+  for (const auto& [name, text] : preserved_unknowns) {
+    content += name + " = " + text + "\n";
+  }
+
   if (content.empty()) {
-    REXLOG_DEBUG("SaveConfig: no modified flags to save");
+    REXLOG_DEBUG("SaveConfig: no flags to save");
     return;
   }
 

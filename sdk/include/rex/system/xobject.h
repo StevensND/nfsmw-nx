@@ -14,11 +14,13 @@
 #include <atomic>
 #include <concepts>
 #include <cstddef>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include <fmt/format.h>
 
+#include <rex/sys_counters.h>
 #include <rex/system/xmemory.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread.h>
@@ -31,6 +33,13 @@ class ByteStream;
 }  // namespace rex
 
 namespace rex::system {
+
+// Port 472 (2026-12-01, audio_client_workers): a mutex the calling thread holds and gives up while one of its guest
+// kernel waits blocks (XObject::Wait, SignalAndWait, WaitMultiple; not a poll), taken again before the wait returns
+// to the guest; nullptr (the default) = none. The Audio Workers run the guest render callbacks under one such mutex,
+// so their guest code never overlaps (as on the 360, where the callbacks run one after another) while their waits
+// for the guest mixer threads do.
+void SetMutexReleasedDuringGuestWaits(std::mutex* mutex);
 
 constexpr memory::fourcc_t kXObjSignature = memory::make_fourcc('R', 'E', 'X', '\0');
 
@@ -173,8 +182,18 @@ class XObject {
 
   void RetainHandle();
   bool ReleaseHandle();
-  void Retain();
-  void Release();
+  // Inline (sa2-nx, 2026-10-12): two atomic operations, called around every handle lookup (577 call sites in the
+  // runtime were out-of-line calls). The PC build counts them (rex/sys_counters.h, kCensusRetainRelease).
+  void Retain() {
+    REX_SYS_CENSUS(rex::syscount::kCensusRetainRelease, 1);
+    ++pointer_ref_count_;
+  }
+  void Release() {
+    REX_SYS_CENSUS(rex::syscount::kCensusRetainRelease, 1);
+    if (--pointer_ref_count_ == 0) {
+      delete this;
+    }
+  }
   X_STATUS Delete();
 
   virtual bool Save(stream::ByteStream* stream) {
@@ -184,8 +203,8 @@ class XObject {
   static object_ref<XObject> Restore(KernelState* kernel_state, Type type,
                                      stream::ByteStream* stream);
 
-  // Reference()
-  // Dereference()
+  // Reference
+  // Dereference
 
   void SetAttributes(uint32_t obj_attributes_ptr);
 
@@ -222,8 +241,20 @@ class XObject {
 
   // Stash native pointer into X_DISPATCH_HEADER
   static void StashHandle(X_DISPATCH_HEADER* header, uint32_t handle) {
-    header->wait_list_flink = kXObjSignature;
     header->wait_list_blink = handle;
+    // Publish wait_list_blink before readers observe kXObjSignature without global lock.
+    constexpr uint32_t kSigBe = rex::byte_swap(static_cast<uint32_t>(kXObjSignature));
+    if ((reinterpret_cast<uintptr_t>(header) & 3u) == 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+      __atomic_store_n(reinterpret_cast<uint32_t*>(&header->wait_list_flink), kSigBe,
+                       __ATOMIC_RELEASE);
+#else
+      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(&header->wait_list_flink))
+          .store(kSigBe, std::memory_order_release);
+#endif
+    } else {
+      header->wait_list_flink = kXObjSignature;
+    }
   }
 
   static uint32_t TimeoutTicksToMs(int64_t timeout_ticks);
@@ -235,6 +266,16 @@ class XObject {
 
  private:
   std::atomic<int32_t> pointer_ref_count_;
+
+ protected:
+  // Game-code batch 4, idea 256: a semaphore's count word, when the kernel's imports may change it without a full wait or
+  // release (rex/thread/semaphore_word.h); null for every other object. Set once, before the object has a handle's user.
+  rex::thread::SemaphoreWord* fast_semaphore_ = nullptr;
+
+ public:
+  rex::thread::SemaphoreWord* fast_semaphore() const { return fast_semaphore_; }
+
+ private:
 
   Type type_;
   std::vector<X_HANDLE> handles_;

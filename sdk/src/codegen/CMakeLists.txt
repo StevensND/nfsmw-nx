@@ -8,6 +8,7 @@ set(CODEGEN_CORE_SOURCES
     code_emitter.cpp
     decoded_binary.cpp
     codegen_writer.cpp
+    args_in_registers.cpp
     output_partition.cpp
     output_stamp.cpp
     config.cpp
@@ -48,6 +49,7 @@ set(CODEGEN_BUILDER_SOURCES
     builders/memory.cpp
     builders/system.cpp
     builders/vector.cpp
+    builders/extra.cpp  # renut-ultimate (2026-11-16, port 144): tw2de_nx's missing instructions
 )
 
 # Inja templates

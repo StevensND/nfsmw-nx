@@ -2058,7 +2058,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
           uint32_t gamma_ramp_size_bytes = (use_pwl_gamma_ramp ? 128 * 3 : 256) * 4;
           if (std::endian::native != std::endian::little && use_pwl_gamma_ramp) {
             // R16G16 is first R16, where the shader expects the base, and
-            // second G16, where the delta should be, but gamma_ramp_pwl_rgb()
+            // second G16, where the delta should be, but gamma_ramp_pwl_rgb
             // is an array of 32-bit DC_LUT_PWL_DATA registers - swap 16 bits in
             // each 32.
             auto gamma_ramp_pwl_upload_buffer = reinterpret_cast<reg::DC_LUT_PWL_DATA*>(

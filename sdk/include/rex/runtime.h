@@ -62,7 +62,7 @@ class ImGuiDrawer;
 /// Graphics and audio backends are provided by the caller, keeping the runtime
 /// library decoupled from concrete backend implementations.
 /// Audio uses a factory because AudioSystem requires a FunctionDispatcher* at
-/// construction time, which is only available during Setup().
+/// construction time, which is only available during Setup.
 struct RuntimeConfig {
   std::unique_ptr<system::IGraphicsSystem> graphics;
   // GPU emulation plugin loaded by ReXApp when `graphics` is empty
@@ -110,7 +110,7 @@ class Runtime {
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;
 
-  // Global instance accessor - set after Setup() is called
+  // Global instance accessor - set after Setup is called
   static Runtime* instance();
 
   // Subsystem accessors
@@ -172,7 +172,7 @@ class Runtime {
   system::object_ref<system::XThread> LaunchModule();
 
   // Prepare module launch: creates suspended main thread without resuming.
-  // Call thread->Resume() after any pre-launch hooks.
+  // Call thread->Resume after any pre-launch hooks.
   system::object_ref<system::XThread> PrepareModuleLaunch();
 
   // Access the memory base pointer for recompiled code

@@ -9,11 +9,24 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
+
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xnotifylistener.h>
+
+// Port 523 (lp3-nx): a listener asked for one notification id it does not hold, while it holds others, stops being
+// signalled until the next notification arrives (the others are kept: a get-any still returns them).
+REXCVAR_DEFINE_BOOL(lp3_notify_unmatched_reset, true, "Kernel",
+                    "XNotifyGetNext asking a listener for one id it does not hold, while other notifications wait in it, "
+                    "clears the listener's signal (the notifications are kept; the next one sets it again). Wwise asks "
+                    "only for XN_XMP_PLAYBACKCONTROLLERCHANGED and waits on the listener with its own events: left "
+                    "signalled by the other ids, the listener won every wait and Lost Planet 3's sound thread spun at "
+                    "100 % (lp3-nx). false: as Xenia, signalled while anything waits")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::system {
 
@@ -80,6 +93,16 @@ bool XNotifyListener::DequeueNotification(XNotificationID id, uint32_t* out_data
       wait_handle_->Reset();
     }
     break;
+  }
+  // Port 523 (lp3-nx, lp3_notify_unmatched_reset): none of that id, others waiting: the signal cleared, the others kept.
+  static const bool unmatched_reset = REXCVAR_GET(lp3_notify_unmatched_reset);
+  if (!dequeued && unmatched_reset && wait_handle_) {
+    wait_handle_->Reset();
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+      REXSYS_INFO("[notify] listener {:08X}: asked for id {:#x}, {} other notification(s) waiting (the first {:#x}): "
+                  "its signal cleared, the notifications kept (lp3_notify_unmatched_reset)",
+                  handle(), uint32_t(id), notifications_.size(), uint32_t(notifications_.front().first));
   }
   return dequeued;
 }

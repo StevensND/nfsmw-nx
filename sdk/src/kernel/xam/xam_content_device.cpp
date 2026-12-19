@@ -40,8 +40,7 @@ static const DummyDeviceInfo dummy_hdd_device_info_ = {
     DummyDeviceId::HDD, DeviceType::HDD,
     20ull * ONE_GB,  // 20GB
     3ull * ONE_GB,   // 3GB, so it looks a little used.
-    // Shown to the player in the game's storage device dialogs; the saves live on the SD card.
-    u"Switch SD",
+    u"Switch SD",  // nfsmw-nx (its SDK; rebase 2026-12-05): the name the game shows where it saves
 };
 static const DummyDeviceInfo dummy_odd_device_info_ = {
     DummyDeviceId::ODD, DeviceType::ODD,

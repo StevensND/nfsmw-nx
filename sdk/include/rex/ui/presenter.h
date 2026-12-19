@@ -32,7 +32,7 @@
  * The complete type, not a forward declaration. The GuestOutputRefreshContext constructor (further
  * down, in this same header) is inline, and an inline constructor that can throw must be able to
  * destroy the members already constructed: that instantiates the destructor of
- * unique_ptr<rex::thread::Thread> and requires sizeof. Having ~Presenter() out of line is not enough.
+ * unique_ptr<rex::thread::Thread> and requires sizeof. Having ~Presenter out of line is not enough.
  */
 #include <rex/thread.h>
 #include <rex/platform.h>
@@ -54,9 +54,9 @@
 #include <wrl/client.h>
 #endif  // XE_PLATFORM
 
-// The presenter's own thread (present_hilo_propio). It is declared here instead of including
+// The presenter's own thread (present_own_thread). It is declared here instead of including
 // <rex/thread.h>, which drags half the platform into a header everyone includes. The unique_ptr with
-// an incomplete type works because ~Presenter() is out of line, in presenter.cpp.
+// an incomplete type works because ~Presenter is out of line, in presenter.cpp.
 namespace rex {
 namespace thread {
 class Thread;
@@ -392,11 +392,11 @@ class Presenter {
 
  protected:
   /*
-   * Stops and joins the presenter's own thread (present_hilo_propio).
+   * Stops and joins the presenter's own thread (present_own_thread).
    *
    * It is here, and not among the private members, because the derived presenter must call it on the
    * first line of its destructor: that thread calls PaintAndPresentImpl, which belongs to the derived
-   * class, and by the time ~Presenter() runs the derived part no longer exists. It is idempotent.
+   * class, and by the time ~Presenter runs the derived part no longer exists. It is idempotent.
    * The rest of the thread (startup, loop and notifications) is private, further down.
    */
   void ShutdownPaintThread();
@@ -749,7 +749,7 @@ class Presenter {
   enum class PaintMode {
     // Don't paint at all.
     // Painting lifecycle is accessible only by the UI thread.
-    // window_->RequestPaint() must not be called in this mode at all regardless
+    // window_->RequestPaint must not be called in this mode at all regardless
     // of whether the Window object exists because the Window object in this
     // case may correspond to a window without a paintable Surface (in a closed
     // state, or in the middle of a surface change), and non-UI threads (such as
@@ -845,7 +845,7 @@ class Presenter {
 
   // Can be called from any thread if an existing window_ safe to RequestPaint
   // (not closed) is available in it, so doesn't check the surface painting
-  // connection state. Returns whether the window_->RequestPaint() call has been
+  // connection state. Returns whether the window_->RequestPaint call has been
   // made.
   bool RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_paint_tick);
 
@@ -872,7 +872,7 @@ class Presenter {
   PaintResult PaintAndPresent(bool execute_ui_drawers);
 
   /*
-   * The presenter's own thread (cvar present_hilo_propio).
+   * The presenter's own thread (cvar present_own_thread).
    *
    * Why. Measured on the console (race): GPU work is 31.00 ms real and the ring thread's useful CPU
    * work 28.8 ms; both fit in 33.3. And yet the frame takes 37.3 ms (26.8 FPS), because the cycle is
@@ -996,38 +996,38 @@ class Presenter {
   // surface.
   bool surface_paint_connection_has_implicit_vsync_ = false;
 
-  // The presenter's own thread. Only the UI thread (and ~Presenter()) touches the unique_ptr and the
-  // name; the rest is under paint_thread_mutex_. `paint_thread_activo_` is the only thing the game
+  // The presenter's own thread. Only the UI thread (and ~Presenter) touches the unique_ptr and the
+  // name; the rest is under paint_thread_mutex_. `paint_thread_active_` is the only thing the game
   // thread checks to know whether there is anyone to notify.
   std::unique_ptr<rex::thread::Thread> paint_thread_;
-  std::atomic<bool> paint_thread_activo_{false};
+  std::atomic<bool> paint_thread_active_{false};
   std::mutex paint_thread_mutex_;
   std::condition_variable paint_thread_signal_;
   /*
    * And the return notification, so the game thread can wait for the presenter to take the previous
    * frame instead of dropping it. See RequestPaintFromPaintThread.
    */
-  std::condition_variable paint_thread_libre_;
-  uint64_t paint_thread_esperas_ = 0;
-  uint64_t paint_thread_espera_ns_ = 0;
+  std::condition_variable paint_thread_free_;
+  uint64_t paint_thread_waits_ = 0;
+  uint64_t paint_thread_wait_ns_ = 0;
   // The safety net judges by the average over a window, not by streaks.
-  uint64_t paint_thread_ventana_ns_ = 0;
-  uint64_t paint_thread_ventana_n_ = 0;
-  double paint_thread_espera_media_us_ = 0.0;
+  uint64_t paint_thread_window_ns_ = 0;
+  uint64_t paint_thread_window_n_ = 0;
+  double paint_thread_wait_media_us_ = 0.0;
   bool paint_thread_pending_ = false;
   bool paint_thread_shutdown_ = false;
-  // For the log every 600: if "descartados" rises, frames are being dropped (this once happened with
+  // For the log every 600: if "discarded" rises, frames are being dropped (this once happened with
   // an invisible ImGuiDialog that forced painting on the UI thread).
-  uint64_t paint_thread_avisos_ = 0;
-  uint64_t paint_thread_pintados_ = 0;
-  uint64_t paint_thread_descartados_ = 0;
+  uint64_t paint_thread_warnings_ = 0;
+  uint64_t paint_thread_painted_ = 0;
+  uint64_t paint_thread_discarded_ = 0;
   // Modifiable only by the UI thread, can be read by the thread that's
   // painting.
   uint32_t surface_width_in_paint_connection_ = 0;
   uint32_t surface_height_in_paint_connection_ = 0;
 
   // Can be set by both the UI thread and the guest output thread before doing
-  // window_->RequestPaint() - whether an extra painting (preceded by
+  // window_->RequestPaint - whether an extra painting (preceded by
   // reconnection if needed, and painting) was requested, primarily after some
   // state change that may effect the surface painting connection, resulting in
   // the need to refresh it as soon as possible.

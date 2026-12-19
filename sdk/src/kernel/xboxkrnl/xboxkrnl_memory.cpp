@@ -12,7 +12,11 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #include <rex/assert.h>
 #include <rex/kernel/xboxkrnl/private.h>
@@ -21,9 +25,47 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/thread_state.h>
+#include <rex/system/physical_widen_rule.h>  // port 543
+#include <rex/system/kernel_exact_rules.h>  // port 580
 #include <rex/system/xtypes.h>
 
+#include <rex/cvar.h>
+
+// Port 543 (wwe2k14-nx v1.0.1, its 0906b13f physical_alloc_widen_fallback; hardened): off, not exact.
+// Port 580 (upstream ReXGlue SDK v0.13.0's memory fixes 1d5997b and d027cc8, github.com/rexglue/rexglue-sdk, BSD-3-Clause).
+REXCVAR_DEFINE_BOOL(memory_query_exact, true, "Kernel",
+                    "Port 580 (upstream v0.13.0): NtQueryVirtualMemory reports the page holding the queried address and a "
+                    "protection only for committed pages; MmQueryAddressProtect answers 0 for a page not committed (and "
+                    "an address in no heap); NtProtectVirtualMemory returns the old protection as the console's page "
+                    "flags, not the host's. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(memory_alloc_granularity_exact, true, "Kernel",
+                    "Port 580 (upstream v0.13.0 d027cc8): NtAllocateVirtualMemory with no base address rounds the size "
+                    "to pages and places the region on a 64 KB boundary, as the console does; the base rounded the size "
+                    "to 64 KB and placed it on a page boundary. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(physical_alloc_widen_fallback, false, "Kernel",
+                    "wwe2k14-nx (NOT exact: memory outside the window the game asked for): when a ranged physical "
+                    "allocation (MmAllocatePhysicalMemoryEx with a min and a max address) finds no free run in its "
+                    "window, retry below the window (keeping its max), then anywhere in the heap, instead of "
+                    "returning 0 (WWE 2K14 ignores the failure and faults). Also logs the physical heap once at the "
+                    "first failure (free space in the window and the whole heap, the largest allocations, the guest "
+                    "caller). false: 0, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// kanelynch-nx (2026-12-05): exact (the game reads what it reads; MmQueryAddressProtect answers as asked).
+REXCVAR_DEFINE_BOOL(guest_readonly_as_readwrite, false, "Kernel",
+                    "kanelynch-nx: MmSetAddressProtect's read-only requests leave the pages readable and writable; "
+                    "MmQueryAddressProtect still answers read-only for them. On the Switch a read-only guest page is "
+                    "unmapped (the guest window has no page permissions), so every read of it goes through the fault "
+                    "handler: Kane & Lynch marks 18 MB of loaded data read-only and its audio mixer and the XMA "
+                    "decoder read it ~95,000 times a second. A game that writes to memory it made read-only would "
+                    "have crashed on the 360. false: the protection as asked")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex::kernel::xboxkrnl {
+void NoteReadOnlyRequest(const char* how, uint32_t address, uint32_t size, uint32_t protect_bits);  // kanelynch-nx
 using namespace rex::system;
 
 uint32_t ToXdkProtectFlags(uint32_t protect) {
@@ -131,7 +173,9 @@ u32 NtAllocateVirtualMemory_entry(mapped_u32 base_addr_ptr, mapped_u32 region_si
       int32_t(*region_size_ptr) < 0 ? -int32_t(region_size_ptr.value()) : region_size_ptr.value();
   // Use 64KB allocation granularity when no base address is specified,
   // matching Xbox 360 behavior. With a base address, use the heap's page size.
-  adjusted_size = rex::round_up(adjusted_size, adjusted_base ? page_size : 64 * 1024);
+  // Port 580 (memory_alloc_granularity_exact): the size in pages, a region placed without a base on a 64 KB boundary.
+  static const bool granularity_exact = REXCVAR_GET(memory_alloc_granularity_exact);
+  adjusted_size = rex::round_up(adjusted_size, (adjusted_base || granularity_exact) ? page_size : 64 * 1024);
 
   // Allocate.
   uint32_t allocation_type = 0;
@@ -169,10 +213,30 @@ u32 NtAllocateVirtualMemory_entry(mapped_u32 base_addr_ptr, mapped_u32 region_si
   } else {
     bool top_down = !!(alloc_type & X_MEM_TOP_DOWN);
     heap = REX_KERNEL_MEMORY()->LookupHeapByType(false, page_size);
-    heap->Alloc(adjusted_size, page_size, allocation_type, protect, top_down, &address);
+    heap->Alloc(adjusted_size, granularity_exact ? std::max<uint32_t>(page_size, 64 * 1024) : page_size,
+                allocation_type, protect, top_down, &address);
   }
   if (!address) {
+    // fable2-nx (2026-11-24): the game's own request, as it asked it (xmemory.cpp's [alloc] line has the heap's state).
+    static std::atomic<uint32_t> failures{0};
+    if (failures.fetch_add(1, std::memory_order_relaxed) < 24) {
+      uint32_t guest_lr = 0;
+      if (auto* ts = rex::runtime::ThreadState::Get(); ts && ts->context()) {
+        guest_lr = uint32_t(ts->context()->lr);
+      }
+      REXKRNL_ERROR(
+          "[alloc] NtAllocateVirtualMemory failed: base {:08X} size {:08X} (adjusted {:08X}), type {:#x}, protect "
+          "{:#x}; guest lr {:08X}",
+          uint32_t(*base_addr_ptr), uint32_t(region_size_ptr.value()), adjusted_size, uint32_t(alloc_type),
+          uint32_t(protect_bits), guest_lr);
+    }
     // Failed - assume no memory available.
+    // Port 167 (from fnxf_xiii, its note of 2026-11-07): the first 16 failures logged (a load that never ends: out of
+    // guest memory?).
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 16)
+      REXKRNL_WARN("NtAllocateVirtualMemory failed: base {:#x} size {:#x} page {:#x} type {:#x}", adjusted_base,
+                   adjusted_size, page_size, uint32_t(alloc_type));
     return X_STATUS_NO_MEMORY;
   }
 
@@ -225,6 +289,8 @@ u32 NtProtectVirtualMemory_entry(mapped_u32 base_addr_ptr, mapped_u32 region_siz
   uint32_t adjusted_base = *base_addr_ptr - (*base_addr_ptr % heap->page_size());
   uint32_t adjusted_size = rex::round_up(*region_size_ptr, heap->page_size());
   uint32_t protect = FromXdkProtectFlags(protect_bits);
+  if (!(protect & memory::kMemoryProtectWrite))
+    NoteReadOnlyRequest("NtProtectVirtualMemory", adjusted_base, adjusted_size, protect_bits);
 
   uint32_t tmp_old_protect = 0;
 
@@ -239,7 +305,8 @@ u32 NtProtectVirtualMemory_entry(mapped_u32 base_addr_ptr, mapped_u32 region_siz
   *region_size_ptr = adjusted_size;
 
   if (old_protect) {
-    *old_protect = tmp_old_protect;
+    static const bool query_exact = REXCVAR_GET(memory_query_exact);  // port 580: the console's page flags
+    *old_protect = query_exact ? ToXdkProtectFlags(tmp_old_protect) : tmp_old_protect;
   }
 
   return X_STATUS_SUCCESS;
@@ -319,7 +386,10 @@ u32 NtQueryVirtualMemory_entry(u32 base_address,
     return X_STATUS_INVALID_PARAMETER;
   }
 
-  memory_basic_information_ptr->base_address = alloc_info.base_address;
+  // Port 580 (memory_query_exact): the page holding the queried address.
+  static const bool query_exact = REXCVAR_GET(memory_query_exact);
+  memory_basic_information_ptr->base_address =
+      query_exact ? rex::kernel_exact::PageBase(alloc_info.base_address, heap->page_size()) : alloc_info.base_address;
   memory_basic_information_ptr->allocation_base = alloc_info.allocation_base;
   memory_basic_information_ptr->allocation_protect =
       ToXdkProtectFlags(alloc_info.allocation_protect);
@@ -338,10 +408,86 @@ u32 NtQueryVirtualMemory_entry(u32 base_address,
     x_state = X_MEM_FREE;
   }
   memory_basic_information_ptr->state = x_state;
-  memory_basic_information_ptr->protect = ToXdkProtectFlags(alloc_info.protect);
+  // Port 580: only committed pages have a protection.
+  memory_basic_information_ptr->protect =
+      (!query_exact || x_state == X_MEM_COMMIT) ? ToXdkProtectFlags(alloc_info.protect) : 0;
   memory_basic_information_ptr->type = X_MEM_PRIVATE;
 
   return X_STATUS_SUCCESS;
+}
+
+namespace {
+// Port 543: physical_alloc_widen_fallback, read once.
+bool PhysicalWidenOn() {
+  static const bool on = REXCVAR_GET(physical_alloc_widen_fallback);
+  return on;
+}
+
+uint32_t PhysicalGuestCallerLr() {
+  if (auto* ts = rex::runtime::ThreadState::Get(); ts && ts->context()) {
+    return static_cast<uint32_t>(ts->context()->lr);
+  }
+  return 0;
+}
+
+// Port 543 (wwe2k14-nx v1.0.1): one dump of the physical heap (4 KB pages, shared by the 4 KB / 64 KB / 16 MB views) at
+// the first failed ranged allocation: free space in the asked window and in the whole heap, the largest live
+// allocations, the guest caller. Bounded: at most kMaxRegions regions are walked.
+void LogPhysicalHeapState(memory::BaseHeap* phys, uint32_t phys_low, uint32_t phys_high, uint32_t size,
+                          uint32_t alignment) {
+  if (!phys) return;
+  constexpr uint32_t kMaxRegions = 1u << 20;
+  struct Run {
+    uint32_t base, size;
+  };
+  std::vector<Run> live;
+  uint64_t free_total = 0, free_window = 0;
+  uint32_t largest_free = 0, largest_free_window = 0, free_runs = 0, steps = 0;
+  const uint64_t heap_end = uint64_t(phys->heap_base()) + phys->heap_size();
+  uint64_t addr = phys->heap_base();
+  while (addr < heap_end && steps++ < kMaxRegions) {
+    memory::HeapAllocationInfo info;
+    if (!phys->QueryRegionInfo(uint32_t(addr), &info) || !info.region_size) {
+      break;
+    }
+    const uint64_t end = addr + info.region_size;
+    if (!info.state) {
+      ++free_runs;
+      free_total += info.region_size;
+      largest_free = std::max(largest_free, info.region_size);
+      const uint64_t lo = std::max<uint64_t>(addr, phys_low);
+      const uint64_t hi = std::min<uint64_t>(end, uint64_t(phys_high) + 1);
+      if (hi > lo) {
+        free_window += hi - lo;
+        largest_free_window = std::max(largest_free_window, uint32_t(hi - lo));
+      }
+    } else if (info.allocation_base == uint32_t(addr)) {
+      live.push_back({info.allocation_base, info.allocation_size});
+    }
+    addr = end;
+  }
+  std::sort(live.begin(), live.end(), [](const Run& a, const Run& b) { return a.size > b.size; });
+  REXKRNL_ERROR(
+      "[physheap] first failed physical allocation: {:#x} bytes, alignment {:#x}, window {:08X}-{:08X}, guest "
+      "lr {:08X}; window: {} KB free, largest free run {} KB; whole heap: {} KB free in {} runs, largest {} KB, "
+      "{} live allocations",
+      size, alignment, phys_low, phys_high, PhysicalGuestCallerLr(), free_window >> 10, largest_free_window >> 10,
+      free_total >> 10, free_runs, largest_free >> 10, live.size());
+  for (size_t i = 0; i < live.size() && i < 12; ++i) {
+    REXKRNL_ERROR("[physheap]   top allocation {}: {:08X} {} KB", i, live[i].base, live[i].size >> 10);
+  }
+}
+}  // namespace
+
+// kanelynch-nx (2026-12-05): a diagnostic: the game's requests for read-only memory, the first 48 (warning level).
+// On the Switch a read-only guest page is unmapped (no page permissions on the guest window), so every read of it goes
+// through the fault handler (Kane & Lynch's console profile: ~95,000 a second, in its audio buffers).
+void NoteReadOnlyRequest(const char* how, uint32_t address, uint32_t size, uint32_t protect_bits) {
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+  uint32_t guest_lr = 0;
+  if (auto* ts = rex::runtime::ThreadState::Get(); ts && ts->context()) guest_lr = uint32_t(ts->context()->lr);
+  REXKRNL_WARN("[readonly] {}: {:08X} size {:#x} protect {:#x} (lr {:08X})", how, address, size, protect_bits, guest_lr);
 }
 
 u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bits,
@@ -351,6 +497,8 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
                        (uint32_t)flags, (uint32_t)region_size, (uint32_t)protect_bits,
                        (uint32_t)min_addr_range, (uint32_t)max_addr_range, (uint32_t)alignment);
 
+  if ((protect_bits & X_PAGE_READONLY) && !(protect_bits & X_PAGE_READWRITE))
+    NoteReadOnlyRequest("MmAllocatePhysicalMemoryEx", 0, region_size, protect_bits);
   // Check protection bits.
   if (!(protect_bits & (X_PAGE_READONLY | X_PAGE_READWRITE))) {
     REXKRNL_ERROR("MmAllocatePhysicalMemoryEx: bad protection bits");
@@ -400,7 +548,45 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
   if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,
                         allocation_type, protect, top_down, &base_address)) {
     // Failed - assume no memory available.
-    return 0;
+    // Port 167 (from fnxf_xiii, its note of 2026-11-07): the first 16 failures logged.
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 16)
+      REXKRNL_WARN("MmAllocatePhysicalMemoryEx failed: size {:#x}, range {:#x}-{:#x}, alignment {:#x}", uint32_t(region_size),
+                   heap_min_addr, heap_max_addr, adjusted_alignment);
+    // Port 543 (wwe2k14-nx v1.0.1, physical_alloc_widen_fallback, off): retry below the window, then anywhere in the
+    // heap (physical_widen_rule.h); the first failure also dumps the heap. With the key off: 0, as before.
+    if (!PhysicalWidenOn()) {
+      return 0;
+    }
+    static std::atomic<bool> state_logged{false};
+    if (!state_logged.exchange(true)) {
+      LogPhysicalHeapState(REX_KERNEL_MEMORY()->GetPhysicalHeap(), heap->GetPhysicalAddress(heap_min_addr), heap->GetPhysicalAddress(heap_max_addr),
+                           adjusted_size, adjusted_alignment);
+    }
+    PhysicalWidenWindow windows[2];
+    const int tries = PhysicalWidenWindows(true, heap_base, heap_size, heap_min_addr, heap_max_addr, adjusted_size,
+                                           windows);
+    bool ok = false;
+    for (int i = 0; i < tries && !ok; ++i) {
+      // The same view, page size and alignment: an ordinary allocation of this heap, only in another window.
+      ok = heap->AllocRange(windows[i].low, windows[i].high, adjusted_size, adjusted_alignment, allocation_type,
+                            protect, top_down, &base_address);
+    }
+    if (!ok) {
+      static std::atomic<int> failed_logged{0};
+      if (failed_logged.fetch_add(1) < 8)
+        REXKRNL_ERROR("[physheap] widened physical allocation of {:#x} bytes failed too", adjusted_size);
+      base_address = 0;
+      return 0;
+    }
+    static std::atomic<int> widened_logged{0};
+    if (widened_logged.fetch_add(1) < 16)
+      REXKRNL_WARN(
+          "[physheap] physical_alloc_widen_fallback: {:#x} bytes (align {:#x}) outside the asked window "
+          "{:08X}-{:08X}: got {:08X} (physical {:08X}), guest lr {:08X}",
+          adjusted_size, adjusted_alignment, heap->GetPhysicalAddress(heap_min_addr),
+          heap->GetPhysicalAddress(heap_max_addr), base_address, heap->GetPhysicalAddress(base_address),
+          PhysicalGuestCallerLr());
   }
   REXKRNL_IMPORT_RESULT("MmAllocatePhysicalMemoryEx", "addr={:#x}", base_address);
 
@@ -421,10 +607,31 @@ void MmFreePhysicalMemory_entry(u32 type, u32 base_address) {
   heap->Release(base_address);
 }
 
+namespace {
+// kanelynch-nx (2026-12-05): guest_readonly_as_readwrite's ranges, with the protection the game asked for.
+struct AskedProtect {
+  uint32_t base, size, protect_bits;
+};
+std::mutex g_asked_mutex;
+std::vector<AskedProtect> g_asked_readonly;
+}  // namespace
+
 u32 MmQueryAddressProtect_entry(u32 base_address) {
+  if (REXCVAR_GET(guest_readonly_as_readwrite)) {
+    std::lock_guard<std::mutex> lock(g_asked_mutex);
+    for (auto it = g_asked_readonly.rbegin(); it != g_asked_readonly.rend(); ++it)
+      if (base_address - it->base < it->size) return it->protect_bits;
+  }
   auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address);
+  // Port 580 (memory_query_exact): no heap (the base dereferenced it) or a page not committed: 0.
+  static const bool query_exact = REXCVAR_GET(memory_query_exact);
+  if (query_exact) {
+    memory::HeapAllocationInfo info;
+    if (!heap || !heap->QueryRegionInfo(base_address, &info) || !(info.state & memory::kMemoryAllocationCommit))
+      return 0;
+  }
   uint32_t access;
-  if (!heap->QueryProtect(base_address, &access)) {
+  if (!heap || !heap->QueryProtect(base_address, &access)) {
     access = 0;
   }
   access = !access ? 0 : ToXdkProtectFlags(access);
@@ -433,6 +640,8 @@ u32 MmQueryAddressProtect_entry(u32 base_address) {
 }
 
 void MmSetAddressProtect_entry(mapped_void base_address, u32 region_size, u32 protect_bits) {
+  if ((protect_bits & (X_PAGE_READONLY | X_PAGE_EXECUTE_READ)) != 0)
+    NoteReadOnlyRequest("MmSetAddressProtect", base_address.guest_address(), region_size, protect_bits);
   constexpr uint32_t required_protect_bits = X_PAGE_NOACCESS | X_PAGE_READONLY | X_PAGE_READWRITE |
                                              X_PAGE_EXECUTE_READ | X_PAGE_EXECUTE_READWRITE;
 
@@ -448,6 +657,29 @@ void MmSetAddressProtect_entry(mapped_void base_address, u32 region_size, u32 pr
   }
   if (heap->heap_type() == memory::HeapType::kGuestXex) {
     return;
+  }
+  if (REXCVAR_GET(guest_readonly_as_readwrite)) {  // kanelynch-nx (2026-12-05)
+    const uint32_t base = base_address.guest_address();
+    std::lock_guard<std::mutex> lock(g_asked_mutex);
+    // A later request for the same range replaces the earlier one.
+    g_asked_readonly.erase(std::remove_if(g_asked_readonly.begin(), g_asked_readonly.end(),
+                                          [&](const AskedProtect& a) { return a.base == base && a.size == region_size; }),
+                           g_asked_readonly.end());
+    if (!(protect & memory::kMemoryProtectWrite) && (protect & memory::kMemoryProtectRead)) {
+      // Port 604 (hardened): at most 4096 ranges kept (MmQueryAddressProtect's answers); past that a range is still
+      // made writable but answers as the heap holds it (read-write), logged once.
+      if (g_asked_readonly.size() < 4096) {
+        g_asked_readonly.push_back({base, uint32_t(region_size), uint32_t(protect_bits)});
+      } else {
+        static bool logged = false;
+        if (!logged) {
+          logged = true;
+          REXKRNL_WARN("[readonly] guest_readonly_as_readwrite: over 4096 read-only ranges; MmQueryAddressProtect "
+                       "answers read-write for the rest");
+        }
+      }
+      protect |= memory::kMemoryProtectWrite;
+    }
   }
 
   heap->Protect(base_address.guest_address(), region_size, protect);

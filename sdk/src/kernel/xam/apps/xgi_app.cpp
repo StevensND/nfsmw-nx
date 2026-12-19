@@ -9,9 +9,23 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
+
+#include <rex/cvar.h>
+#include <rex/kernel/guest_random.h>       // port 528: the session's key
 #include <rex/kernel/xam/apps/xgi_app.h>
+#include <rex/kernel/xam/xsession_info.h>  // port 528
 #include <rex/logging.h>
 #include <rex/thread.h>
+
+// Port 528 (mw3-nx v1.0.1, 2026-12-02; hardened): XSessionCreate fills a host session's XSESSION_INFO and nonce
+// (rex/kernel/xam/xsession_info.h), and XGI 0x000B0013 (XSessionLeaveLocal / Remote) succeeds. Off: the info left as
+// the title gave it and 0x000B0013 unimplemented (X_E_FAIL), as before.
+REXCVAR_DEFINE_BOOL(mw3_xgi_session_info, true, "Kernel",
+                    "XSessionCreate fills a host session's XSESSION_INFO (a system-link id, the loopback address, a "
+                    "key) and its nonce, and XSessionLeave succeeds, as on a console (port 528, from mw3-nx: Modern "
+                    "Warfare 3's private matches failed with XBOXLIVE_LIVEERROR on a zero session id). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
 namespace kernel {
@@ -113,6 +127,30 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
           "{:08X})",
           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
           nonce_ptr);
+      // Port 528: the info and nonce a console fills. Each pointer is written only when its bytes are all in a guest
+      // heap (a bad pointer leaves the call as it was: logged and successful).
+      static const bool info_on = REXCVAR_GET(mw3_xgi_session_info);
+      if (info_on) {
+        static std::atomic<uint64_t> s_next_session_id{1};
+        const uint64_t sid = s_next_session_id.fetch_add(1, std::memory_order_relaxed);
+        if (session_info_ptr && memory_->LookupHeap(session_info_ptr) &&
+            memory_->LookupHeap(session_info_ptr + kXSessionInfoBytes - 1)) {
+          uint8_t* info = memory_->TranslateVirtual(session_info_ptr);
+          if (SessionInfoWanted(flags, info)) {
+            uint8_t key[16];
+            if (rex::kernel::GuestRandomOn()) {
+              rex::kernel::FillGuestRandom(key, sizeof(key));
+            } else {
+              for (int i = 0; i < 16; ++i)
+                key[i] = uint8_t(0xA5u ^ ((sid + uint64_t(i) * 17u) & 0xFFu));  // mw3-nx's fixed key
+            }
+            NonZeroKey(key);
+            FillSessionInfo(info, sid, key);
+          }
+        }
+        if (nonce_ptr && memory_->LookupHeap(nonce_ptr) && memory_->LookupHeap(nonce_ptr + 7))
+          memory::store_and_swap<uint64_t>(memory_->TranslateVirtual(nonce_ptr), SessionNonce(sid));
+      }
       return X_E_SUCCESS;
     }
     case 0x000B0011: {
@@ -138,6 +176,22 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
       REXKRNL_DEBUG("{}({:08X}, {}, {}, {:08X}, {:08X})",
                     is_local ? "XGISessionJoinLocal" : "XGISessionJoinRemote", session_ptr,
                     user_count, xuid_array_ptr, user_index_array, private_slots_array);
+      return X_E_SUCCESS;
+    }
+    case 0x000B0013: {
+      // Port 528 (mw3-nx): XSessionLeaveLocal / XSessionLeaveRemote (no xuids: local). Sessions are not tracked here,
+      // so a leave has nothing to undo; with the key off, unimplemented as before.
+      static const bool leave_on = REXCVAR_GET(mw3_xgi_session_info);
+      if (!leave_on)
+        break;
+      assert_true(!buffer_length || buffer_length == 20);
+      const uint32_t session_ptr = memory::load_and_swap<uint32_t>(buffer + 0);
+      const uint32_t user_count = memory::load_and_swap<uint32_t>(buffer + 4);
+      const uint32_t xuid_array_ptr = memory::load_and_swap<uint32_t>(buffer + 8);
+      const uint32_t user_index_array = memory::load_and_swap<uint32_t>(buffer + 12);
+      REXKRNL_DEBUG("{}({:08X}, {}, {:08X}, {:08X})",
+                    xuid_array_ptr ? "XSessionLeaveRemote" : "XSessionLeaveLocal", session_ptr, user_count,
+                    xuid_array_ptr, user_index_array);
       return X_E_SUCCESS;
     }
     case 0x000B0014: {
@@ -330,7 +384,21 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
       REXKRNL_DEBUG("XUserReadStats({}, {}, {:08X}, {}, {:08X}, {}, {:08X})", title_id, xuids_count,
                     xuids_ptr, specs_count, specs_ptr, results_size, results_ptr);
 
-      return X_E_SUCCESS;
+      // peggle1-nx (2026-10-21): there are no leaderboards without Xbox Live, so the read fails, as it does for a
+      // profile that is not signed in to Live. Before, it succeeded without writing the results: Peggle read its
+      // freshly allocated buffer as XUSER_STATS_READ_RESULTS (dwNumViews, pViews) and, when the heap left a count of
+      // 1 or more there, followed pViews into unmapped memory (sub_822B0E48 reading pViews->pRows; a player's three
+      // crashes, guest address 0x43FA000C). The header is zeroed too (no views), for a caller that ignores the error.
+      if (results_ptr && results_size >= 8 && memory_->LookupHeap(results_ptr)) {
+        auto* results = memory_->TranslateVirtual(results_ptr);
+        memory::store_and_swap<uint32_t>(results + 0, 0);  // dwNumViews
+        memory::store_and_swap<uint32_t>(results + 4, 0);  // pViews
+      }
+      static std::atomic<bool> logged{false};
+      if (!logged.exchange(true)) {
+        REXKRNL_INFO("XUserReadStats: no leaderboards without Xbox Live; the read fails (logged once)");
+      }
+      return X_E_FAIL;
     }
     case 0x000B0025: {
       assert_true(!buffer_length || buffer_length == 20);

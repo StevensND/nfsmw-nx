@@ -188,7 +188,8 @@ class FunctionGraph {
   // callerAddr: address of the branch instruction
   // isCallInstruction: true for bl (expects return), false for b (no return)
   // Returns how the target should be treated during code generation.
-  TargetKind classifyTarget(uint32_t target, uint32_t callerAddr, bool isCallInstruction) const;
+  TargetKind classifyTarget(uint32_t target, uint32_t callerAddr, bool isCallInstruction,
+                            const FunctionNode* owner = nullptr) const;
 
  private:
   std::vector<CodeBuffer> codeBuffers_;
@@ -198,6 +199,9 @@ class FunctionGraph {
   std::unordered_map<uint32_t, bool> functionHasXrefs_;  // entry -> hasXrefs
   std::vector<std::pair<uint32_t, uint32_t>> chunks_;    // base, size pairs
   MemoryReader memoryReader_;
+  // Address-based waiters avoid a scan of every PDATA function on each add.
+  // Store caller addresses rather than pointers: callers can be replaced or removed.
+  std::unordered_map<uint32_t, std::vector<uint32_t>> unresolvedCallersByTarget_;
 
   // Notify all PENDING functions that a new function was added
   void notifyFunctionAdded(FunctionNode* newFunction);

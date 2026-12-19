@@ -276,8 +276,46 @@ bool build_rotldi(BuilderContext& ctx) {
 // Rotate Left Word
 //=============================================================================
 
+namespace {
+// rotate_word_shifts (see config.h): the 32-bit value of rotl32(rS, sh) & mask (mask within the low word, not
+// wrapping) as the cheapest exact expression. sdk/tests/rotate_word_test.cpp checks the same rules.
+std::string RotateWordShiftForm(const std::string& rs, uint32_t sh, uint32_t mask) {
+  if (sh == 0)
+    return fmt::format("({}.u32 & 0x{:X}u)", rs, mask);
+  if ((mask & ((1u << sh) - 1u)) == 0) {  // only bits the left shift brings: x << sh
+    if (mask == (0xFFFFFFFFu << sh))
+      return fmt::format("((uint32_t)({}.u32 << {}))", rs, sh);
+    return fmt::format("((uint32_t)({}.u32 << {}) & 0x{:X}u)", rs, sh, mask);
+  }
+  if (mask < (1u << sh)) {  // only bits the right shift brings: x >> (32 - sh)
+    if (mask == (1u << sh) - 1u)
+      return fmt::format("({}.u32 >> {})", rs, 32 - sh);
+    return fmt::format("(({}.u32 >> {}) & 0x{:X}u)", rs, 32 - sh, mask);
+  }
+  return fmt::format("(__builtin_rotateleft32({}.u32, {}) & 0x{:X}u)", rs, sh, mask);
+}
+}  // namespace
+
 bool build_rlwimi(BuilderContext& ctx) {
   const uint64_t mask = compute_mask(ctx.insn.operands[3] + 32, ctx.insn.operands[4] + 32);
+  if (ctx.config().rotateWordShifts && ctx.insn.operands[3] <= ctx.insn.operands[4]) {
+    // rotate_word_shifts: the inserted bits as a 32-bit expression (zero-extended in the OR, as the masked 64-bit
+    // form was); the kept bits of the destination (all of its upper word) are unchanged.
+    ctx.println("	{}.u64 = {} | ({}.u64 & 0x{:X});", ctx.r(ctx.insn.operands[0]),
+                RotateWordShiftForm(ctx.r(ctx.insn.operands[1]), ctx.insn.operands[2], static_cast<uint32_t>(mask)),
+                ctx.r(ctx.insn.operands[0]), ~mask);
+    emitRecordFormCompare(ctx);
+    return true;
+  }
+  if (ctx.config().rotateWordNarrow && ctx.insn.operands[3] <= ctx.insn.operands[4]) {
+    // rotate_word_narrow: the mask lies in the low word, where the 64-bit rotate of the duplicated word equals the
+    // 32-bit rotate. The kept bits of the destination (all of its upper word) are unchanged.
+    ctx.println("\t{}.u64 = (__builtin_rotateleft32({}.u32, {}) & 0x{:X}u) | ({}.u64 & 0x{:X});",
+                ctx.r(ctx.insn.operands[0]), ctx.r(ctx.insn.operands[1]), ctx.insn.operands[2],
+                static_cast<uint32_t>(mask), ctx.r(ctx.insn.operands[0]), ~mask);
+    emitRecordFormCompare(ctx);
+    return true;
+  }
   ctx.println(
       "\t{}.u64 = (__builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}) & 0x{:X}) | ({}.u64 & "
       "0x{:X});",
@@ -288,6 +326,24 @@ bool build_rlwimi(BuilderContext& ctx) {
 }
 
 bool build_rlwinm(BuilderContext& ctx) {
+  if (ctx.config().rotateWordShifts && ctx.insn.operands[3] <= ctx.insn.operands[4]) {
+    // rotate_word_shifts: the u32 result is zero-extended, as the masked 64-bit form was.
+    ctx.println("	{}.u64 = {};", ctx.r(ctx.insn.operands[0]),
+                RotateWordShiftForm(ctx.r(ctx.insn.operands[1]), ctx.insn.operands[2],
+                                    static_cast<uint32_t>(compute_mask(ctx.insn.operands[3] + 32,
+                                                                       ctx.insn.operands[4] + 32))));
+    emitRecordFormCompare(ctx);
+    return true;
+  }
+  if (ctx.config().rotateWordNarrow && ctx.insn.operands[3] <= ctx.insn.operands[4]) {
+    // rotate_word_narrow: see build_rlwimi. The u32 result is zero-extended, as the masked 64-bit form was.
+    ctx.println("\t{}.u64 = __builtin_rotateleft32({}.u32, {}) & 0x{:X}u;", ctx.r(ctx.insn.operands[0]),
+                ctx.r(ctx.insn.operands[1]), ctx.insn.operands[2],
+                static_cast<uint32_t>(
+                    compute_mask(ctx.insn.operands[3] + 32, ctx.insn.operands[4] + 32)));
+    emitRecordFormCompare(ctx);
+    return true;
+  }
   ctx.println("\t{}.u64 = __builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}) & 0x{:X};",
               ctx.r(ctx.insn.operands[0]), ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[1]),
               ctx.insn.operands[2],
@@ -298,6 +354,14 @@ bool build_rlwinm(BuilderContext& ctx) {
 
 bool build_rlwnm(BuilderContext& ctx) {
   // Like rlwinm but shift amount comes from register, not immediate
+  if (ctx.config().rotateWordNarrow && ctx.insn.operands[3] <= ctx.insn.operands[4]) {
+    ctx.println("\t{}.u64 = __builtin_rotateleft32({}.u32, {}.u8 & 0x1F) & 0x{:X}u;",
+                ctx.r(ctx.insn.operands[0]), ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[2]),
+                static_cast<uint32_t>(
+                    compute_mask(ctx.insn.operands[3] + 32, ctx.insn.operands[4] + 32)));
+    emitRecordFormCompare(ctx);
+    return true;
+  }
   ctx.println("\t{}.u64 = __builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}.u8 & 0x1F) & 0x{:X};",
               ctx.r(ctx.insn.operands[0]), ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[1]),
               ctx.r(ctx.insn.operands[2]),  // Register, not immediate
@@ -351,6 +415,11 @@ bool build_srad(BuilderContext& ctx) {
   ctx.println("\t{}.ca = ({}.s64 < 0) & ((({}.s64 >> {}.u64) << {}.u64) != {}.s64);", ctx.xer(),
               ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[1]), ctx.temp(), ctx.temp(),
               ctx.r(ctx.insn.operands[1]));
+  // Port 467 (shift_carry_exact; upstream 02a002f819): a shift of 64 or more takes every bit out: CA is the sign (the
+  // clamp to 63 kept INT64_MIN's one bit in, CA 0). Before the result, which may be the same register.
+  if (ctx.config().shiftCarryExact)
+    ctx.println("\tif ({}.u64 & 0x40) {}.ca = {}.s64 < 0;", ctx.r(ctx.insn.operands[2]), ctx.xer(),
+                ctx.r(ctx.insn.operands[1]));
   ctx.println("\t{}.s64 = {}.s64 >> {}.u64;", ctx.r(ctx.insn.operands[0]),
               ctx.r(ctx.insn.operands[1]), ctx.temp());
   emitRecordFormCompare(ctx);
@@ -378,6 +447,10 @@ bool build_sraw(BuilderContext& ctx) {
   ctx.println("\t{}.ca = ({}.s32 < 0) & ((({}.s32 >> {}.u32) << {}.u32) != {}.s32);", ctx.xer(),
               ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[1]), ctx.temp(), ctx.temp(),
               ctx.r(ctx.insn.operands[1]));
+  // Port 467 (shift_carry_exact; upstream 02a002f819): a shift of 32 or more (bit 5 of its 6-bit field): CA is the sign.
+  if (ctx.config().shiftCarryExact)
+    ctx.println("\tif ({}.u32 & 0x20) {}.ca = {}.s32 < 0;", ctx.r(ctx.insn.operands[2]), ctx.xer(),
+                ctx.r(ctx.insn.operands[1]));
   ctx.println("\t{}.s64 = {}.s32 >> {}.u32;", ctx.r(ctx.insn.operands[0]),
               ctx.r(ctx.insn.operands[1]), ctx.temp());
   emitRecordFormCompare(ctx);

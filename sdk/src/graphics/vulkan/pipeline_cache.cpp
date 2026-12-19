@@ -63,6 +63,12 @@ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(gpu_log_interpolator_sampling, false, "GPU/Vulkan",
+                    "Diagnostic (katamari-nx): log each pixel shader's MSAA, SQ_CONTEXT_MISC and SQ_INTERPOLATOR_CNTL "
+                    "the first time a combination is drawn (which interpolators the game samples at centroids)");
+
+#include <mutex>
+
 #include <rex/platform.h>
 #if REX_PLATFORM_SWITCH
 // Counters for the Switch profiler (switch_perf.cpp).
@@ -995,6 +1001,24 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
                               regs.Get<reg::RB_SURFACE_INFO>().msaa_samples,
                               regs.Get<reg::SQ_CONTEXT_MISC>().sc_sample_cntl,
                               regs.Get<reg::SQ_INTERPOLATOR_CNTL>().sampling_pattern);
+  // katamari-nx (2026-11-01): which interpolators the game has sampled at centroids (the presents menu's seam line
+  // on Renut, which interpolates every one at the centre). Each pixel shader's first combination, once.
+  if (REXCVAR_GET(gpu_log_interpolator_sampling)) {
+    static std::mutex m;
+    static std::set<std::pair<uint64_t, uint32_t>> seen;
+    const uint32_t misc = regs.Get<reg::SQ_CONTEXT_MISC>().value;
+    const uint32_t key = (uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples) << 30) ^ misc ^
+                         (regs.Get<reg::SQ_INTERPOLATOR_CNTL>().value << 1);
+    std::lock_guard<std::mutex> lock(m);
+    if (seen.insert({shader.ucode_data_hash(), key}).second)
+      REXLOG_INFO("[interp] ps {:016X}: msaa {} SQ_CONTEXT_MISC {:08X} (sc_sample_cntl {}) SQ_INTERPOLATOR_CNTL {:08X} "
+                  "(sampling_pattern {:04X}), interpolators {:04X}, centroid {:04X}",
+                  shader.ucode_data_hash(), uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples), misc,
+                  uint32_t(regs.Get<reg::SQ_CONTEXT_MISC>().sc_sample_cntl),
+                  regs.Get<reg::SQ_INTERPOLATOR_CNTL>().value,
+                  uint32_t(regs.Get<reg::SQ_INTERPOLATOR_CNTL>().sampling_pattern), interpolator_mask,
+                  uint32_t(modification.pixel.interpolators_centroid));
+  }
 
   if (param_gen_pos < xenos::kMaxInterpolators) {
     modification.pixel.param_gen_enable = 1;
@@ -1346,15 +1370,37 @@ void VulkanPipelineCache::WritePipelineRenderTargetDescription(
         /* 15 */ PipelineBlendFactor::kOneMinusConstantAlpha,
         /* 16 */ PipelineBlendFactor::kSrcAlphaSaturate,
     };
+    // Alpha is scalar on Xenos. Color factors selected in the alpha slot are
+    // therefore evaluated using the corresponding alpha channel rather than
+    // being passed to Vulkan as vector color factors.
+    static const PipelineBlendFactor kBlendFactorAlphaMap[32] = {
+        /*  0 */ PipelineBlendFactor::kZero,
+        /*  1 */ PipelineBlendFactor::kOne,
+        /*  2 */ PipelineBlendFactor::kZero,  // ?
+        /*  3 */ PipelineBlendFactor::kZero,  // ?
+        /*  4 */ PipelineBlendFactor::kSrcAlpha,
+        /*  5 */ PipelineBlendFactor::kOneMinusSrcAlpha,
+        /*  6 */ PipelineBlendFactor::kSrcAlpha,
+        /*  7 */ PipelineBlendFactor::kOneMinusSrcAlpha,
+        /*  8 */ PipelineBlendFactor::kDstAlpha,
+        /*  9 */ PipelineBlendFactor::kOneMinusDstAlpha,
+        /* 10 */ PipelineBlendFactor::kDstAlpha,
+        /* 11 */ PipelineBlendFactor::kOneMinusDstAlpha,
+        /* 12 */ PipelineBlendFactor::kConstantAlpha,
+        /* 13 */ PipelineBlendFactor::kOneMinusConstantAlpha,
+        /* 14 */ PipelineBlendFactor::kConstantAlpha,
+        /* 15 */ PipelineBlendFactor::kOneMinusConstantAlpha,
+        /* 16 */ PipelineBlendFactor::kSrcAlphaSaturate,
+    };
     render_target_out.src_color_blend_factor =
         kBlendFactorMap[uint32_t(blend_control.color_srcblend)];
     render_target_out.dst_color_blend_factor =
         kBlendFactorMap[uint32_t(blend_control.color_destblend)];
     render_target_out.color_blend_op = blend_control.color_comb_fcn;
     render_target_out.src_alpha_blend_factor =
-        kBlendFactorMap[uint32_t(blend_control.alpha_srcblend)];
+        kBlendFactorAlphaMap[uint32_t(blend_control.alpha_srcblend)];
     render_target_out.dst_alpha_blend_factor =
-        kBlendFactorMap[uint32_t(blend_control.alpha_destblend)];
+        kBlendFactorAlphaMap[uint32_t(blend_control.alpha_destblend)];
     render_target_out.alpha_blend_op = blend_control.alpha_comb_fcn;
     if (!command_processor_.GetVulkanDevice()->properties().constantAlphaColorBlendFactors) {
       if (blend_control.color_srcblend == xenos::BlendFactor::kConstantAlpha) {
