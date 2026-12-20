@@ -20,6 +20,7 @@
 #include "nfsmw_copias_partidas.h"
 
 #include <rex/filesystem.h>
+#include <rex/system/kernel_state.h>
 #include <rex/system/xam/content_manager.h>
 #include <rex/logging.h>
 
@@ -32,9 +33,11 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 
 namespace nfsmw::copias {
 namespace {
@@ -276,6 +279,120 @@ Peticion LeerPeticion(const fs::path& ruta) {
   return p;
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// The achievements. They are the console's (saves/achievements/454107D9.toml, the SDK's achievement_manager.cpp), not a
+// profile's. Each backup has its own beside it, in backups/<profile>/<date>.achievements.toml: a file and not a folder
+// inside the backup, which so stays exactly the profile's folder, and 2.0.0, which only looks at folders, reads it the
+// same. A restore ADDS them to those there are (with the oldest date of each one): going back to an older save never
+// takes an achievement away.
+// ------------------------------------------------------------------------------------------------------------------
+using Logros = std::map<uint32_t, uint64_t>;  // identifier -> date (FILETIME)
+
+fs::path RutaLogros(const fs::path& base, const std::string& copia) {
+  return base / rex::to_path(copia + ".achievements.toml");
+}
+fs::path RutaLogrosDelJuego(const fs::path& saves) { return saves / "achievements" / "454107D9.toml"; }
+
+// The achievements file, in the format the SDK writes. Empty when there is none; nullopt when it cannot be read or
+// understood.
+std::optional<Logros> LeerLogros(const fs::path& ruta) {
+  std::error_code e;
+  const bool hay = fs::exists(ruta, e);
+  if (e) return std::nullopt;
+  Logros logros;
+  if (!hay) return logros;
+  const auto texto = LeerFichero(ruta);
+  if (!texto) return std::nullopt;
+  std::istringstream lineas(*texto);
+  std::string linea;
+  uint32_t id = 0;
+  bool en_logro = false;
+  while (std::getline(lineas, linea)) {
+    while (!linea.empty() && (linea.back() == '\r' || linea.back() == ' ')) linea.pop_back();
+    if (linea.empty() || linea[0] == '#') continue;
+    unsigned long long fecha = 0;
+    int leido = 0;
+    if (std::sscanf(linea.c_str(), "[unlocked.%u]%n", &id, &leido) == 1 && size_t(leido) == linea.size()) {
+      en_logro = true;
+      logros.emplace(id, 0);
+    } else if (en_logro && std::sscanf(linea.c_str(), "filetime = %llu%n", &fecha, &leido) == 1 &&
+               size_t(leido) == linea.size()) {
+      logros[id] = fecha;
+    } else {
+      return std::nullopt;
+    }
+  }
+  return logros;
+}
+
+std::string TextoLogros(const Logros& logros) {
+  std::string texto = "# Achievement unlock state - managed by ReXGlue runtime\n\n";
+  for (const auto& [id, fecha] : logros) {
+    texto += "[unlocked." + std::to_string(id) + "]\nfiletime = " + std::to_string(fecha) + "\n\n";
+  }
+  return texto;
+}
+
+void Sumar(Logros& a, const Logros& b) {
+  for (const auto& [id, fecha] : b) {
+    const auto [it, nuevo] = a.emplace(id, fecha);
+    if (!nuevo && fecha != 0 && (it->second == 0 || fecha < it->second)) it->second = fecha;
+  }
+}
+
+// The achievements unlocked, from the game's memory: the file may be being written at that moment.
+Logros LogrosConseguidos() {
+  Logros logros;
+  auto* nucleo = REX_KERNEL_STATE();
+  if (!nucleo) return logros;
+  const auto& gestor = nucleo->achievements();
+  for (const auto& info : gestor.ListAchievements()) {
+    if (gestor.IsUnlocked(info.id)) logros.emplace(info.id, gestor.GetUnlockTime(info.id));
+  }
+  return logros;
+}
+
+// At the start, with the save already restored and before the SDK reads the achievements. It can be repeated without
+// changing anything. false: it has to be tried again at the next start.
+bool RestaurarLogros(const fs::path& saves, const Peticion& p, std::vector<std::string>& avisos) {
+  const auto de_la_copia = LeerLogros(RutaLogros(saves / kCarpetaCopias / rex::to_path(p.carpeta), p.copia));
+  if (!de_la_copia) {
+    avisos.push_back("los logros de la copia " + p.copia + " no se pueden leer: los actuales se quedan como estan");
+    return true;
+  }
+  if (de_la_copia->empty()) return true;
+  const auto ruta = RutaLogrosDelJuego(saves);
+  auto temporal = ruta;
+  temporal += std::string(kSufijoTemporal);
+  const auto actuales = LeerLogros(ruta);
+  if (!actuales) {
+    avisos.push_back("los logros actuales no se pueden leer: no se tocan");
+    return true;
+  }
+  Logros todos = *actuales;
+  // A cut between removing the file and putting the new one (here or in the SDK) leaves the achievements in the .tmp.
+  if (const auto a_medias = LeerLogros(temporal)) Sumar(todos, *a_medias);
+  Sumar(todos, *de_la_copia);
+  if (todos == *actuales) return true;
+  const std::string texto = TextoLogros(todos);
+  std::error_code e;
+  fs::create_directories(ruta.parent_path(), e);
+  if (!EscribirFichero(temporal, texto)) {
+    avisos.push_back("no se pudieron escribir los logros; se reintenta al arrancar");
+    return false;
+  }
+  fs::remove(ruta, e);  // on the SD card, rename does not replace a file that exists
+  fs::rename(temporal, ruta, e);
+  if (e) {
+    avisos.push_back("no se pudieron poner los logros (estan en " + rex::path_to_utf8(temporal) +
+                     "); se reintenta al arrancar");
+    return false;
+  }
+  avisos.push_back("logros: habia " + std::to_string(actuales->size()) + ", la copia tenia " +
+                   std::to_string(de_la_copia->size()) + ", quedan " + std::to_string(todos.size()));
+  return true;
+}
+
 fs::path RutaPreparada(const fs::path& copias, const Peticion& p) {
   return copias / rex::to_path(p.carpeta) / rex::to_path(p.copia + std::string(kSufijoRestaurando));
 }
@@ -414,18 +531,18 @@ Textos kCrear = {
     "立即備份",
 };
 Textos kAyudaCrear = {
-    "Keeps a copy of this profile's save. Your save doesn't change.",
-    "Garde une copie de la sauvegarde de ce profil. Votre sauvegarde ne change pas.",
-    "Legt eine Kopie des Spielstands dieses Profils an. Dein Spielstand bleibt gleich.",
-    "Conserva una copia del salvataggio di questo profilo. Il salvataggio non cambia.",
-    "Guarda una copia de la partida de este perfil. No cambia tu partida.",
-    "Zachowuje kopię zapisu tego profilu. Twój zapis się nie zmienia.",
-    "Сохраняет копию сохранения этого профиля. Само сохранение не меняется.",
-    "Guarda uma cópia do save deste perfil. O seu save não muda.",
-    "このプロフィールのセーブをコピーします。セーブ自体は変わりません。",
-    "이 프로필의 저장 데이터를 복사해 둡니다. 저장 데이터는 바뀌지 않습니다.",
-    "保留此档案存档的副本。存档本身不会改变。",
-    "保留此個人檔案存檔的副本。存檔本身不會改變。",
+    "Keeps a copy of this profile's save and of your achievements. Your save doesn't change.",
+    "Garde une copie de la sauvegarde de ce profil et de vos succès. Votre sauvegarde ne change pas.",
+    "Legt eine Kopie des Spielstands dieses Profils und deiner Erfolge an. Dein Spielstand bleibt gleich.",
+    "Conserva una copia del salvataggio di questo profilo e dei tuoi obiettivi. Il salvataggio non cambia.",
+    "Guarda una copia de la partida de este perfil y de tus logros. No cambia tu partida.",
+    "Zachowuje kopię zapisu tego profilu i twoich osiągnięć. Twój zapis się nie zmienia.",
+    "Сохраняет копию сохранения этого профиля и ваших достижений. Само сохранение не меняется.",
+    "Guarda uma cópia do save deste perfil e das suas conquistas. O seu save não muda.",
+    "このプロフィールのセーブと実績をコピーします。セーブ自体は変わりません。",
+    "이 프로필의 저장 데이터와 도전 과제를 복사해 둡니다. 저장 데이터는 바뀌지 않습니다.",
+    "保留此档案存档和成就的副本。存档本身不会改变。",
+    "保留此個人檔案存檔和成就的副本。存檔本身不會改變。",
 };
 Textos kCopia = {
     "Backup",
@@ -469,6 +586,20 @@ Textos kAyudaCopia = {
     "用左右键选择备份。",
     "用左右鍵選擇備份。",
 };
+Textos kLogrosEnCopia = {
+    "Achievements in this backup:",
+    "Succès dans cette copie :",
+    "Erfolge in dieser Sicherung:",
+    "Obiettivi in questa copia:",
+    "Logros en esta copia:",
+    "Osiągnięcia w tej kopii:",
+    "Достижения в этой копии:",
+    "Conquistas nesta cópia:",
+    "このバックアップの実績：",
+    "이 백업의 도전 과제:",
+    "此备份中的成就：",
+    "此備份中的成就：",
+};
 Textos kAntes = {
     "before restoring",
     "avant restauration",
@@ -498,18 +629,18 @@ Textos kRestaurar = {
     "還原此備份",
 };
 Textos kAyudaRestaurar = {
-    "Done when the game is opened again. The current save is kept as another backup.",
-    "Appliqué au prochain lancement du jeu. La sauvegarde actuelle est gardée comme une autre copie.",
-    "Geschieht beim nächsten Start des Spiels. Der aktuelle Spielstand bleibt als weitere Sicherung.",
-    "Si applica alla prossima apertura del gioco. Il salvataggio attuale resta come altra copia.",
-    "Se aplica al volver a abrir el juego. La partida actual se guarda como otra copia.",
-    "Nastąpi po ponownym uruchomieniu gry. Obecny zapis zostanie zachowany jako kolejna kopia.",
-    "Выполняется при следующем запуске игры. Текущее сохранение останется как ещё одна копия.",
-    "Aplica-se ao abrir o jogo de novo. O save atual é guardado como outra cópia.",
-    "次にゲームを起動したときに行われます。今のセーブは別のバックアップとして残ります。",
-    "게임을 다시 열 때 적용됩니다. 현재 저장 데이터는 다른 백업으로 남습니다.",
-    "下次打开游戏时生效。当前存档会另存为一个备份。",
-    "下次開啟遊戲時生效。目前的存檔會另存為一個備份。",
+    "Done when the game is opened again. The current save is kept as another backup. You don't lose any achievements.",
+    "Appliqué au prochain lancement du jeu. La sauvegarde actuelle est gardée comme une autre copie. Vous ne perdez aucun succès.",
+    "Geschieht beim nächsten Start des Spiels. Der aktuelle Spielstand bleibt als weitere Sicherung. Du verlierst keine Erfolge.",
+    "Si applica alla prossima apertura del gioco. Il salvataggio attuale resta come altra copia. Non perdi nessun obiettivo.",
+    "Se aplica al volver a abrir el juego. La partida actual se guarda como otra copia. No pierdes ningún logro.",
+    "Nastąpi po ponownym uruchomieniu gry. Obecny zapis zostanie zachowany jako kolejna kopia. Nie stracisz żadnych osiągnięć.",
+    "Выполняется при следующем запуске игры. Текущее сохранение останется как ещё одна копия. Достижения не теряются.",
+    "Aplica-se ao abrir o jogo de novo. O save atual é guardado como outra cópia. Você não perde nenhuma conquista.",
+    "次にゲームを起動したときに行われます。今のセーブは別のバックアップとして残ります。実績は失われません。",
+    "게임을 다시 열 때 적용됩니다. 현재 저장 데이터는 다른 백업으로 남습니다. 도전 과제는 사라지지 않습니다.",
+    "下次打开游戏时生效。当前存档会另存为一个备份。不会丢失任何成就。",
+    "下次開啟遊戲時生效。目前的存檔會另存為一個備份。不會遺失任何成就。",
 };
 Textos kCancelar = {
     "Cancel Restore",
@@ -745,6 +876,7 @@ const char* const kMensajes[][blur::kMenuLanguages] = {
 struct Copia {
   std::string nombre;
   uint64_t bytes = 0;
+  size_t logros = 0;
 };
 struct Perfil {
   std::string carpeta;
@@ -822,7 +954,8 @@ void Releer(Estado& s) {
       for (const auto& e : entradas) {
         const auto c = rex::path_to_utf8(e.path().filename());
         if (!EsDirectorio(e.path()) || AcabaEn(c, kSufijoTemporal) || AcabaEn(c, kSufijoRestaurando)) continue;
-        p.copias.push_back({c, BytesDe(e.path())});
+        const auto logros = LeerLogros(RutaLogros(copias / rex::to_path(n), c));
+        p.copias.push_back({c, BytesDe(e.path()), logros ? logros->size() : 0});
       }
     }
     std::sort(p.copias.begin(), p.copias.end(), [](const Copia& a, const Copia& b) { return a.nombre > b.nombre; });
@@ -870,15 +1003,24 @@ void HacerCopia(Estado& s, const Perfil& p) {
     Mensaje(s, Aviso::kNoCreada, true, error.empty() ? std::string("the copied save cannot be read") : error);
     return;
   }
+  const auto logros = LogrosConseguidos();
+  const auto ruta_logros = RutaLogros(base, nombre);
+  if (!logros.empty() && !EscribirFichero(ruta_logros, TextoLogros(logros))) {
+    BorrarArbol(temporal, e);
+    fs::remove(ruta_logros, e);
+    Mensaje(s, Aviso::kNoCreada, true, "cannot copy the achievements");
+    return;
+  }
   fs::rename(temporal, base / rex::to_path(nombre), e);
   if (e) {
     std::error_code e2;
     BorrarArbol(temporal, e2);
+    fs::remove(ruta_logros, e2);
     Mensaje(s, Aviso::kNoCreada, true, "cannot rename the new backup");
     return;
   }
   s.copia = 0;  // the newest
-  Mensaje(s, Aviso::kCreada, false, p.carpeta + "/" + nombre);
+  Mensaje(s, Aviso::kCreada, false, p.carpeta + "/" + nombre + ", " + std::to_string(logros.size()) + " achievements");
 }
 
 void PedirRestauracion(Estado& s, const Perfil& p, const Copia& c) {
@@ -925,6 +1067,7 @@ void BorrarCopia(Estado& s, const Perfil& p, const Copia& c) {
     Mensaje(s, Aviso::kNoBorrada, true, c.nombre);
     return;
   }
+  fs::remove(RutaLogros(base, c.nombre), e);
   // No empty folders for the user: the profile's goes with its last copy.
   fs::remove(base, e);
   Mensaje(s, Aviso::kBorrada, false, p.carpeta + "/" + c.nombre);
@@ -1026,7 +1169,11 @@ std::string FilasPartidas(std::vector<Fila>& filas, int idioma, blur::GameMenuSa
       cual = FechaDeCopia(p.copias[size_t(s.copia)].nombre, i);
       if (n > 1) cual += "  " + std::to_string(s.copia + 1) + "/" + std::to_string(n);
     }
-    filas.push_back(NuevaFila(kCopia[i], std::move(cual), kAyudaCopia[i], n < 2, [](int paso) {
+    std::string ayuda_copia = kAyudaCopia[i];
+    if (n > 0) {
+      ayuda_copia += std::string(" ") + kLogrosEnCopia[i] + " " + std::to_string(p.copias[size_t(s.copia)].logros);
+    }
+    filas.push_back(NuevaFila(kCopia[i], std::move(cual), ayuda_copia.c_str(), n < 2, [](int paso) {
       auto& e = EstadoApartado();
       const int total = int(e.perfiles[size_t(e.elegido)].copias.size());
       if (total > 1) e.copia = (e.copia + paso + total) % total;
@@ -1073,6 +1220,7 @@ std::string FilasPartidas(std::vector<Fila>& filas, int idioma, blur::GameMenuSa
                         &kAyudaBorrar}) {
     filas[0].choice_help.push_back((*t)[i]);
   }
+  filas[0].choice_help.push_back(std::string(kAyudaCopia[i]) + " " + kLogrosEnCopia[i] + " 00");
   return kPartidas[i];
 }
 
@@ -1088,7 +1236,8 @@ void AplicarRestauracionPendiente(const fs::path& saves, std::vector<std::string
   auto aplicando = LeerPeticion(ruta_aplicando);
   if (aplicando.estado == Registro::kIlegible) {
     avisos.push_back("restore.aplicando no se puede leer: no se toca nada de las copias");
-  } else if (aplicando.estado == Registro::kValido && TerminarRestauracion(saves, aplicando, avisos)) {
+  } else if (aplicando.estado == Registro::kValido && TerminarRestauracion(saves, aplicando, avisos) &&
+             RestaurarLogros(saves, aplicando, avisos)) {
     std::error_code e;
     fs::remove(ruta_aplicando, e);
     if (e) {
@@ -1129,7 +1278,7 @@ void AplicarRestauracionPendiente(const fs::path& saves, std::vector<std::string
         fs::rename(ruta_pedida, ruta_aplicando, e);
         if (e) {
           avisos.push_back("no se restaura " + pedida.carpeta + " (se reintenta al arrancar): no se pudo marcar");
-        } else if (TerminarRestauracion(saves, pedida, avisos)) {
+        } else if (TerminarRestauracion(saves, pedida, avisos) && RestaurarLogros(saves, pedida, avisos)) {
           fs::remove(ruta_aplicando, e);
           if (e) avisos.push_back("restauracion hecha, pero no se pudo quitar restore.aplicando (no se repetira)");
         }
@@ -1172,7 +1321,7 @@ void RegistrarApartadoSave(const fs::path& saves) {
 std::string TextosDelMenu() {
   std::string textos;
   for (int i = 0; i < blur::kMenuLanguages; ++i) {
-    for (const auto* t : {&kPartidas, &kPerfil, &kAyudaPerfil, &kSinPerfil, &kCrear, &kAyudaCrear, &kCopia, &kNinguna, &kAyudaCopia, &kAntes, &kRestaurar, &kAyudaRestaurar, &kCancelar, &kAyudaCancelar, &kBorrar, &kAyudaBorrar, &kSeguro, &kPulsar}) {
+    for (const auto* t : {&kPartidas, &kPerfil, &kAyudaPerfil, &kSinPerfil, &kCrear, &kAyudaCrear, &kCopia, &kNinguna, &kAyudaCopia, &kLogrosEnCopia, &kAntes, &kRestaurar, &kAyudaRestaurar, &kCancelar, &kAyudaCancelar, &kBorrar, &kAyudaBorrar, &kSeguro, &kPulsar}) {
       textos += (*t)[i];
     }
     for (const auto& m : kMensajes) textos += m[i];

@@ -242,6 +242,15 @@ static_assert(REX_EXC_SLOTS == 8, "the assembly compares against 8 by hand");
  * svc itself (svcReturnFromException is `svc 0x28`), not a `bl` that can need a veneer of its own. Check a build with
  * tools/tests/exception_entry_reach_test.py.
  */
+/*
+ * nfsmw-nx (2026-12-20, Switch Frame Tap): handled faults go on being handled with a debugger attached. libnx's default
+ * (0) aborts the process at the first fault when one is, and Switch Frame Tap (and Atmosphere's cheat engine) reads the
+ * game through a debug handle: the game closed at its next write to a watched page, right after the stream attached. The
+ * kernel still enters here first with a debugger (mesosphere's HandleUserException keeps only its own break instruction,
+ * 0xE7FFFFFF, for it: RexResumeTrap's udf is another).
+ */
+extern "C" u32 __nx_exception_ignoredebug = 1;
+
 __asm__(".pushsection .text.unlikely.rex_exception_entry, \"ax\", %progbits\n"
         ".balign 4\n"
         ".global __libnx_exception_entry\n"

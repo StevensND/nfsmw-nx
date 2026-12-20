@@ -41,6 +41,7 @@ void Registrar();  // nfsmw_ediciones.cpp
 #endif
 #include "nfsmw_panel_perfil.h"
 #include "nfsmw_copias_partidas.h"
+#include "nfsmw_dos_jugadores.h"
 #include "nfsmw_deko3d_d3d_app.h"  // 19/10: renderizador deko3d a nivel de Direct3D
 #include "nfsmw_entorno_mesa.h"
 #include "nfsmw_nativo_captura.h"
@@ -128,6 +129,7 @@ class NfsmwApp : public rex::ReXApp {
   // default.xex is loaded, moves another edition's into the layout of the Spanish PAL one.
   void OnLoadXexImage(std::string& xex_image) override {
     nfsmw::ediciones::Registrar();
+    nfsmw::dos_jugadores::Registrar();  // split screen: one player per controller (issue 37)
     rex::ReXApp::OnLoadXexImage(xex_image);
   }
 

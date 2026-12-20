@@ -118,6 +118,30 @@ uint32_t FotogramasUltimoSegundo() { return g_fotogramas_segundo.load(std::memor
 constexpr uint32_t kAnillo = 256;
 std::atomic<int64_t> g_fin_fotograma[kAnillo];
 std::atomic<uint32_t> g_siguiente{0};
+// LSFG's generated ones, in their own ring: the thread that presents them writes them down (lsfg_present.cpp).
+std::atomic<int64_t> g_fin_generado[kAnillo];
+std::atomic<uint32_t> g_siguiente_generado{0};
+
+// A generated frame, already presented (LSFG's present thread, the only one that writes here).
+void FotogramaGenerado() {
+  const uint32_t i = g_siguiente_generado.load(std::memory_order_relaxed);
+  g_fin_generado[i % kAnillo].store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                    std::memory_order_relaxed);
+  g_siguiente_generado.store(i + 1, std::memory_order_release);
+}
+
+// The frames of a ring later than 'desde'.
+unsigned CuentaDesde(const std::atomic<int64_t> (&anillo)[kAnillo], const std::atomic<uint32_t>& siguiente,
+                     int64_t desde) {
+  const uint32_t n = siguiente.load(std::memory_order_acquire);
+  unsigned cuenta = 0;
+  for (uint32_t k = 1; k <= kAnillo && k <= n; ++k) {
+    if (anillo[(n - k) % kAnillo].load(std::memory_order_relaxed) <= desde)
+      break;  // from the newest to the oldest: the first outside the window ends the count
+    ++cuenta;
+  }
+  return cuenta;
+}
 
 // One of the game's frames (game thread).
 void FotogramaJuego() {
@@ -172,14 +196,9 @@ extern "C" unsigned RexTitleFramesSliding(void) {
   const int64_t ahora = std::chrono::steady_clock::now().time_since_epoch().count();
   const int64_t desde =
       ahora - std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(1)).count();
-  const uint32_t n = g_siguiente.load(std::memory_order_acquire);
-  unsigned cuenta = 0;
-  for (uint32_t k = 1; k <= kAnillo && k <= n; ++k) {
-    if (g_fin_fotograma[(n - k) % kAnillo].load(std::memory_order_relaxed) <= desde)
-      break;  // from the newest to the oldest: the first outside the window ends the count
-    ++cuenta;
-  }
-  return cuenta;
+  // The game's plus LSFG's generated ones: what is seen on the screen (without LSFG, only the game's).
+  return CuentaDesde(g_fin_fotograma, g_siguiente, desde) +
+         CuentaDesde(g_fin_generado, g_siguiente_generado, desde);
 }
 
 namespace banjo::renut_gpu {

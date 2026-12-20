@@ -185,6 +185,11 @@ inline std::atomic<bool> g_renut_game_menu_open{false};
 #endif
 }
 static int BlurFrameCapNow() { return 0; }
+#if defined(NFSMW_MOTOR_BASE)
+namespace nfsmw::contador {
+void FotogramaGenerado();  // nfsmw_motor/compat_app.cpp: Status Monitor's number counts the generated frames too
+}
+#endif
 // nfsmw-nx (2026-12-12, port 742): katamari_keys.cpp's renutFrameLimit reads it in the base; NFSMW has no such limiter.
 inline std::atomic<int> g_renut_lsfg_hold_fps{0};
 #else
@@ -1075,6 +1080,10 @@ void PresentWorker() {
         st.interval_now = interval;
       }
       dkQueuePresentImage(st.present_queue, swap->swapchain, target);
+#if defined(NFSMW_MOTOR_BASE)
+      if (generated)
+        nfsmw::contador::FotogramaGenerado();
+#endif
       // colosia-nx's [lsfg pace] (v169): the images really presented, the interval before each (acquire returns as
       // the display frees an image: the cadence the eye sees), every 10 s.
       static uint64_t last = 0, start = 0;

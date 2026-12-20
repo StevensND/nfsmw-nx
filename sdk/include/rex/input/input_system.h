@@ -45,6 +45,9 @@ class InputSystem : public system::IInputSystem {
   /// Replaces any previous assignment. Call before the guest starts polling.
   void SetDeviceAssignment(std::unique_ptr<DeviceAssignment> assignment);
 
+  /// nfsmw-nx (2026-12-20): the device that last gave this guest user input (kInvalid: none). Under devices_mutex_.
+  DeviceId ActiveDevice(uint32_t user_index) const { return active_devices_.Active(user_index); }
+
   X_RESULT GetCapabilities(uint32_t user_index, uint32_t flags, X_INPUT_CAPABILITIES* out_caps);
   X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state);
   bool IsUserConnected(uint32_t user_index);  // hexic2-nx: a controller now, without a read (xam_guest_signin_on_connect)

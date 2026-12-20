@@ -167,6 +167,8 @@ extern "C" __attribute__((weak)) unsigned RexTitleFramesLastSecond(void);
 extern "C" __attribute__((weak)) unsigned RexTitleFramesSliding(void);
 // nfsmw-nx (2026-12-09): the title's heavy core-3 thread, paused briefly for Status Monitor (weak; 0 when none).
 extern "C" __attribute__((weak)) uint32_t RexSwitchCore3HeavyThread(void);
+// nfsmw-nx (2026-12-20): the title's log line for the heavy thread leaving core 3 to a capture tool, and coming back.
+extern "C" __attribute__((weak)) void RexSwitchStreamChanged(bool left, bool attached);
 namespace {
 // banjo-nx (2026-11-01, the public build; port 230): whether rex_profile.log is written (logging on, or stack
 // sampling).
@@ -1502,19 +1504,47 @@ void OverlayMain(void*) {
    */
   u64 gap_ns = 20000000;
   bool gap_read = false;
+  // nfsmw-nx (2026-12-20): a capture tool attached (Switch Frame Tap streams through a debug handle and works on core 3):
+  // the title's heavy core-3 thread runs on cores 0-2 while it is, and goes back when it lets go. Looked at once a second
+  // (one system call). The title's cvar switch_stream_free_core3: 1 automatic (default), 2 always, 0 never.
+  bool streaming = false;
+  u32 stream_thread = 0;
+  s32 stream_pref = 3;
+  u64 stream_mask = 0x8;
+  int stream_mode = 1;
   for (unsigned pass = 1;; ++pass) {
     __real_svcSleepThread(kPassiveIntervalNs);
     const u64 now = armGetSystemTick();
+    if (gap_read && pass % 10 == 0 && RexSwitchCore3HeavyThread) {
+      u64 attached = 0;
+      if (R_FAILED(svcGetInfo(&attached, InfoType_DebuggerAttached, INVALID_HANDLE, 0))) attached = 0;
+      const bool want = stream_mode == 2 || (stream_mode == 1 && attached != 0);
+      const u32 heavy = RexSwitchCore3HeavyThread();
+      if (want && heavy && heavy != stream_thread) {
+        if (R_SUCCEEDED(svcGetThreadCoreMask(&stream_pref, &stream_mask, heavy)) && (stream_mask & 0x8) &&
+            R_SUCCEEDED(svcSetThreadCoreMask(heavy, -1, 0x7))) {
+          stream_thread = heavy;
+          if (RexSwitchStreamChanged) RexSwitchStreamChanged(true, attached != 0);
+        }
+      } else if (!want && stream_thread) {
+        if (stream_thread == heavy) __real_svcSetThreadCoreMask(heavy, stream_pref, u32(stream_mask));
+        stream_thread = 0;
+        if (RexSwitchStreamChanged) RexSwitchStreamChanged(false, false);
+      }
+      streaming = stream_thread != 0;
+    }
     overlay.Step(now, tick_freq, now - start >= warmup);
     if (pass % 100 == 0) rex::ui::switch_saltynx::DiagReport();  // every 10 s, to rex_stderr.log
     if (!gap_read && now - start >= warmup) {  // the cvars are applied by then
       gap_read = true;
       const std::string value = rex::cvar::GetFlagByName("switch_overlay_core3_gap_ms");
       if (!value.empty()) gap_ns = u64(std::strtol(value.c_str(), nullptr, 10)) * 1000000ULL;
+      const std::string stream = rex::cvar::GetFlagByName("switch_stream_free_core3");
+      if (!stream.empty()) stream_mode = int(std::strtol(stream.c_str(), nullptr, 10));
       std::fprintf(stderr, "[saltynx] core-3 gap for the overlay: %llu ms every 500 ms (the heavy thread on cores 0-2)\n",
                    (unsigned long long)(gap_ns / 1000000ULL));
     }
-    if (gap_read && gap_ns && pass % 5 == 0 && RexSwitchCore3HeavyThread) {
+    if (gap_read && gap_ns && !streaming && pass % 5 == 0 && RexSwitchCore3HeavyThread) {
       const u32 heavy = RexSwitchCore3HeavyThread();
       // -1: no ideal core (the mask it had before it was pinned); then back to the core and mask it had (core 3 alone, or
       // all four with core 3 preferred: nfsmw_nucleo3_mascara), through the real call, which keeps core 3 in a wide mask.
@@ -1591,7 +1621,11 @@ void ProfilerMain(void*) {
   }
   // banjo-nx (2026-11-01, the public build; port 230): rex_profile.log only with logging on (log_level not "off"),
   // or with stack sampling; port 193's copy of the last one only then too.
-  g_write_reports = rex::cvar::GetFlagByName("log_level") != "off" || sample_stacks;
+  // NFSMW (2026-12-20, issue 18): nor at warn and above, what the players have: a report every 10 s is a write to
+  // the SD card in the middle of a race.
+  const std::string report_level = rex::cvar::GetFlagByName("log_level");
+  g_write_reports =
+      report_level == "info" || report_level == "debug" || report_level == "trace" || sample_stacks;
   g_perf_add_on.store(g_write_reports, std::memory_order_relaxed);  // port 459
   // Port 193 (TFU-nx's): the last launch's report kept as rex_profile.prev.log, and the build stamp first.
   if (g_write_reports) {
@@ -2136,7 +2170,22 @@ static bool AsyncPresentQueue(NWindow* nw, s32 slot, const NvMultiFence* fence) 
   return true;
 }
 
-Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
+// nfsmw (2026-12-20, issue 38): deko3d turns any failure of this call into 2359-0001 and drops the cause: it is written
+// here, with the window's state.
+static Result NoteDequeueFailure(const NWindow* nw, Result rc) {
+  if (R_FAILED(rc)) [[unlikely]] {
+    fprintf(stderr,
+            "[window] dequeue refused: 0x%x (%04u-%04u); %ux%u format %u usage 0x%x, slot held %d, configured 0x%lx, "
+            "requested 0x%lx, connected %d\n",
+            rc, 2000 + R_MODULE(rc), R_DESCRIPTION(rc), nw ? nw->width : 0, nw ? nw->height : 0, nw ? nw->format : 0,
+            nw ? nw->usage : 0, nw ? nw->cur_slot : -1, nw ? nw->slots_configured : 0, nw ? nw->slots_requested : 0,
+            nw ? int(nw->is_connected) : 0);
+    fflush(stderr);
+  }
+  return rc;
+}
+
+static Result DequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
   AsyncPresent& a = g_async;
   if (a.state.load(std::memory_order_acquire) <= 0) return __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
   mutexLock(&a.mutex);
@@ -2147,12 +2196,20 @@ Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out
     if (R_SUCCEEDED(rc)) {
       if (out_slot) *out_slot = a.held_slot;
       if (out_fence) *out_fence = a.held_fence;
+      mutexUnlock(&a.mutex);
+      return rc;
     }
-    mutexUnlock(&a.mutex);
-    return rc;
+    // nfsmw (2026-12-20, issue 38): the dequeue made ahead failed, perhaps on a window that has been set up again
+    // since: asked again now, and the caller gets the answer of this call.
+    fprintf(stderr, "[window] the dequeue made ahead failed (0x%x): asked again\n", rc);
+    fflush(stderr);
   }
   mutexUnlock(&a.mutex);
   return __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
+}
+
+Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
+  return NoteDequeueFailure(nw, DequeueBuffer(nw, out_slot, out_fence));
 }
 
 void RexSwitchPerfPresentQuiesce(NWindow* nw) {

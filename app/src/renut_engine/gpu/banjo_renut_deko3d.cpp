@@ -157,6 +157,15 @@ REXCVAR_DEFINE_BOOL(dmc_deko3d_srgb_register_kept, true, "Banjo/Enhancements",
                     "it changes within the command list. The same state. false: at every bind, as before. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 473 (2026-12-01): see DkshReader.
+REXCVAR_DEFINE_BOOL(nfsmw_shaders_en_ram, true, "NFSMW/Rendimiento",
+                    "deko3d renderer (2026-12-20, issue 18 and the 6 s freeze of 2.0.0): the shader cache and the "
+                    "installer's GLSL package are read whole into memory at the start, and the shaders compiled while "
+                    "playing are written by a thread of their own: no drawing thread ever waits for the SD card. "
+                    "false: each shader is read from the card when it is made, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(nfsmw_prueba_sd_parada_ms, 0, "NFSMW/Diagnostico",
+                     "Test only: every write of the shader cache takes this much longer, as a card that stalls")
+    .range(0, 20000);
 REXCVAR_DEFINE_BOOL(renut_dksh_unlocked_reads, true, "Banjo/Enhancements",
                     "deko3d (the idea from VibePorter's Dunwall, its backport 45): a DKSH cache record is read through "
                     "the thread's own read-only handle of the cache file, with the cache's lock held only to find the "
@@ -465,6 +474,16 @@ InstalledPackage &OpenInstalled() {
                   "card reads while the game runs)", path, h.count, p.data.size() >> 20);
       return;
     }
+    // nfsmw_shaders_en_ram: the same raw frames, from memory (3 MB for this game).
+    if (REXCVAR_GET(nfsmw_shaders_en_ram) && length - long(h.dataOffset) <= (64l << 20) &&
+        ReadAt(f, long(h.dataOffset), p.data, size_t(length - h.dataOffset))) {
+      std::fclose(f);
+      p.ok = p.dctx != nullptr;
+      REXLOG_INFO("[deko3d] installed GLSL package {}: {} shaders, {} KB in memory (nfsmw_shaders_en_ram: no card reads "
+                  "while the game runs)", path, h.count, p.data.size() >> 10);
+      return;
+    }
+    std::vector<uint8_t>().swap(p.data);
     p.file = f;
     p.ok = p.dctx != nullptr;
     REXLOG_INFO("[deko3d] installed GLSL package {}: {} shaders, {} MB (raw frames: each shader read from the card when "
@@ -534,8 +553,54 @@ struct DkshCache {
   ZSTD_DCtx *dctx = nullptr;
   std::vector<uint8_t> frame;  // a frame read from the card (the lookup's, under the lock)
   std::string path;
+  // nfsmw_shaders_en_ram: the file as it was at the start (offsets as the file's; never changed after LoadCache, so it
+  // is read with no lock), the records made since (under 'mutex') and those the writer thread has not written yet.
+  // 'file' and 'file_mutex' are then the writer's alone: a card that stalls for seconds stops no other thread.
+  using Record = std::shared_ptr<const std::vector<uint8_t>>;
+  bool in_memory = false;
+  std::vector<uint8_t> image;
+  std::unordered_map<uint64_t, Record> made;
+  std::vector<std::pair<uint64_t, Record>> to_write;
 };
 DkshCache g_cache;
+
+// The test of a stalled card (nfsmw_prueba_sd_parada_ms); called where the card is written.
+void TestCardStall() {
+  if (const int ms = REXCVAR_GET(nfsmw_prueba_sd_parada_ms); ms > 0)
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+// nfsmw_shaders_en_ram: the records made since the last call, to the file (the writer thread, and the exit).
+void WriteMadeRecords(DkshCache &c) {
+  std::lock_guard<std::mutex> file_lock(c.file_mutex);
+  std::vector<std::pair<uint64_t, DkshCache::Record>> batch;
+  {
+    std::lock_guard<std::mutex> lock(c.mutex);  // (no other thread takes 'file_mutex' in this mode but this function)
+    if (c.read_only || !c.file)
+      c.to_write.clear();
+    batch.swap(c.to_write);
+  }
+  if (batch.empty())
+    return;
+  std::vector<uint8_t> bytes;
+  for (const auto &[key, dksh] : batch) {
+    const uint32_t size = uint32_t(dksh->size());
+    const size_t at = bytes.size();
+    bytes.resize(at + 12 + dksh->size());
+    std::memcpy(bytes.data() + at, &key, sizeof(key));
+    std::memcpy(bytes.data() + at + 8, &size, sizeof(size));
+    std::memcpy(bytes.data() + at + 12, dksh->data(), dksh->size());
+  }
+  TestCardStall();
+  if (std::fseek(c.file, c.end, SEEK_SET) == 0 && std::fwrite(bytes.data(), 1, bytes.size(), c.file) == bytes.size() &&
+      std::fflush(c.file) == 0) {
+    c.end += long(bytes.size());
+    return;
+  }
+  REXLOG_WARN("[deko3d] DKSH cache {}: {} records could not be written; no more are", c.path, batch.size());
+  std::lock_guard<std::mutex> lock(c.mutex);
+  c.read_only = true;
+}
 
 // Port 473 (2026-12-01; the idea from VibePorter's Dunwall, docs/lazarus-backports.md item 45, measured on the console:
 // Dishonored's render thread and pipeline workers spent 5 s of every 10 waiting on this lock): a record was read with
@@ -612,10 +677,86 @@ void SyncDkshCacheFile(DkshCache &c) {
 void DkshCacheSyncMain(DkshCache *c) {
   ::banjo::renut_gpu::OnBackgroundThreadStart("DKSH cache sync");
   for (;;) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    if (c->dirty.exchange(false, std::memory_order_acq_rel))
+    // In memory mode (nfsmw_shaders_en_ram) every 5 s: fewer writes to the card while a race streams from it.
+    std::this_thread::sleep_for(std::chrono::seconds(c->in_memory ? 5 : 1));
+    if (c->dirty.exchange(false, std::memory_order_acq_rel)) {
+      if (c->in_memory)
+        WriteMadeRecords(*c);
       SyncDkshCacheFile(*c);
+    }
   }
+}
+
+// The thread that writes or syncs the cache, started by the first store.
+void StartDkshCacheSync(DkshCache &c) {
+  c.dirty.store(true, std::memory_order_release);
+  if (!c.sync_started.exchange(true, std::memory_order_acq_rel))
+    // Port 537 (pgr3-nx, 2026-12-03, con94: the game closed at its first stored compile): not detached. This libnx
+    // has no pthread_detach, so std::thread::detach threw std::system_error ("Function not implemented")
+    // and std::terminate ended the game. The thread runs for the process's life (as StartLongLivedThread's
+    // fallback in banjo_renut_tuning.cpp: its std::thread is never joined nor destroyed).
+    new std::thread(DkshCacheSyncMain, &c);
+}
+
+// nfsmw_shaders_en_ram: a record from memory; the lock only finds it. False: not in the cache, or it did not unpack
+// (dropped: the caller compiles it again).
+bool LookupInMemory(DkshCache &c, uint64_t key, std::vector<uint8_t> &dksh) {
+  DkshCache::Record made;
+  const uint8_t *data = nullptr;
+  size_t size = 0;
+  {
+    std::lock_guard<std::mutex> lock(c.mutex);
+    if (auto m = c.made.find(key); m != c.made.end()) {
+      made = m->second;
+      data = made->data();
+      size = made->size();
+    } else if (auto it = c.index.find(key); it != c.index.end() && it->second.first >= 0 &&
+                                            size_t(it->second.first) + it->second.second <= c.image.size()) {
+      data = c.image.data() + it->second.first;
+      size = it->second.second;
+    } else {
+      c.misses++;
+      return false;
+    }
+  }
+  uint32_t magic = 0;
+  if (size >= sizeof(magic))
+    std::memcpy(&magic, data, sizeof(magic));
+  uint64_t unpack_ns = 0;
+  bool ok = magic == kDkshMagic;
+  const bool packed = magic == kZstdMagic;
+  if (ok) {
+    dksh.assign(data, data + size);
+  } else if (packed && c.dict) {
+    const auto t0 = std::chrono::steady_clock::now();
+    DkshReader &r = t_dksh_reader;
+    if (!r.dctx)
+      r.dctx = ZSTD_createDCtx();
+    const unsigned long long n = ZSTD_getFrameContentSize(data, size);
+    if (r.dctx && n != ZSTD_CONTENTSIZE_UNKNOWN && n != ZSTD_CONTENTSIZE_ERROR && n >= 64 && n <= (16u << 20)) {
+      dksh.resize(size_t(n));
+      const size_t got = ZSTD_decompress_usingDDict(r.dctx, dksh.data(), dksh.size(), data, size, c.dict);
+      ok = !ZSTD_isError(got) && got == n && (std::memcpy(&magic, dksh.data(), sizeof(magic)), magic == kDkshMagic);
+    }
+    unpack_ns = uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+  }
+  std::lock_guard<std::mutex> lock(c.mutex);
+  if (!ok) {
+    REXLOG_WARN("[deko3d] DKSH cache {}: record {:016X} is not sound; compiled again", c.path, key);
+    c.misses++;
+    c.index.erase(key);
+    c.made.erase(key);
+    dksh.clear();
+    return false;
+  }
+  c.hits++;
+  if (packed) {
+    c.unpacked++;
+    c.unpacked_bytes += dksh.size();
+    c.unpack_ns += unpack_ns;
+  }
+  return true;
 }
 
 // The record at 'offset' (dksh holds its size) through this thread's handle; false: read it under the lock instead.
@@ -879,6 +1020,18 @@ void LoadCache() {
       c.end = sizeof(head);
     }
   }
+  // nfsmw_shaders_en_ram (about 8 MB for this game; a cache past 64 MB is another game's or broken: read as before).
+  if (c.file && REXCVAR_GET(nfsmw_shaders_en_ram) && c.end > 0 && c.end <= (64l << 20)) {
+    c.image.resize(size_t(c.end));
+    c.in_memory = std::fseek(c.file, 0, SEEK_SET) == 0 &&
+                  std::fread(c.image.data(), 1, c.image.size(), c.file) == c.image.size();
+    if (!c.in_memory)
+      std::vector<uint8_t>().swap(c.image);
+    REXLOG_INFO("[deko3d] DKSH cache {}: {}", c.path,
+                c.in_memory ? fmt::format("{} KB in memory: no thread waits for the card while the game runs",
+                                          c.image.size() >> 10)
+                            : std::string("could not be read whole; each shader is read from the card"));
+  }
   REXLOG_INFO("[deko3d] DKSH cache {}: {} variants{}{}", c.path, c.index.size(), c.file ? "" : " (cannot write it)",
               c.dict ? fmt::format(" (version 2: a {}-byte dictionary; its frames are unpacked as they are read)",
                                    c.records_at - 28)
@@ -1014,10 +1167,13 @@ static std::string UnpackGlsl(uint64_t hash, uint32_t &stage, bool &in_memory) {
     in_memory = true;
   } else if (installed) {
     std::lock_guard<std::mutex> lock(f.mutex);
-    std::vector<uint8_t> frame(e->compressedSize);
-    const bool read = std::fseek(f.file, long(f.data_offset + e->offset), SEEK_SET) == 0 &&
+    const bool memory = !f.data.empty();  // nfsmw_shaders_en_ram (entries checked against the length at the open)
+    std::vector<uint8_t> frame(memory ? 0 : e->compressedSize);
+    const bool read = memory || std::fseek(f.file, long(f.data_offset + e->offset), SEEK_SET) == 0 &&
                       std::fread(frame.data(), 1, frame.size(), f.file) == frame.size();
-    const size_t n = read ? ZSTD_decompressDCtx(f.dctx, text.data(), e->size, frame.data(), frame.size()) : 0;
+    const size_t n = read ? ZSTD_decompressDCtx(f.dctx, text.data(), e->size,
+                                                memory ? f.data.data() + e->offset : frame.data(), e->compressedSize)
+                          : 0;
     if (!read || ZSTD_isError(n) || n != e->size) {
       REXLOG_ERROR("[deko3d] shader {:016X}: the installed GLSL did not read ({})", hash,
                    !read ? "card" : ZSTD_isError(n) ? ZSTD_getErrorName(n) : "short");
@@ -1139,6 +1295,8 @@ bool Deko3DProgressLine(const char *message) {
       "device: creating", "image heap:", "buffer arena:", "device ready:", "memory block:", "blocks:", "uam thread:",
       "uam: compile", "uam: run-time variant", "uam background thread:", "uam queue:", "shader code: block",
       "trace ", "self-test", "swapchain:", "present ", "nvservices: a GPU submission",
+      // 2026-12-20 (issue 18): said by the render thread while a race streams (new memory), and the compiles' names
+      "GPU region: grown", "uam: background", "uam: blocking", "uam: BLOCKING", "boost mode",
   };
   for (const char *prefix : kProgress)
     if (std::strncmp(message, prefix, std::strlen(prefix)) == 0)
@@ -1241,6 +1399,8 @@ void InstallShaderCache() {
   plume::SetDeko3DShaderCache(
       [](uint64_t key, std::vector<uint8_t> &dksh) {
         DkshCache &c = g_cache;
+        if (c.in_memory)
+          return LookupInMemory(c, key, dksh);
         if (DkshUnlockedReadsOn()) {  // port 473: the lock only to find the record
           long offset = 0;
           {
@@ -1319,6 +1479,20 @@ void InstallShaderCache() {
       },
       [](uint64_t key, const std::vector<uint8_t> &dksh) {
         DkshCache &c = g_cache;
+        if (c.in_memory) {
+          {
+            std::lock_guard<std::mutex> lock(c.mutex);
+            if (!c.file || c.read_only || c.index.count(key) || dksh.size() < 64)
+              return;
+            auto record = std::make_shared<const std::vector<uint8_t>>(dksh);
+            c.made.emplace(key, record);
+            c.index[key] = {-1, uint32_t(dksh.size())};  // found in 'made'
+            c.to_write.emplace_back(key, std::move(record));
+            c.added++;
+          }
+          StartDkshCacheSync(c);
+          return;
+        }
         if (DkshStoreUnlockedOn()) {  // port 525 (lp3-nx): the index lock free while the record is written
           {
             std::lock_guard<std::mutex> lock(c.mutex);
@@ -1335,6 +1509,7 @@ void InstallShaderCache() {
           {
             std::lock_guard<std::mutex> file_lock(c.file_mutex);
             at = c.end;
+            TestCardStall();
             written = std::fseek(c.file, at, SEEK_SET) == 0 &&
                       std::fwrite(record.data(), 1, record.size(), c.file) == record.size() && std::fflush(c.file) == 0;
             if (written)
@@ -1352,13 +1527,7 @@ void InstallShaderCache() {
             }
           }
           if (written) {
-            c.dirty.store(true, std::memory_order_release);
-            if (!c.sync_started.exchange(true, std::memory_order_acq_rel))
-              // Port 537 (pgr3-nx, 2026-12-03, con94: the game closed at its first stored compile): not detached. This libnx
-              // has no pthread_detach, so std::thread::detach threw std::system_error ("Function not implemented")
-              // and std::terminate ended the game. The thread runs for the process's life (as StartLongLivedThread's
-              // fallback in banjo_renut_tuning.cpp: its std::thread is never joined nor destroyed).
-              new std::thread(DkshCacheSyncMain, &c);
+            StartDkshCacheSync(c);
           }
           return;
         }
@@ -1612,6 +1781,8 @@ bool BoolSpecMask(uint64_t hash, uint32_t mask[8]) {
 }
 
 void SaveShaderCache() {
+  if (g_cache.in_memory)
+    WriteMadeRecords(g_cache);
   std::lock_guard<std::mutex> lock(g_cache.mutex);
   std::lock_guard<std::mutex> file_lock(g_cache.file_mutex);  // port 525 (the order of the lookups')
   if (g_cache.file) {

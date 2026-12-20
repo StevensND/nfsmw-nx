@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <string>
 
 #include <fmt/format.h>
@@ -78,11 +79,15 @@ struct Objeto {
 Objeto g_objetos[kObjetos];
 std::atomic<int64_t> g_siguiente_ms{0};
 std::atomic<uint64_t> g_subidas{0};  // the player's outputs raised to the floor (last 10 s)
+std::atomic<uint64_t> g_en_pausa{0};  // times the floor did nothing because the game was paused (last 10 s)
 int8_t g_activa = -1;
 
 constexpr uint32_t kOffEstado = 0x14;      // SndBase::m_pStateBase
 constexpr uint32_t kOffTipoEstado = 0x14;  // CSTATE_Base::m_eStateType
 constexpr uint32_t kEstadoJugador = 2;     // eMM_PLAYERCAR
+// g_ActiveCtlStates, one bit per sound state (eSNDCTLSTATE); SetSoundControlState, sub_821BCA38, writes it.
+constexpr uint32_t kEstadosSonido = 0x82A2C034;
+constexpr uint32_t kEnPausa = 1u << 1;  // SNDSTATE_PAUSE
 
 uint32_t Leer32(const uint8_t* base, uint32_t direccion) {
   uint32_t v = 0;
@@ -126,9 +131,10 @@ void Informe() {
                          o.maximo.exchange(0, std::memory_order_relaxed), n);
   }
   NFSMW_INFORME_DIFERIDO("[motor mezcla] ultimos 10 s, nDMixOut por objeto (min/media/max de 32767 x llamadas; h "
-                         "hibrido, c clasico, J el jugador):{}; suelo del jugador {}, {} salidas subidas",
+                         "hibrido, c clasico, J el jugador):{}; suelo del jugador {}, {} salidas subidas, {} en pausa sin subir",
                          texto.empty() ? std::string(" ninguno") : texto, REXCVAR_GET(nfsmw_audio_motor_suelo),
-                         g_subidas.exchange(0, std::memory_order_relaxed));
+                         g_subidas.exchange(0, std::memory_order_relaxed),
+                         g_en_pausa.exchange(0, std::memory_order_relaxed));
 }
 
 }  // namespace
@@ -178,10 +184,32 @@ void Medir(uint8_t* base, uint32_t objeto, uint32_t tipo) {
  * simulation: the rpm of the engine's controller ([[object+64]+184]) stay exactly the same. With 3 updates in a row
  * without a change, or in a cutscene ([0x82C5E750] != 0), there is no floor: the game rules. The same can happen at
  * a real standstill at idle, and then the game rules too.
+ *
+ * In split screen there are two engines: the pause is read from the game (kEstadosSonido) and the previous rpm are kept
+ * for each engine. With one variable for both, the rpm of one car were compared with the other's and never matched.
  */
 namespace {
-uint32_t g_rpm_previa = 0;
-int g_rpm_iguales = 0;
+struct Rpm {
+  uint32_t controlador = 0;
+  uint32_t previa = 0;
+  int iguales = 0;
+};
+Rpm g_rpm[4];  // the engines of both players; with more, the oldest slot is used again
+int g_rpm_siguiente = 0;
+
+// How many updates in a row this engine has had the same rpm.
+int RpmIguales(uint32_t controlador, uint32_t rpm) {
+  for (Rpm& r : g_rpm) {
+    if (r.controlador != controlador)
+      continue;
+    r.iguales = rpm == r.previa ? r.iguales + 1 : 0;
+    r.previa = rpm;
+    return r.iguales;
+  }
+  g_rpm[g_rpm_siguiente] = {controlador, rpm, 0};
+  g_rpm_siguiente = (g_rpm_siguiente + 1) % int(std::size(g_rpm));
+  return 0;
+}
 }  // namespace
 
 void Suelo(uint8_t* base, uint32_t objeto) {
@@ -191,10 +219,12 @@ void Suelo(uint8_t* base, uint32_t objeto) {
   const uint32_t ctl = Leer32(base, objeto + 64);
   if (ctl == 0 || ctl >= 0xE0000000u)
     return;
-  const uint32_t rpm = Leer32(base, ctl + 184);
-  g_rpm_iguales = rpm == g_rpm_previa ? g_rpm_iguales + 1 : 0;
-  g_rpm_previa = rpm;
-  if (g_rpm_iguales >= 3 || Leer32(base, 0x82C5E750u) != 0)
+  const int iguales = RpmIguales(ctl, Leer32(base, ctl + 184));
+  if (Leer32(base, kEstadosSonido) & kEnPausa) {
+    g_en_pausa.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (iguales >= 3 || Leer32(base, 0x82C5E750u) != 0)
     return;
   const uint32_t salidas = Leer32(base, objeto + 16);
   if (salidas == 0 || salidas >= 0xE0000000u)
