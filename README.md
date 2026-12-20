@@ -167,6 +167,8 @@ For this port:
 - In Horizon OC, set the clocks with **Edit App Profile** while the game is running. The App ID is the one of the game
   you hold **R** on to launch it, or your forwarder's.
 - Status Monitor shows the port's frame rate and resolution if SaltyNX is installed ([how it works](docs/console-overlays.md)).
+- [Switch Frame Tap](https://github.com/TomasUribe/switch-frame-tap) can show the game on a computer, with sound
+  ([what a port has to do for it](docs/switch-frame-tap.md)).
 
 ## How it works
 

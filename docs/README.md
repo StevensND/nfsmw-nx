@@ -34,6 +34,7 @@ This is the path the game follows, from the Xbox 360 disc to the Switch screen:
 | Make a port faster | [measuring.md](measuring.md) first, then [performance-history.md](performance-history.md) |
 | Support another edition or language of the game | [editions.md](editions.md) |
 | Make SaltyNX (FPS, resolution, ReverseNX-RT) work with your homebrew program | [console-overlays.md](console-overlays.md) |
+| Make your port work with Switch Frame Tap (the game on a computer) | [switch-frame-tap.md](switch-frame-tap.md) |
 
 ## All documents
 
@@ -46,6 +47,7 @@ This is the path the game follows, from the Xbox 360 disc to the Switch screen:
 | [platform-notes.md](platform-notes.md) | Things about the Switch system that cost a lot of time to find out |
 | [audio-and-video.md](audio-and-video.md) | The game's audio and cutscenes on the Switch |
 | [console-overlays.md](console-overlays.md) | How to make SaltyNX work with a homebrew program: FPS and resolution in the console overlays, and ReverseNX-RT |
+| [switch-frame-tap.md](switch-frame-tap.md) | What a port has to do so Switch Frame Tap can show it on a computer |
 | [editions.md](editions.md) | How every edition and language of the game is supported |
 | [measuring.md](measuring.md) | How to measure performance on the console without being misled |
 | [performance-history.md](performance-history.md) | How the frame rate went from a few FPS to about 30, step by step |
