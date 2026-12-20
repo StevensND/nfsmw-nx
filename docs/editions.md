@@ -26,6 +26,17 @@ The editions are separate compilations of almost the same source code. Compared 
    (*transplants*). The generator translates those functions too, at free addresses, and a hook in the Spanish function
    calls the one of the running edition.
 
+## Choosing another language
+
+Most discs hold the texts of several languages (`LANGUAGES\<NAME>.BIN`, inside the `ZZDATA` files), and the executable
+picks one. The menu's **Language** setting changes it, for English, French, German, Italian and Spanish, when
+`NFS/ZDIR.BIN`, the index of those files, lists its texts. With **System**, the game stays in the disc's language. The
+voices are always the disc's, and so are the movies when the disc has none in the chosen language.
+
+`nfsmw_idioma` in `nfsmw.toml` forces a language by its number, without that check.
+
+## Fan translations
+
 A fan translation that changes the game's *code* loses that change, because the NRO does not run the code of
 `default.xex`. The Polish one changes a single branch, which shows the subtitles, and the port does it by itself.
 
