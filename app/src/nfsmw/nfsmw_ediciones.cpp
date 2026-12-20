@@ -20,10 +20,16 @@
 //  - the code patches of fan translations, which the NRO does not run: the Polish one's (subtitles always) has its hook;
 //    any other is reported in the log by the code's fingerprint (kCodigos).
 // nfsmw_idioma forces a language (if the disc's data have it).
+// The menu's Language row (the key `language`) also sets the game's (ElegirIdioma): the PAL discs carry the texts of
+// several languages and the executable picks one. "System" is the disc's.
 
 #include <rex/cvar.h>
+#include <rex/filesystem/entry.h>
+#include <rex/filesystem/file.h>
+#include <rex/filesystem/vfs.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
+#include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/system/util/xex2_info.h>
 #include <rex/system/xex_module.h>
@@ -49,6 +55,7 @@ REXCVAR_DEFINE_INT32(nfsmw_idioma, -1, "NFSMW",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REX_EXTERN(__imp__sub_822BCBD0);
+REX_EXTERN(__imp__sub_82282E98);
 REX_EXTERN(__imp__sub_823AF018);
 REX_EXTERN(__imp__sub_823AF0F8);
 REX_EXTERN(__imp__sub_822874E0);
@@ -132,6 +139,8 @@ constexpr IdiomaAsiatico kIdiomasAsiaticos[] = {
 };
 
 std::atomic<int> g_idioma{-1};  // -1: not decided (the code's, 4)
+std::atomic<int> g_elegido{-1};        // the menu's Language row, if the disc has it; -1 = the disc's
+std::atomic<bool> g_videos_disco{false};  // the disc has no movies in the chosen one: its own are used
 std::atomic<bool> g_iso{false};
 std::atomic<bool> g_subtitulos_siempre{false};
 // 1 + the recipe's position in kRecetas: it chooses the edition's transplanted code (nfsmw_trasplantes.inc). 0 = the
@@ -316,6 +325,65 @@ std::vector<uint8_t> CabeceraEspanola(const rex::xex2_header* h, uint32_t tls_ed
   return c;
 }
 
+// The index of ZZDATA (NFS\\ZDIR.BIN): little-endian records of 24 bytes (name hash, file, sector in it, sector
+// overall, bytes, checksum). The hash is the game's bStringHash of the upper-case name.
+bool DiscoTraeTextos(const char* idioma) {
+  using rex::X_STATUS;
+  auto* fs = rex::system::kernel_state()->file_system();
+  auto* entrada = fs ? fs->ResolvePath("game:\\NFS\\ZDIR.BIN") : nullptr;
+  if (!entrada || entrada->size() < 24 || entrada->size() > (4u << 20)) return false;
+  rex::filesystem::File* archivo = nullptr;
+  if (entrada->Open(rex::filesystem::FileAccess::kGenericRead, &archivo) != X_STATUS_SUCCESS || !archivo) return false;
+  std::vector<uint8_t> indice(entrada->size());
+  size_t leidos = 0;
+  const bool ok = archivo->ReadSync(std::span<uint8_t>(indice), 0, &leidos) == X_STATUS_SUCCESS;
+  archivo->Destroy();
+  if (!ok) return false;
+  uint32_t huella = 0xFFFFFFFFu;
+  for (const char c : std::string("LANGUAGES\\") + idioma + ".BIN") huella = huella * 33 + uint8_t(c);
+  for (size_t i = 0; i + 24 <= leidos; i += 24) {
+    uint32_t h, bytes;
+    std::memcpy(&h, indice.data() + i, 4);
+    std::memcpy(&bytes, indice.data() + i + 16, 4);
+    if (h == huella) return bytes > 0x8000;
+  }
+  return false;
+}
+
+bool DiscoTraeVideos(const char* idioma) {
+  auto* fs = rex::system::kernel_state()->file_system();
+  for (const char* final_nombre : {"_pal.wmv", "_ntsc.wmv"}) {
+    if (fs && fs->ResolvePath(std::string("game:\\Movies\\storyfmv_rap30_") + idioma + final_nombre)) return true;
+  }
+  return false;
+}
+
+// The menu's Language row, for the game. Only the five with an edition of their own in the European table: the others
+// (Polish and Russian are fan translations in another language's place; Korean, Chinese and Japanese need the fonts of
+// their disc) leave the disc's. So does a language whose texts the disc does not have.
+void ElegirIdioma() {
+  static constexpr struct {
+    const char *clave, *archivo, *video;
+  } kElegibles[] = {{"English", "ENGLISH", "english"}, {"French", "FRENCH", "french"}, {"German", "GERMAN", "german"},
+                    {"Italian", "ITALIAN", "italian"}, {"Spanish", "SPANISH", "spanish"}};
+  if (REXCVAR_GET(nfsmw_idioma) >= 0) return;  // the key in the file wins
+  const std::string pedido = rex::cvar::GetFlagByName("language");
+  for (int n = 0; n < int(std::size(kElegibles)); ++n) {
+    if (pedido != kElegibles[n].clave) continue;
+    if (n == g_idioma.load()) return;
+    if (!DiscoTraeTextos(kElegibles[n].archivo)) {
+      REXLOG_INFO("[ediciones] idioma del menu {}: el disco no trae sus textos; sigue el del disco ({})", pedido,
+                  g_idioma.load());
+      return;
+    }
+    g_videos_disco = !DiscoTraeVideos(kElegibles[n].video);
+    g_elegido = n;
+    REXLOG_INFO("[ediciones] idioma del menu {}: el juego usa el {} (el del disco es el {}); videos {}", pedido, n,
+                g_idioma.load(), g_videos_disco.load() ? "del disco" : "en ese idioma");
+    return;
+  }
+}
+
 bool Convertir(rex::runtime::XexModule* m) {
   static bool hecho = false;
   if (hecho || !m || !m->xex_header() || !m->base_address()) return false;
@@ -332,6 +400,7 @@ bool Convertir(rex::runtime::XexModule* m) {
     g_edicion = g_idioma == 4 ? "PAL espanol" : g_idioma == 1 ? "PAL frances" : g_idioma == 2 ? "PAL aleman"
                 : g_idioma == 3 ? "PAL italiano" : "PAL (disposicion del espanol)";
     REXLOG_INFO("[ediciones] {} (huella {:016X}): sin recolocar; idioma {}", g_edicion, h, g_idioma.load());
+    ElegirIdioma();
     return false;
   }
   const Receta* r = nullptr;
@@ -382,12 +451,15 @@ bool Convertir(rex::runtime::XexModule* m) {
               r->nombre, h, r->n_copias, r->n_puntos, r->n_absolutas, idioma,
               r->iso_idioma ? fmt::format(", codigos ISO {}/{}", r->iso_idioma, r->iso_pais) : std::string(),
               subtitulos ? ", subtitulos siempre (parche de la traduccion polaca)" : "");
+  ElegirIdioma();
   return true;
 }
 
 int Idioma() {
   static const int forzado = REXCVAR_GET(nfsmw_idioma);
   if (forzado >= 0) return forzado;
+  const int elegido = g_elegido.load(std::memory_order_relaxed);
+  if (elegido >= 0) return elegido;
   return g_idioma.load(std::memory_order_relaxed);
 }
 
@@ -442,6 +514,15 @@ REX_HOOK_RAW(sub_822BCBD0) {
     if (idioma >= 0) ctx.r3.s64 = idioma;
   }
   __imp__sub_822BCBD0(ctx, base);
+}
+
+// A movie's name, "%sMOVIES\\%s_<language>_pal.wmv" (r3 destination, r5 name, r6 language). With a language chosen in
+// the menu that the disc has no movies for, the disc's: otherwise they are not found and the game skips them.
+REX_HOOK_RAW(sub_82282E98) {
+  if (nfsmw::ediciones::g_videos_disco.load(std::memory_order_relaxed)) {
+    ctx.r6.s64 = nfsmw::ediciones::g_idioma.load(std::memory_order_relaxed);
+  }
+  __imp__sub_82282E98(ctx, base);
 }
 
 // The default language (li r3,4; blr).

@@ -2,7 +2,7 @@
 // the base act on keys this port does not use:
 //  - the FPS limit: frame_cap belongs to Katamari's limiter; here it is nfsmw_limite_fps, read at the start;
 //  - vibration: the controllers vibrate with input_rumble AND input_vibracion, and the second is the one off by default;
-//  - the language: the game's is set by the disc; the key `language` only changes this menu's;
+//  - the language: its help (the key `language` changes this menu and the game's texts, nfsmw_ediciones.cpp);
 //  - frame generation: 25 x2 and 20 x2 need that limiter; 30 x2 is left.
 #include "nfsmw_menu_base.h"
 
@@ -34,18 +34,18 @@ using Fila = blur::GameMenuDialog::Setting;
 
 // The order of the columns of game_menu_text.h.
 const char* const kAyudaIdioma[blur::kMenuLanguages] = {
-    "The language of this menu. The game's own language is your disc's. Applies at the next start.",
-    "La langue de ce menu. Celle du jeu est celle de votre disque. Appliqué au prochain démarrage.",
-    "Die Sprache dieses Menüs. Die Sprache des Spiels ist die deiner Disc. Gilt ab dem nächsten Start.",
-    "La lingua di questo menu. Quella del gioco è quella del tuo disco. Si applica al prossimo avvio.",
-    "El idioma de este menú. El del juego es el de tu disco. Se aplica al volver a abrir el juego.",
-    "Język tego menu. Język gry zależy od twojej płyty. Działa od następnego uruchomienia.",
-    "Язык этого меню. Язык игры зависит от вашего диска. Применяется при следующем запуске.",
-    "O idioma deste menu. O do jogo é o do seu disco. Aplica-se no próximo arranque.",
-    "このメニューの言語です。ゲームの言語はディスクで決まります。次回起動時に反映されます。",
-    "이 메뉴의 언어입니다. 게임 언어는 디스크에 따라 정해집니다. 다음 실행부터 적용됩니다.",
-    "此菜单的语言。游戏语言由光盘决定。下次启动时生效。",
-    "此選單的語言。遊戲語言由光碟決定。下次啟動時生效。",
+    "The language of this menu and of the game's texts. System: the console's for the menu, your disc's for the game. If your disc does not have a language, the game stays in the disc's. Applies at the next start.",
+    "La langue de ce menu et des textes du jeu. Système : celle de la console pour le menu, celle de votre disque pour le jeu. Si votre disque n'a pas une langue, le jeu reste dans celle du disque. Appliqué au prochain démarrage.",
+    "Die Sprache dieses Menüs und der Spieltexte. System: im Menü die der Konsole, im Spiel die deiner Disc. Fehlt eine Sprache auf deiner Disc, bleibt das Spiel in der Sprache der Disc. Gilt ab dem nächsten Start.",
+    "La lingua di questo menu e dei testi del gioco. Sistema: quella della console per il menu, quella del tuo disco per il gioco. Se il disco non ha una lingua, il gioco resta in quella del disco. Si applica al prossimo avvio.",
+    "El idioma de este menú y de los textos del juego. Sistema: el de la consola para el menú y el de tu disco para el juego. Si tu disco no trae un idioma, el juego sigue en el del disco. Se aplica al volver a abrir el juego.",
+    "Język tego menu i tekstów gry. System: w menu język konsoli, w grze język twojej płyty. Jeśli płyta nie ma danego języka, gra pozostaje w języku płyty. Działa od następnego uruchomienia.",
+    "Язык этого меню и текстов игры. «Система»: в меню — язык консоли, в игре — язык вашего диска. Если на диске нет нужного языка, игра остаётся на языке диска. Применяется при следующем запуске.",
+    "O idioma deste menu e dos textos do jogo. Sistema: o do console para o menu e o do seu disco para o jogo. Se o disco não tiver um idioma, o jogo continua no do disco. Aplica-se no próximo arranque.",
+    "このメニューとゲーム内テキストの言語です。「システム」では、メニューは本体の言語、ゲームはディスクの言語になります。ディスクにない言語を選ぶと、ゲームはディスクの言語のままです。次回起動時に反映されます。",
+    "이 메뉴와 게임 텍스트의 언어입니다. '시스템'은 메뉴에는 본체 언어를, 게임에는 디스크 언어를 사용합니다. 디스크에 없는 언어를 고르면 게임은 디스크 언어로 유지됩니다. 다음 실행부터 적용됩니다.",
+    "此菜单和游戏文字的语言。“系统”：菜单使用主机语言，游戏使用光盘语言。如果光盘没有所选语言，游戏仍使用光盘语言。下次启动时生效。",
+    "此選單和遊戲文字的語言。「系統」：選單使用主機語言，遊戲使用光碟語言。如果光碟沒有所選語言，遊戲仍使用光碟語言。下次啟動時生效。",
 };
 const char* const kAyudaLimite[blur::kMenuLanguages] = {
     "The game's frame rate limit. Applies at the next start.",

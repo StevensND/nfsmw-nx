@@ -29,7 +29,8 @@ with no overclock.
 - **USA** (NTSC-U), **Japan** (NTSC-J), **Korea** (NTSC-K) and **Asia** (Traditional Chinese)
 - **Fan translations**: Brazilian Portuguese (on the Spanish disc), Russian and Polish (on the English one)
 
-The game's language is the one of your disc.
+The game starts in the language of your disc. If the disc has the texts of other languages, the **Language** setting of
+the menu (L + R + Right) changes it: English, French, German, Italian or Spanish.
 
 ## How to install
 
