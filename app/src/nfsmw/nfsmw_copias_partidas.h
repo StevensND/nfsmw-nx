@@ -1,6 +1,7 @@
 //nfsmw - backups of the saves, by hand, from the menu's Saves tab.
 //
 //   saves/backups/<profile folder>/<date_time>/          a copy: what was in saves/<profile folder>
+//   saves/backups/<profile>/<date_time>.achievements.toml  the achievements there were then (a restore adds them)
 //   saves/backups/restore.txt                            a pending restore (applied at the start)
 //
 // Nothing is automatic: the player makes the copy, chooses to restore it (when the game is opened again, with the state

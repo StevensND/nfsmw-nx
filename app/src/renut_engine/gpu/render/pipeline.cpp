@@ -1163,7 +1163,7 @@ struct PipelineList {
   std::FILE *out = nullptr;  // the writer's
   std::atomic<bool> failed{false};
   std::unordered_set<uint64_t> listed;  // key hashes in the file (render thread; the load at the start)
-  static constexpr auto kListSync = std::chrono::seconds(1);
+  static constexpr auto kListSync = std::chrono::seconds(5);  // 1 s before 2026-12-20: fewer writes in a race
   std::mutex pending_mutex;
   std::vector<char> pending;  // records (size word, then the record) not yet written, in order
   bool writer_started = false;  // render thread

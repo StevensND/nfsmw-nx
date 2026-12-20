@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 
+extern "C" void RexSwitchPerfPresentQuiesce(NWindow* nw);  // sdk/src/ui/switch_perf.cpp
+
 namespace nfsmw::deko {
 namespace {
 
@@ -169,7 +171,19 @@ DkSwapchain Dispositivo::CrearCadena(NWindow* ventana, const DkImage* const imag
 void Dispositivo::DestruirCadena(DkSwapchain cadena) {
   if (cadena) {
     std::lock_guard<std::mutex> cerrojo(creaciones_);
+    // Issue 38 and Switch Frame Tap: the thread that presents ahead (banjo_async_present) may still be between giving the
+    // notice's last image and asking for the next one. If the window lets its images go before that, the request fails
+    // (2345-0021) and the game's first image gets the stored error, which closes it with 2359-0001. That thread finishes
+    // first and gives back the image it took ahead, as in Deko3DSwapChain::destroy.
+    RexSwitchPerfPresentQuiesce(nwindowGetDefault());
     dkSwapchainDestroy(cadena);
+    // Issue 38: libnx's nwindowReleaseBuffers leaves the window's format at 0 and not at ~0 ("not set", as nwindowCreate
+    // does), so the next swapchain (the game's, after the start notice) would register its images with format 0 instead
+    // of its own. With firmware 23.0.1 the console refuses that second swapchain's first dequeue (2359-0001).
+    NWindow* const ventana = nwindowGetDefault();
+    if (nwindowIsValid(ventana) && !ventana->slots_configured && ventana->format == 0) {
+      ventana->format = ~0U;
+    }
   }
 }
 

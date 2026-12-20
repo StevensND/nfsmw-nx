@@ -3023,6 +3023,13 @@ namespace plume {
             format = DkImageFormat_RGBA8_Unorm;
         const uint32_t count = std::max<uint32_t>(desc.textureCount, 2);
         std::vector<const DkImage *> images;
+        // nfsmw-nx (2026-12-20, Switch Frame Tap): every image in one memory block of exactly their size, with nothing
+        // mapped for the GPU beside it (makeIsolatedBlock). With a block for each image, in the region next to the other
+        // render targets, a capture tool that looks for the display's buffers in the process's memory has dozens of
+        // candidates of the same size and shows another one (or black). The last image is not padded: the block ends
+        // where it ends. None made: a block for each image, as before.
+        DkMemBlock shared = nullptr;
+        uint32_t sharedStep = 0;
         for (uint32_t i = 0; i < count; i++) {
             auto t = std::make_unique<Deko3DTexture>(device);
             t->desc = RenderTextureDesc::ColorTarget(w, h, desc.format);
@@ -3040,7 +3047,14 @@ namespace plume {
             dkImageLayoutInitialize(&t->layout, &m);
             const uint32_t size = uint32_t(dkImageLayoutGetSize(&t->layout));
             const uint32_t align = dkImageLayoutGetAlignment(&t->layout);
-            DkMemBlock block = device->makeBlock(alignUp(size, std::max<uint32_t>(align, DK_MEMBLOCK_ALIGNMENT)), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain image");
+            if (i == 0) {
+                sharedStep = alignUp(size, std::max<uint32_t>(align, DK_MEMBLOCK_ALIGNMENT));
+                shared = device->makeIsolatedBlock(sharedStep * (count - 1) + size,
+                                                   DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain images");
+                if (shared)
+                    blocks.push_back(shared);
+            }
+            DkMemBlock block = shared ? shared : device->makeBlock(sharedStep, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain image");
             if (!block) {
                 // sasrt-nx (2026-12-02; the 1.0.x crash log on the user's card: dkImageInitialize on a null block here,
                 // the heap out): no swapchain this time. makeBlock raised the memory emergency (the renderer frees what
@@ -3053,8 +3067,9 @@ namespace plume {
                 blocks.clear();
                 return false;
             }
-            blocks.push_back(block);
-            dkImageInitialize(&t->image, &t->layout, block, 0);
+            if (!shared)
+                blocks.push_back(block);
+            dkImageInitialize(&t->image, &t->layout, block, shared ? i * sharedStep : 0);
             t->valid = true;
             images.push_back(&t->image);
             textures.push_back(std::move(t));
@@ -3069,8 +3084,18 @@ namespace plume {
         // port 165: Deko3DOptions::swapInterval refreshes an image with vsync
         const uint32_t interval = std::min<uint32_t>(std::max<uint32_t>(Deko3DGetOptions().swapInterval, 1u), 4u);
         dkSwapchainSetSwapInterval(swapchain, vsync ? interval : 0);
-        logf("swapchain: %u images of %ux%u (format %d, %s), swap interval %u", count, w, h, int(format),
-             Deko3DGetOptions().swapchainCompression ? "compressed" : "not compressed", vsync ? interval : 0u);
+        logf("swapchain: %u images of %ux%u (format %d, %s), swap interval %u, %s", count, w, h, int(format),
+             Deko3DGetOptions().swapchainCompression ? "compressed" : "not compressed", vsync ? interval : 0u,
+             shared ? "in one block of their own" : "a block for each");
+        if (shared) {  // what a capture tool sees: the entry of the kernel's memory map at the first image
+            MemoryInfo info{};
+            u32 page = 0;
+            const u64 at = reinterpret_cast<u64>(dkMemBlockGetCpuAddr(shared));
+            if (at && R_SUCCEEDED(svcQueryMemory(&info, &page, at)))
+                logf("swapchain: block %p of %u KiB; the memory map's entry there: %p, %llu KiB, %u device mappings",
+                     reinterpret_cast<void *>(at), dkMemBlockGetSize(shared) >> 10, reinterpret_cast<void *>(info.addr),
+                     (unsigned long long)(info.size >> 10), info.device_refcount);
+        }
         return true;
     }
 

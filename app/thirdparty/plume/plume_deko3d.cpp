@@ -1994,6 +1994,50 @@ namespace plume {
 #endif
     }
 
+    // nfsmw-nx (2026-12-20, Switch Frame Tap): a block of exactly 'size' bytes (a multiple of the page) whose neighbours
+    // are never mapped for the GPU: a grain of ordinary memory on each side, inside the same range of the region. The
+    // kernel joins adjacent device-mapped blocks into one entry of its memory map, and a tool that finds the display's
+    // buffers by their size (Switch Frame Tap) then has no entry of that size. None: no room in the region (the caller
+    // falls back to makeBlock).
+    DkMemBlock Deko3DDevice::makeIsolatedBlock(uint32_t size, uint32_t flags, const char *what) {
+#if defined(PLUME_DEKO3D_GUARDS)
+        (void)size; (void)flags; (void)what;
+        return nullptr;
+#else
+        if (!g_regionOn || size % DK_MEMBLOCK_ALIGNMENT)
+            return nullptr;
+        const uint64_t span = alignUp64(size, kRegionGrain) + 2 * kRegionGrain;
+        uintptr_t at = 0;
+        uint64_t regionSize = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_regionMutex);
+            if (g_region.high)
+                at = g_region.alloc(span, kRegionStep, [](uintptr_t low) { return regionMoveHeapEnd(low, true); });
+            regionSize = g_region.high - g_region.low;
+        }
+        if (!at)
+            return nullptr;
+        DkMemBlockMaker m;
+        dkMemBlockMakerDefaults(&m, dk, size);
+        m.flags = flags;
+        void *storage = reinterpret_cast<void *>(at + kRegionGrain);
+        memset(storage, 0, size);
+        armDCacheFlush(storage, size);
+        m.storage = storage;
+        g_regionBytesNow.store(regionSize, std::memory_order_relaxed);
+        leaveBlockCrumb(m.size, m.flags, 1, what);
+        DkMemBlock block = dkMemBlockCreate(&m);
+        blockMade(block, what);
+        std::lock_guard<std::mutex> lock(g_regionMutex);
+        if (block)
+            g_regionBlocks.emplace(block, std::make_pair(at, span));
+        else
+            g_region.release(at, span, kRegionGiveBackAt, kRegionKeep, kRegionStep,
+                             [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
+        return block;
+#endif
+    }
+
     void Deko3DDevice::destroyBlock(DkMemBlock block) {
         if (!block)
             return;

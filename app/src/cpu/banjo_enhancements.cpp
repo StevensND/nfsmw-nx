@@ -248,6 +248,12 @@ REXCVAR_DEFINE_INT32(switch_overlay_core3_gap_ms, 20, "Banjo/Enhancements",
                      "(it keeps running), so Status Monitor's data thread (priority 0x3F, core 3 only) can run and show "
                      "current FPS. 0 = never")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// nfsmw-nx (2026-12-20): read by name by the SDK's overlay thread (switch_perf.cpp, OverlayMain).
+REXCVAR_DEFINE_INT32(switch_stream_free_core3, 1, "Banjo/Enhancements",
+                     "Switch: the title's heavy core-3 thread runs on cores 0-2 while a capture tool is attached (Switch "
+                     "Frame Tap works on core 3). 1 = only while one is, 2 = always, 0 = never")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // blur-nx (2026-11-17, the Renut audit's #29): read by name by the SDK's profiler thread (switch_perf.cpp).
 REXCVAR_DEFINE_BOOL(switch_perf_count_calls, true, "Banjo/Enhancements",
                     "Switch: the wrapped libnx calls (kicks, GPU mappings, cache cleans, yields and sleeps) counted for "

@@ -58,6 +58,7 @@ set(RENUT_SOURCES
     src/nfsmw/nfsmw_streaming_anticipacion.cpp
     src/nfsmw/nfsmw_extras.cpp  # nfsmw-nx (2026-12-13): Black Edition and the UG2 bonus, from the Swap
     src/nfsmw/nfsmw_ediciones.cpp  # nfsmw-nx (2026-12-16): one NRO for every edition (docs/nro-unico.md)
+    src/nfsmw/nfsmw_dos_jugadores.cpp  # nfsmw-nx (2026-12-20): split screen, one player per controller (issue 37)
     src/nfsmw/nfsmw_prueba_entrada.cpp
     src/nfsmw/nfsmw_ajustes_graficos.cpp
     src/nfsmw/nfsmw_menu_ajustes.cpp

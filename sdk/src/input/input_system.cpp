@@ -59,7 +59,8 @@ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-thro
 // not get past that screen; a first-time player with no toml of their own would hit the same.
 REXCVAR_DEFINE_BOOL(input_single_player, true, "Input",
                     "Every controller is player 1 (guest user 0, the profile): for single-player games. Their buttons "
-                    "and sticks are merged; users 1-3 report no controller. false: one player per controller, as before")
+                    "and sticks are merged; users 1-3 report no controller, except in the game's split screen (one "
+                    "player per controller there). false: one player per controller always")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(input_script, "", "Input",
                       "Test automation: button presses for user 0 as 'seconds:button,...' counted from the first input "
@@ -998,7 +999,8 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
   if (single_player) {
     REXLOG_INFO("[input] input_single_player: every controller is player 1 (guest user 0); users 1-3 report none");
   }
-  input->SetDeviceAssignment(MakeDeviceAssignment(single_player));
+  input->SetDeviceAssignment(MakeDeviceAssignment(
+      single_player, [system = input.get()] { return system->ActiveDevice(0); }));
   return input;
 }
 

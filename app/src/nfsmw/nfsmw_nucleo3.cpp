@@ -143,4 +143,13 @@ bool QuizaAlNucleo3(const char* papel) {
 extern "C" uint32_t RexSwitchCore3HeavyThread(void) {
   return nfsmw::nucleo3::g_hilo_nucleo3.load(std::memory_order_acquire);
 }
+// Switch Frame Tap: the SDK tells when the heavy thread leaves core 3 to the capture tool, and when it comes back.
+extern "C" void RexSwitchStreamChanged(bool left, bool attached) {
+  if (left) {
+    REXLOG_INFO("[cpu3] {}: el hilo pesado pasa a los nucleos 0-2",
+                attached ? "hay un programa enganchado al juego (Switch Frame Tap)" : "switch_stream_free_core3 = 2");
+  } else {
+    REXLOG_INFO("[cpu3] el programa enganchado se ha soltado: el hilo pesado vuelve al nucleo 3");
+  }
+}
 #endif
