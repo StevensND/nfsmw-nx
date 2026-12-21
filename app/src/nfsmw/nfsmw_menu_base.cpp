@@ -503,18 +503,18 @@ void PonerFilasStick(std::vector<Fila>& filas, int i) {
 }
 
 const char* const kMusica[blur::kMenuLanguages] = {
-    "Music",
-    "Musique",
-    "Musik",
-    "Musica",
-    "Música",
-    "Muzyka",
-    "Музыка",
-    "Música",
-    "音楽",
-    "음악",
-    "音乐",
-    "音樂",
+    "Audio",
+    "Audio",
+    "Audio",
+    "Audio",
+    "Audio",
+    "Dźwięk",
+    "Звук",
+    "Áudio",
+    "オーディオ",
+    "오디오",
+    "音频",
+    "音訊",
 };
 const char* const kCanciones[blur::kMenuLanguages] = {
     "Songs That Play",
@@ -615,6 +615,36 @@ const char* const kAyudaVolumen[blur::kMenuLanguages] = {
     "調整比賽中音樂相對於引擎聲的音量。不會改變遊戲本身的音量條。",
 };
 
+// The engine volume (nfsmw_audio_motor_ganancia_db), under the music one.
+const char* const kVolumenMotor[blur::kMenuLanguages] = {
+    "Car Engine Volume",
+    "Volume du moteur de la voiture",
+    "Lautstärke des Automotors",
+    "Volume del motore dell'auto",
+    "Volumen del motor del coche",
+    "Głośność silnika samochodu",
+    "Громкость двигателя машины",
+    "Volume do motor do carro",
+    "車のエンジン音の音量",
+    "자동차 엔진 소리 음량",
+    "汽车引擎音量",
+    "汽車引擎音量",
+};
+const char* const kAyudaVolumenMotor[blur::kMenuLanguages] = {
+    "Raises or lowers the car engine volume. The game's car engine volume bar still works.",
+    "Monte ou baisse le volume du moteur de la voiture. La barre de volume du moteur des voitures du jeu marche toujours.",
+    "Macht den Automotor lauter oder leiser. Der Regler für die Motorlautstärke der Autos funktioniert weiterhin.",
+    "Alza o abbassa il volume del motore dell'auto. La barra del volume del motore delle auto funziona ancora.",
+    "Sube o baja el volumen del motor del coche. La barra del volumen del motor de los coches sigue funcionando.",
+    "Podgłaśnia lub ścisza silnik samochodu. Suwak głośności silnika samochodów nadal działa.",
+    "Делает двигатель машины громче или тише. Ползунок громкости двигателя машин по-прежнему работает.",
+    "Aumenta ou diminui o volume do motor do carro. A barra de volume do motor dos carros continua funcionando.",
+    "車のエンジン音の音量を上げ下げします。ゲームの車のエンジン音量バーもそのまま使えます。",
+    "자동차 엔진 소리를 키우거나 줄입니다. 게임의 자동차 엔진 음량 막대도 그대로 쓸 수 있습니다.",
+    "调高或调低汽车引擎的音量。游戏自身的汽车引擎音量条仍然有效。",
+    "調高或調低汽車引擎的音量。遊戲本身的汽車引擎音量條仍然有效。",
+};
+
 const char* const kPersecucion[blur::kMenuLanguages] = {
     "Police Chase Music",
     "Musique de poursuite",
@@ -684,6 +714,20 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   }
   v.default_choice = 20;  // 0 dB, the cvar's default
   filas.push_back(std::move(v));
+  Fila m;
+  m.label = kVolumenMotor[i];
+  m.key = "nfsmw_audio_motor_ganancia_db";
+  m.help = kAyudaVolumenMotor[i];
+  m.always_in_file = false;
+  m.no_wrap = true;
+  for (int k = -20; k <= 20; ++k) {  // -10 to +10 dB in 0.5 steps (the cvar's range)
+    char valor[16], texto[24];
+    std::snprintf(valor, sizeof(valor), "%.1f", k * 0.5);
+    std::snprintf(texto, sizeof(texto), k ? "%+.1f dB" : "%.1f dB", k * 0.5);
+    m.choices.push_back({texto, valor, valor});
+  }
+  m.default_choice = 20;  // 0 dB, as the game
+  filas.push_back(std::move(m));
   Fila p;
   p.label = kPersecucion[i];
   p.key = "nfsmw_musica_persecucion";
@@ -741,7 +785,7 @@ void Preparar() {
     textos += kAyudaLimite[i];
     textos += kAyudaMsaa[i];
     textos += kAyudaLsfg[i];
-    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kVolumen, kAyudaVolumen, kPersecucion, kAyudaPersecucionSi, kAyudaPersecucionNo, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
+    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucionSi, kAyudaPersecucionNo, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
   }
   textos += copias::TextosDelMenu();
   textos += actualizacion::Textos();

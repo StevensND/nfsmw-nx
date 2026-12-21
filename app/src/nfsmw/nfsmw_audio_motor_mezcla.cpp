@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -62,6 +63,15 @@ REXCVAR_DEFINE_INT32(nfsmw_audio_motor_suelo, 16384, "Audio",
                      "personalizada. 0 = como el juego")
     .range(0, 32767);
 
+/*
+ * ENGINE VOLUME IN dB, a menu option like the music one. The three engine volume outputs (1 AEMS, 2 Ginsu and
+ * 3 transmission) of EVERY car are multiplied by this gain after the floor, capped at 32767 (a boost can't go past it).
+ */
+REXCVAR_DEFINE_DOUBLE(nfsmw_audio_motor_ganancia_db, 0.0, "Audio",
+                      "Subida o bajada del sonido de los motores de los coches, en dB (0 = como el juego). La subida "
+                      "tiene tope: no pasa del maximo de la mezcla del juego")
+    .range(-10.0, 10.0);
+
 namespace nfsmw::audio_motor_mezcla {
 namespace {
 
@@ -80,6 +90,7 @@ Objeto g_objetos[kObjetos];
 std::atomic<int64_t> g_siguiente_ms{0};
 std::atomic<uint64_t> g_subidas{0};  // the player's outputs raised to the floor (last 10 s)
 std::atomic<uint64_t> g_en_pausa{0};  // times the floor did nothing because the game was paused (last 10 s)
+std::atomic<uint64_t> g_en_camara_lenta{0};  // times the floor stood aside for the Speedbreaker (last 10 s)  // times the floor did nothing because the game was paused (last 10 s)
 int8_t g_activa = -1;
 
 constexpr uint32_t kOffEstado = 0x14;      // SndBase::m_pStateBase
@@ -131,10 +142,13 @@ void Informe() {
                          o.maximo.exchange(0, std::memory_order_relaxed), n);
   }
   NFSMW_INFORME_DIFERIDO("[motor mezcla] ultimos 10 s, nDMixOut por objeto (min/media/max de 32767 x llamadas; h "
-                         "hibrido, c clasico, J el jugador):{}; suelo del jugador {}, {} salidas subidas, {} en pausa sin subir",
+                         "hibrido, c clasico, J el jugador):{}; suelo del jugador {}, {} salidas subidas, {} en pausa sin subir, {} en "
+                         "camara lenta sin subir; ganancia de los motores {:+.1f} dB",
                          texto.empty() ? std::string(" ninguno") : texto, REXCVAR_GET(nfsmw_audio_motor_suelo),
                          g_subidas.exchange(0, std::memory_order_relaxed),
-                         g_en_pausa.exchange(0, std::memory_order_relaxed));
+                         g_en_pausa.exchange(0, std::memory_order_relaxed),
+                         g_en_camara_lenta.exchange(0, std::memory_order_relaxed),
+                         REXCVAR_GET(nfsmw_audio_motor_ganancia_db));
 }
 
 }  // namespace
@@ -212,39 +226,149 @@ int RpmIguales(uint32_t controlador, uint32_t rpm) {
 }
 }  // namespace
 
-void Suelo(uint8_t* base, uint32_t objeto) {
-  const int32_t suelo = REXCVAR_GET(nfsmw_audio_motor_suelo);
-  if (suelo <= 0 || objeto == 0 || objeto >= 0xE0000000u || !EsDelJugador(base, objeto))
-    return;
+/*
+ * The floor used to be applied after everything that lowers the engine through the dynamic mix, and it overrode:
+ *  - the car volume bar of the game's audio options and the master volume. SFXCTL_MasterVol::UpdateParams
+ *    (sub_821D3528) sets mix inputs 4 and 5 to 1 - MasterVol * CarVol * f, and the nDMixOut the floor raises comes
+ *    from there. The floor is now scaled by MasterVol * CarVol: with both bars at the top it is the same as before,
+ *    at half a bar it is half, and with the bar at 0 there is no floor.
+ *  - the Speedbreaker. LocalPlayer::SetGameBreaker sends EPursuitBreaker, which sets the sound mode
+ *    SND_PURSUITBREAKER (10), and SFXCTL_MasterVol sets input 8 to 0x7fff to lower the engine. In that mode there is
+ *    no floor: the game decides, as on the Xbox.
+ * g_pEAXSound is at 0x82A2BFFC (next to g_ActiveCtlStates); m_pCurAudioSettings at +36 (sub_821B7928, GetMasterVolume,
+ * and sub_821D3528 read it like this): MasterVol at +0 and CarVol at +24 (AudioSettings, FEDatabase.hpp);
+ * m_eSndGameMode at +112 (sub_821D3528 compares +112 and +116, the previous mode, with 10).
+ */
+namespace {
+constexpr uint32_t kEAXSound = 0x82A2BFFC;
+constexpr uint32_t kOffAjustes = 36;
+constexpr uint32_t kOffModoSonido = 112;
+constexpr uint32_t kModoCamaraLenta = 10;  // SND_PURSUITBREAKER
+
+float LeerFloat(const uint8_t* base, uint32_t direccion) {
+  const uint32_t v = Leer32(base, direccion);
+  float f;
+  std::memcpy(&f, &v, sizeof(f));
+  return f;
+}
+
+// The floor's factor from the master and car volumes of the game's audio options (0-1), or -1 in the Speedbreaker.
+float FactorSuelo(const uint8_t* base) {
+  const uint32_t eax = Leer32(base, kEAXSound);
+  if (eax == 0 || eax >= 0xE0000000u)
+    return 1.0f;
+  if (Leer32(base, eax + kOffModoSonido) == kModoCamaraLenta)
+    return -1.0f;
+  const uint32_t ajustes = Leer32(base, eax + kOffAjustes);
+  if (ajustes == 0 || ajustes >= 0xE0000000u)
+    return 1.0f;
+  const float f = LeerFloat(base, ajustes + 0) * LeerFloat(base, ajustes + 24);
+  return f >= 0.0f && f <= 1.0f ? f : (f > 1.0f ? 1.0f : 0.0f);  // NaN or negative: no floor
+}
+
+/*
+ * The gain multiplies, and it isn't known whether the game writes the outputs again on every update: if it didn't,
+ * multiplying what is in memory would stack the gain frame after frame. So for each output word we keep what the game
+ * left and what we wrote: if our value is still there, we start again from the game's. Only the thread that updates
+ * the engines comes here (like g_rpm).
+ */
+struct Palabra {
+  uint32_t direccion = 0;
+  uint32_t del_juego = 0;
+  uint32_t escrita = 0;
+};
+Palabra g_palabras[32];
+int g_palabras_siguiente = 0;
+
+uint32_t LeerDelJuego(const uint8_t* base, uint32_t direccion, Palabra*& p) {
+  const uint32_t v = Leer32(base, direccion);
+  for (Palabra& c : g_palabras) {
+    if (c.direccion == direccion) {
+      p = &c;
+      if (v != c.escrita)
+        c.del_juego = v;
+      return c.del_juego;
+    }
+  }
+  p = &g_palabras[g_palabras_siguiente];
+  g_palabras_siguiente = (g_palabras_siguiente + 1) % int(std::size(g_palabras));
+  *p = {direccion, v, v};
+  return v;
+}
+
+void EscribirPalabra(uint8_t* base, Palabra* p, uint32_t valor) {
+  p->escrita = valor;
+  if (valor != Leer32(base, p->direccion))
+    Escribir32(base, p->direccion, valor);
+}
+
+uint32_t ConGanancia(uint32_t v, float ganancia) {
+  const float r = float(v) * ganancia + 0.5f;
+  return r >= 32767.0f ? 32767u : uint32_t(r);
+}
+
+int32_t SueloDelJugador(uint8_t* base, uint32_t objeto, int32_t suelo) {
+  if (suelo <= 0 || !EsDelJugador(base, objeto))
+    return 0;
   const uint32_t ctl = Leer32(base, objeto + 64);
   if (ctl == 0 || ctl >= 0xE0000000u)
-    return;
+    return 0;
   const int iguales = RpmIguales(ctl, Leer32(base, ctl + 184));
   if (Leer32(base, kEstadosSonido) & kEnPausa) {
     g_en_pausa.fetch_add(1, std::memory_order_relaxed);
-    return;
+    return 0;
   }
   if (iguales >= 3 || Leer32(base, 0x82C5E750u) != 0)
+    return 0;
+  const float factor = FactorSuelo(base);
+  if (factor < 0.0f) {
+    g_en_camara_lenta.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  return int32_t(float(suelo) * factor + 0.5f);
+}
+}  // namespace
+
+void Suelo(uint8_t* base, uint32_t objeto) {
+  if (objeto == 0 || objeto >= 0xE0000000u)
+    return;
+  const double ganancia_db = REXCVAR_GET(nfsmw_audio_motor_ganancia_db);
+  const int32_t suelo = SueloDelJugador(base, objeto, REXCVAR_GET(nfsmw_audio_motor_suelo));
+  if (suelo <= 0 && ganancia_db == 0.0)
     return;
   const uint32_t salidas = Leer32(base, objeto + 16);
   if (salidas == 0 || salidas >= 0xE0000000u)
     return;
+  const float ganancia = float(std::pow(10.0, ganancia_db / 20.0));
   /*
    * The outputs go two by two per 32-bit word. GetDMixOutput(i) reads word i >> 1, the low half if i is even and the
    * high one if it is odd (PowerPC of sub_821F69E0 and sub_821F74B0): 0 = azimuth (low of +0), 1 = AEMS volume, the
    * main engine (high of +0), 2 = Ginsu volume (low of +4), 3 = the transmission's volume (high of +4), 4 = PITCH in
-   * cents (low of +8), 5 = low pass (high of +8). Only the engine's two volumes are raised.
+   * cents (low of +8), 5 = low pass (high of +8). The floor raises the engine's two volumes; the gain also takes the
+   * transmission.
    */
-  const uint32_t w0 = Leer32(base, salidas);
-  if (((w0 >> 16) & 0x7FFFu) < uint32_t(suelo)) {  // 1: volumen AEMS
-    Escribir32(base, salidas, (w0 & 0x8000FFFFu) | (uint32_t(suelo) << 16));
+      Palabra* p0 = nullptr;
+  Palabra* p1 = nullptr;
+  const uint32_t w0 = LeerDelJuego(base, salidas, p0);
+  const uint32_t w1 = LeerDelJuego(base, salidas + 4, p1);
+  uint32_t aems = (w0 >> 16) & 0x7FFFu;  // 1: AEMS volume
+  uint32_t ginsu = w1 & 0x7FFFu;         // 2: Ginsu volume
+  uint32_t trans = (w1 >> 16) & 0x7FFFu; // 3: transmission volume
+  if (aems < uint32_t(suelo)) {
+    aems = uint32_t(suelo);
     g_subidas.fetch_add(1, std::memory_order_relaxed);
   }
-  const uint32_t w1 = Leer32(base, salidas + 4);
-  if ((w1 & 0x7FFFu) < uint32_t(suelo)) {  // 2: volumen Ginsu
-    Escribir32(base, salidas + 4, (w1 & ~0x7FFFu) | uint32_t(suelo));
+  if (ginsu < uint32_t(suelo)) {
+    ginsu = uint32_t(suelo);
     g_subidas.fetch_add(1, std::memory_order_relaxed);
   }
+  if (ganancia_db != 0.0) {
+    aems = ConGanancia(aems, ganancia);
+    ginsu = ConGanancia(ginsu, ganancia);
+    trans = ConGanancia(trans, ganancia);
+  }
+  EscribirPalabra(base, p0, (w0 & 0x8000FFFFu) | (aems << 16));
+  EscribirPalabra(base, p1, (w1 & 0x80008000u) | (trans << 16) | ginsu);
 }
 
 }  // namespace nfsmw::audio_motor_mezcla

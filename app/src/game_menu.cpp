@@ -834,7 +834,7 @@ std::string CurrentRaw(const Setting& s) {
     std::snprintf(text, sizeof(text), "%.2f", std::strtod(rex::cvar::GetFlagByName(s.key).c_str(), nullptr));
     return text;
   }
-  if (s.key == "nfsmw_musica_ganancia_db") {  // one decimal, the same
+  if (s.key == "nfsmw_musica_ganancia_db" || s.key == "nfsmw_audio_motor_ganancia_db") {  // one decimal, the same
     char text[32];
     std::snprintf(text, sizeof(text), "%.1f", std::strtod(rex::cvar::GetFlagByName(s.key).c_str(), nullptr));
     return text;
