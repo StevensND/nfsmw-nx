@@ -693,33 +693,19 @@ const char* const kPersecucion[blur::kMenuLanguages] = {
     "警方追逐音乐",
     "警方追逐音樂",
 };
-const char* const kAyudaPersecucionSi[blur::kMenuLanguages] = {
-    "When the police chase you, your songs stop and the chase music plays.",
-    "Quand la police vous poursuit, vos chansons s'arrêtent et la musique de poursuite démarre.",
-    "Wenn die Polizei dich verfolgt, stoppen deine Songs und die Verfolgungsmusik läuft.",
-    "Quando la polizia ti insegue, le tue canzoni si fermano e parte la musica degli inseguimenti.",
-    "Cuando te persigue la policía, tus canciones se paran y suena la música de persecución.",
-    "Gdy ściga cię policja, twoje utwory milkną i gra muzyka pościgu.",
-    "Когда за вами гонится полиция, ваши песни останавливаются и звучит музыка погони.",
-    "Quando a polícia persegue você, suas músicas param e toca a música de perseguição.",
-    "警察に追われると、曲が止まり追跡中の音楽が流れます。",
-    "경찰에게 쫓기면 노래가 멈추고 추격 음악이 나옵니다.",
-    "被警察追逐时，您的歌曲会停止，改为播放追逐音乐。",
-    "被警察追逐時，您的歌曲會停止，改為播放追逐音樂。",
-};
-const char* const kAyudaPersecucionNo[blur::kMenuLanguages] = {
-    "When the police chase you, your songs keep playing. Sirens and police radio are still heard.",
-    "Quand la police vous poursuit, vos chansons continuent. Les sirènes et la radio de la police restent audibles.",
-    "Wenn die Polizei dich verfolgt, laufen deine Songs weiter. Sirenen und Polizeifunk bleiben hörbar.",
-    "Quando la polizia ti insegue, le tue canzoni continuano. Sirene e radio della polizia si sentono ancora.",
-    "Cuando te persigue la policía, tus canciones siguen sonando. Las sirenas y la radio se oyen igual.",
-    "Gdy ściga cię policja, twoje utwory grają dalej. Syreny i radio policji nadal słychać.",
-    "Когда за вами гонится полиция, ваши песни продолжают играть. Сирены и рация слышны как обычно.",
-    "Quando a polícia persegue você, suas músicas continuam. As sirenes e o rádio ainda são ouvidos.",
-    "警察に追われても、曲はそのまま流れます。サイレンと警察無線は聞こえます。",
-    "경찰에게 쫓겨도 노래가 계속 나옵니다. 사이렌과 경찰 무전은 그대로 들립니다.",
-    "被警察追逐时，您的歌曲继续播放。警笛和警用电台照常可以听到。",
-    "被警察追逐時，您的歌曲繼續播放。警笛和警用電台照常可以聽到。",
+const char* const kAyudaPersecucion[blur::kMenuLanguages] = {
+    "On = Your songs stop and the chase music plays.\nOff = Your songs keep playing during the chase.",
+    "Activé = Vos chansons s'arrêtent et la musique de poursuite démarre.\nDésactivé = Vos chansons continuent pendant la poursuite.",
+    "An = Deine Songs stoppen und die Verfolgungsmusik läuft.\nAus = Deine Songs laufen während der Verfolgung weiter.",
+    "Attivato = Le tue canzoni si fermano e parte la musica degli inseguimenti.\nDisattivato = Le tue canzoni continuano durante l'inseguimento.",
+    "Activado = Tus canciones se paran y suena la música de persecución.\nDesactivado = Tus canciones siguen sonando durante la persecución.",
+    "Wł. = Twoje utwory milkną i gra muzyka pościgu.\nWył. = Twoje utwory grają dalej podczas pościgu.",
+    "Вкл. = Ваши песни останавливаются и звучит музыка погони.\nВыкл. = Ваши песни продолжают играть во время погони.",
+    "Ativado = Suas músicas param e toca a música de perseguição.\nDesativado = Suas músicas continuam durante a perseguição.",
+    "オン = 自分の曲が止まり、追跡中の音楽が流れます。\nオフ = 追跡中も自分の曲がそのまま流れます。",
+    "켬 = 내 노래가 멈추고 추격 음악이 나옵니다.\n끔 = 추격 중에도 내 노래가 계속 나옵니다.",
+    "开 = 您的歌曲会停止，改为播放追逐音乐。\n关 = 追逐期间您的歌曲继续播放。",
+    "開 = 您的歌曲會停止，改為播放追逐音樂。\n關 = 追逐期間您的歌曲繼續播放。",
 };
 
 // The Music tab.
@@ -775,8 +761,7 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   Fila p;
   p.label = kPersecucion[i];
   p.key = "nfsmw_musica_persecucion";
-  p.help = kAyudaPersecucionSi[i];
-  p.choice_help = {kAyudaPersecucionSi[i], kAyudaPersecucionNo[i]};  // the help says what the current value does
+  p.help = kAyudaPersecucion[i];
   p.always_in_file = false;
   p.choices = {{si, "true", "true"}, {no, "false", "false"}};
   p.default_choice = 0;
@@ -829,7 +814,7 @@ void Preparar() {
     textos += kAyudaLimite[i];
     textos += kAyudaMsaa[i];
     textos += kAyudaLsfg[i];
-    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kAzar, kAyudaAzar, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucionSi, kAyudaPersecucionNo, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
+    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kAzar, kAyudaAzar, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucion, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
   }
   textos += copias::TextosDelMenu();
   textos += actualizacion::Textos();
