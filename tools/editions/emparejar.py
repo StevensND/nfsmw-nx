@@ -38,6 +38,7 @@ def normalizar(words):
     w[op == 16] &= np.uint32(0xFFFF0003)
     imm = np.isin(op, [14, 15, 24, 25] + list(range(32, 56)))
     w[imm] &= np.uint32(0xFFFF0000)
+    w[np.isin(op, [58, 62])] &= np.uint32(0xFFFF0003)  # ld/std: a 14-bit displacement
     return w
 
 

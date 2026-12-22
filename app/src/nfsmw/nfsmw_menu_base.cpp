@@ -586,6 +586,40 @@ const char* const kAyudaCanciones[blur::kMenuLanguages] = {
     "游戏中播放哪些歌曲。从下一首开始生效。没有自己的歌曲时播放游戏的歌曲。",
     "遊戲中播放哪些歌曲。從下一首開始生效。沒有自己的歌曲時播放遊戲的歌曲。",
 };
+// "Enabled" and "Disabled" for the Audio tab where the menu's own words are Yes and No (nullptr: the menu's).
+const char* const kActivado[blur::kMenuLanguages] = {nullptr, nullptr, nullptr, "Attivato", "Activado", nullptr,
+                                                     nullptr, "Ativado", nullptr, nullptr, nullptr, nullptr};
+const char* const kDesactivado[blur::kMenuLanguages] = {nullptr, nullptr, nullptr, "Disattivato", "Desactivado", nullptr,
+                                                        nullptr, "Desativado", nullptr, nullptr, nullptr, nullptr};
+// Random or alphabetical order (nfsmw_musica_azar), under which songs play.
+const char* const kAzar[blur::kMenuLanguages] = {
+    "Shuffle Songs",
+    "Chansons en aléatoire",
+    "Songs zufällig",
+    "Canzoni in ordine casuale",
+    "Canciones al azar",
+    "Utwory losowo",
+    "Песни вперемешку",
+    "Músicas em ordem aleatória",
+    "曲をシャッフル",
+    "노래 무작위 재생",
+    "随机播放歌曲",
+    "隨機播放歌曲",
+};
+const char* const kAyudaAzar[blur::kMenuLanguages] = {
+    "On = The songs play in random order.\nOff = The songs play in alphabetical order.",
+    "Activé = Les chansons passent dans un ordre aléatoire.\nDésactivé = Les chansons passent dans l'ordre alphabétique.",
+    "An = Die Songs laufen in zufälliger Reihenfolge.\nAus = Die Songs laufen in alphabetischer Reihenfolge.",
+    "Attivato = Le canzoni vengono riprodotte in ordine casuale.\nDisattivato = Le canzoni vengono riprodotte in ordine alfabetico.",
+    "Activado = Las canciones se reproducen aleatoriamente.\nDesactivado = Las canciones se reproducen en orden alfabético.",
+    "Wł. = Utwory są odtwarzane losowo.\nWył. = Utwory są odtwarzane w kolejności alfabetycznej.",
+    "Вкл. = Песни звучат в случайном порядке.\nВыкл. = Песни звучат в алфавитном порядке.",
+    "Ativado = As músicas tocam em ordem aleatória.\nDesativado = As músicas tocam em ordem alfabética.",
+    "オン = 曲がランダムな順番で流れます。\nオフ = 曲がアルファベット順に流れます。",
+    "켬 = 노래가 무작위 순서로 재생됩니다.\n끔 = 노래가 알파벳 순서로 재생됩니다.",
+    "开 = 歌曲按随机顺序播放。\n关 = 歌曲按字母顺序播放。",
+    "開 = 歌曲按隨機順序播放。\n關 = 歌曲按字母順序播放。",
+};
 const char* const kVolumen[blur::kMenuLanguages] = {
     "Race Music Volume",
     "Volume de la musique en course",
@@ -659,38 +693,26 @@ const char* const kPersecucion[blur::kMenuLanguages] = {
     "警方追逐音乐",
     "警方追逐音樂",
 };
-const char* const kAyudaPersecucionSi[blur::kMenuLanguages] = {
-    "When the police chase you, your songs stop and the chase music plays.",
-    "Quand la police vous poursuit, vos chansons s'arrêtent et la musique de poursuite démarre.",
-    "Wenn die Polizei dich verfolgt, stoppen deine Songs und die Verfolgungsmusik läuft.",
-    "Quando la polizia ti insegue, le tue canzoni si fermano e parte la musica degli inseguimenti.",
-    "Cuando te persigue la policía, tus canciones se paran y suena la música de persecución.",
-    "Gdy ściga cię policja, twoje utwory milkną i gra muzyka pościgu.",
-    "Когда за вами гонится полиция, ваши песни останавливаются и звучит музыка погони.",
-    "Quando a polícia persegue você, suas músicas param e toca a música de perseguição.",
-    "警察に追われると、曲が止まり追跡中の音楽が流れます。",
-    "경찰에게 쫓기면 노래가 멈추고 추격 음악이 나옵니다.",
-    "被警察追逐时，您的歌曲会停止，改为播放追逐音乐。",
-    "被警察追逐時，您的歌曲會停止，改為播放追逐音樂。",
-};
-const char* const kAyudaPersecucionNo[blur::kMenuLanguages] = {
-    "When the police chase you, your songs keep playing. Sirens and police radio are still heard.",
-    "Quand la police vous poursuit, vos chansons continuent. Les sirènes et la radio de la police restent audibles.",
-    "Wenn die Polizei dich verfolgt, laufen deine Songs weiter. Sirenen und Polizeifunk bleiben hörbar.",
-    "Quando la polizia ti insegue, le tue canzoni continuano. Sirene e radio della polizia si sentono ancora.",
-    "Cuando te persigue la policía, tus canciones siguen sonando. Las sirenas y la radio se oyen igual.",
-    "Gdy ściga cię policja, twoje utwory grają dalej. Syreny i radio policji nadal słychać.",
-    "Когда за вами гонится полиция, ваши песни продолжают играть. Сирены и рация слышны как обычно.",
-    "Quando a polícia persegue você, suas músicas continuam. As sirenes e o rádio ainda são ouvidos.",
-    "警察に追われても、曲はそのまま流れます。サイレンと警察無線は聞こえます。",
-    "경찰에게 쫓겨도 노래가 계속 나옵니다. 사이렌과 경찰 무전은 그대로 들립니다.",
-    "被警察追逐时，您的歌曲继续播放。警笛和警用电台照常可以听到。",
-    "被警察追逐時，您的歌曲繼續播放。警笛和警用電台照常可以聽到。",
+const char* const kAyudaPersecucion[blur::kMenuLanguages] = {
+    "On = Your songs stop and the chase music plays.\nOff = Your songs keep playing during the chase.",
+    "Activé = Vos chansons s'arrêtent et la musique de poursuite démarre.\nDésactivé = Vos chansons continuent pendant la poursuite.",
+    "An = Deine Songs stoppen und die Verfolgungsmusik läuft.\nAus = Deine Songs laufen während der Verfolgung weiter.",
+    "Attivato = Le tue canzoni si fermano e parte la musica degli inseguimenti.\nDisattivato = Le tue canzoni continuano durante l'inseguimento.",
+    "Activado = Tus canciones se paran y suena la música de persecución.\nDesactivado = Tus canciones siguen sonando durante la persecución.",
+    "Wł. = Twoje utwory milkną i gra muzyka pościgu.\nWył. = Twoje utwory grają dalej podczas pościgu.",
+    "Вкл. = Ваши песни останавливаются и звучит музыка погони.\nВыкл. = Ваши песни продолжают играть во время погони.",
+    "Ativado = Suas músicas param e toca a música de perseguição.\nDesativado = Suas músicas continuam durante a perseguição.",
+    "オン = 自分の曲が止まり、追跡中の音楽が流れます。\nオフ = 追跡中も自分の曲がそのまま流れます。",
+    "켬 = 내 노래가 멈추고 추격 음악이 나옵니다.\n끔 = 추격 중에도 내 노래가 계속 나옵니다.",
+    "开 = 您的歌曲会停止，改为播放追逐音乐。\n关 = 追逐期间您的歌曲继续播放。",
+    "開 = 您的歌曲會停止，改為播放追逐音樂。\n關 = 追逐期間您的歌曲繼續播放。",
 };
 
 // The Music tab.
 std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   const int i = idioma >= 0 && idioma < blur::kMenuLanguages ? idioma : 0;
+  const char* const si = kActivado[i] ? kActivado[i] : blur::GameMenuText(blur::C_ON);
+  const char* const no = kDesactivado[i] ? kDesactivado[i] : blur::GameMenuText(blur::C_OFF);
   Fila c;
   c.label = kCanciones[i];
   c.key = "nfsmw_musica_modo";
@@ -700,6 +722,14 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
                {kMias[i], "propias", "\"propias\""},
                {kDelJuego[i], "juego", "\"juego\""}};
   filas.push_back(std::move(c));
+  Fila z;
+  z.label = kAzar[i];
+  z.key = "nfsmw_musica_azar";
+  z.help = kAyudaAzar[i];
+  z.always_in_file = false;
+  z.choices = {{si, "true", "true"}, {no, "false", "false"}};
+  z.default_choice = 1;  // alphabetical
+  filas.push_back(std::move(z));
   Fila v;
   v.label = kVolumen[i];
   v.key = "nfsmw_musica_ganancia_db";
@@ -731,10 +761,9 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   Fila p;
   p.label = kPersecucion[i];
   p.key = "nfsmw_musica_persecucion";
-  p.help = kAyudaPersecucionSi[i];
-  p.choice_help = {kAyudaPersecucionSi[i], kAyudaPersecucionNo[i]};  // the help says what the current value does
+  p.help = kAyudaPersecucion[i];
   p.always_in_file = false;
-  p.choices = {{blur::GameMenuText(blur::C_ON), "true", "true"}, {blur::GameMenuText(blur::C_OFF), "false", "false"}};
+  p.choices = {{si, "true", "true"}, {no, "false", "false"}};
   p.default_choice = 0;
   filas.push_back(std::move(p));
   filas.push_back(vincular::FilaDelMenu(i));
@@ -785,7 +814,7 @@ void Preparar() {
     textos += kAyudaLimite[i];
     textos += kAyudaMsaa[i];
     textos += kAyudaLsfg[i];
-    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucionSi, kAyudaPersecucionNo, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
+    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kAzar, kAyudaAzar, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucion, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
   }
   textos += copias::TextosDelMenu();
   textos += actualizacion::Textos();

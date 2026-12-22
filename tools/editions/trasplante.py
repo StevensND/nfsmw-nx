@@ -146,6 +146,7 @@ class Mapa:
         self.zona_datos = None
         self.xref = {}  # data address of the edition -> Spanish, from the lis + use of the equal functions
         self.xref_orden = []
+        self.a_ceros = set()  # addresses in zero areas that only the recipe resolved (not to be trusted)
         self.cod = []
         for tag, i1, i2, j1, j2 in tramos:
             if tag == 'equal':
@@ -248,6 +249,12 @@ class Mapa:
         v = self.dato_xref(a)
         if v is None:
             v = self._buscar(self.dat, a)
+            # In a zero area the recipe has nothing to align, so its address can be another variable's
+            # (0x82A2DE10: the Asian discs closed when a pursuit started).
+            if v is not None:
+                o = (a & ~3) - BASE
+                if not any(self.ed[max(o - 16, 0):o + 20]):
+                    self.a_ceros.add((a, v))
         if v is None:
             v = self._buscar(self.propios, a)
         if v is None and self.zona_datos is not None:
@@ -496,6 +503,8 @@ def trasplantar(ed, base, verbose=True, a_espanola=None, vueltas=()):
     if verbose:
         for d in datos:
             print(f'  own data {d["origen"]:08X}+{d["bytes"]:X} -> {d["nueva"]:08X}')
+        for a, v in sorted(mapa.a_ceros):
+            print(f'  UNRELIABLE: {a:08X} -> {v:08X}, zero memory resolved by the recipe alone')
         print(f'{len(lista)} functions to transplant, {len(codigo)} bytes of code; {len(datos)} own data')
     vueltas_nuevas = []
     for v in vueltas:
