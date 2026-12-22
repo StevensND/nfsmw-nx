@@ -1833,8 +1833,12 @@ static const std::string* HelpOf(int tab, const int* rows, const std::vector<Gam
   }
   if (tab == 1 && rows[1] < int(picture.size()))
     return &picture[size_t(rows[1])].help;
-  if (tab == 2 && rows[2] < int(music.size()))
-    return &music[size_t(rows[2])].help;
+  if (tab == 2 && rows[2] < int(music.size())) {
+    const GameMenuDialog::Setting& s = music[size_t(rows[2])];
+    if (s.value >= 0 && size_t(s.value) < s.choice_help.size())
+      return &s.choice_help[size_t(s.value)];
+    return &s.help;
+  }
   if (tab == 3 && rows[3] < int(saves.size())) {
     if (warning)
       *warning = saves[size_t(rows[3])].help_warn;

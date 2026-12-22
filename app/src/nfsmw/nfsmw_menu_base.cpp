@@ -606,33 +606,19 @@ const char* const kAzar[blur::kMenuLanguages] = {
     "随机播放歌曲",
     "隨機播放歌曲",
 };
-const char* const kAyudaAzarSi[blur::kMenuLanguages] = {
-    "The songs play in random order.",
-    "Les chansons passent dans un ordre aléatoire.",
-    "Die Songs laufen in zufälliger Reihenfolge.",
-    "Le canzoni vengono riprodotte in ordine casuale.",
-    "Las canciones se reproducen aleatoriamente.",
-    "Utwory są odtwarzane losowo.",
-    "Песни звучат в случайном порядке.",
-    "As músicas tocam em ordem aleatória.",
-    "曲がランダムな順番で流れます。",
-    "노래가 무작위 순서로 재생됩니다.",
-    "歌曲按随机顺序播放。",
-    "歌曲按隨機順序播放。",
-};
-const char* const kAyudaAzarNo[blur::kMenuLanguages] = {
-    "The songs play in alphabetical order.",
-    "Les chansons passent dans l'ordre alphabétique.",
-    "Die Songs laufen in alphabetischer Reihenfolge.",
-    "Le canzoni vengono riprodotte in ordine alfabetico.",
-    "Las canciones se reproducen en orden alfabético.",
-    "Utwory są odtwarzane w kolejności alfabetycznej.",
-    "Песни звучат в алфавитном порядке.",
-    "As músicas tocam em ordem alfabética.",
-    "曲がアルファベット順に流れます。",
-    "노래가 알파벳 순서로 재생됩니다.",
-    "歌曲按字母顺序播放。",
-    "歌曲按字母順序播放。",
+const char* const kAyudaAzar[blur::kMenuLanguages] = {
+    "On = The songs play in random order.\nOff = The songs play in alphabetical order.",
+    "Activé = Les chansons passent dans un ordre aléatoire.\nDésactivé = Les chansons passent dans l'ordre alphabétique.",
+    "An = Die Songs laufen in zufälliger Reihenfolge.\nAus = Die Songs laufen in alphabetischer Reihenfolge.",
+    "Attivato = Le canzoni vengono riprodotte in ordine casuale.\nDisattivato = Le canzoni vengono riprodotte in ordine alfabetico.",
+    "Activado = Las canciones se reproducen aleatoriamente.\nDesactivado = Las canciones se reproducen en orden alfabético.",
+    "Wł. = Utwory są odtwarzane losowo.\nWył. = Utwory są odtwarzane w kolejności alfabetycznej.",
+    "Вкл. = Песни звучат в случайном порядке.\nВыкл. = Песни звучат в алфавитном порядке.",
+    "Ativado = As músicas tocam em ordem aleatória.\nDesativado = As músicas tocam em ordem alfabética.",
+    "オン = 曲がランダムな順番で流れます。\nオフ = 曲がアルファベット順に流れます。",
+    "켬 = 노래가 무작위 순서로 재생됩니다.\n끔 = 노래가 알파벳 순서로 재생됩니다.",
+    "开 = 歌曲按随机顺序播放。\n关 = 歌曲按字母顺序播放。",
+    "開 = 歌曲按隨機順序播放。\n關 = 歌曲按字母順序播放。",
 };
 const char* const kVolumen[blur::kMenuLanguages] = {
     "Race Music Volume",
@@ -753,8 +739,7 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   Fila z;
   z.label = kAzar[i];
   z.key = "nfsmw_musica_azar";
-  z.help = kAyudaAzarNo[i];
-  z.choice_help = {kAyudaAzarSi[i], kAyudaAzarNo[i]};
+  z.help = kAyudaAzar[i];
   z.always_in_file = false;
   z.choices = {{si, "true", "true"}, {no, "false", "false"}};
   z.default_choice = 1;  // alphabetical
@@ -844,7 +829,7 @@ void Preparar() {
     textos += kAyudaLimite[i];
     textos += kAyudaMsaa[i];
     textos += kAyudaLsfg[i];
-    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kAzar, kAyudaAzarSi, kAyudaAzarNo, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucionSi, kAyudaPersecucionNo, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
+    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kAzar, kAyudaAzar, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucionSi, kAyudaPersecucionNo, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
   }
   textos += copias::TextosDelMenu();
   textos += actualizacion::Textos();
