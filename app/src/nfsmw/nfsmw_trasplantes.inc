@@ -1,5 +1,9 @@
 // The other editions' own code (docs/editions.md): the Spanish function calls the edition's. nfsmw_ediciones.cpp
 // includes it at the end. Generated: do not edit by hand.
+//
+// Left out: 82626370, 826266D8, 82626758 and 82626840 (Japanese, Korean and Chinese). They are the Spanish functions; their
+// copies kept a wrong address (0x82A2DE10 for 0x82A2D9F8) and cleared AIGoalPursuit's constructor there, so the game
+// closed when a pursuit started. Their code leaves the tree at the next code generation.
 
 REX_EXTERN(__imp__sub_82233210);
 REX_EXTERN(sub_82CA3F00);
@@ -135,22 +139,6 @@ REX_EXTERN(__imp__sub_8257DEE0);
 REX_EXTERN(sub_82CAB210);
 REX_EXTERN(sub_82CB2B90);
 REX_EXTERN(sub_82CBA740);
-REX_EXTERN(__imp__sub_82626370);
-REX_EXTERN(sub_82CAB350);
-REX_EXTERN(sub_82CB2CD0);
-REX_EXTERN(sub_82CBA880);
-REX_EXTERN(__imp__sub_826266D8);
-REX_EXTERN(sub_82CAB560);
-REX_EXTERN(sub_82CB2EE0);
-REX_EXTERN(sub_82CBAA90);
-REX_EXTERN(__imp__sub_82626758);
-REX_EXTERN(sub_82CAB5E0);
-REX_EXTERN(sub_82CB2F60);
-REX_EXTERN(sub_82CBAB10);
-REX_EXTERN(__imp__sub_82626840);
-REX_EXTERN(sub_82CAB680);
-REX_EXTERN(sub_82CB3000);
-REX_EXTERN(sub_82CBABB0);
 
 // Japonesa 82233210, Coreana 82233210, China tradicional 82233210
 REX_HOOK_RAW(sub_82233210) {
@@ -788,82 +776,6 @@ REX_HOOK_RAW(sub_8257DEE0) {
       return;
   }
   __imp__sub_8257DEE0(ctx, base);
-}
-
-// Japonesa 82626240, Coreana 826264E8, China tradicional 82626708
-REX_HOOK_RAW(sub_82626370) {
-  switch (nfsmw::ediciones::Variante()) {
-    case 3:
-      nfsmw::ediciones::Visto(0x82626370, 0x82CAB350);
-      sub_82CAB350(ctx, base);
-      return;
-    case 4:
-      nfsmw::ediciones::Visto(0x82626370, 0x82CB2CD0);
-      sub_82CB2CD0(ctx, base);
-      return;
-    case 5:
-      nfsmw::ediciones::Visto(0x82626370, 0x82CBA880);
-      sub_82CBA880(ctx, base);
-      return;
-  }
-  __imp__sub_82626370(ctx, base);
-}
-
-// Japonesa 826265A8, Coreana 82626850, China tradicional 82626A70
-REX_HOOK_RAW(sub_826266D8) {
-  switch (nfsmw::ediciones::Variante()) {
-    case 3:
-      nfsmw::ediciones::Visto(0x826266D8, 0x82CAB560);
-      sub_82CAB560(ctx, base);
-      return;
-    case 4:
-      nfsmw::ediciones::Visto(0x826266D8, 0x82CB2EE0);
-      sub_82CB2EE0(ctx, base);
-      return;
-    case 5:
-      nfsmw::ediciones::Visto(0x826266D8, 0x82CBAA90);
-      sub_82CBAA90(ctx, base);
-      return;
-  }
-  __imp__sub_826266D8(ctx, base);
-}
-
-// Japonesa 82626628, Coreana 826268D0, China tradicional 82626AF0
-REX_HOOK_RAW(sub_82626758) {
-  switch (nfsmw::ediciones::Variante()) {
-    case 3:
-      nfsmw::ediciones::Visto(0x82626758, 0x82CAB5E0);
-      sub_82CAB5E0(ctx, base);
-      return;
-    case 4:
-      nfsmw::ediciones::Visto(0x82626758, 0x82CB2F60);
-      sub_82CB2F60(ctx, base);
-      return;
-    case 5:
-      nfsmw::ediciones::Visto(0x82626758, 0x82CBAB10);
-      sub_82CBAB10(ctx, base);
-      return;
-  }
-  __imp__sub_82626758(ctx, base);
-}
-
-// Japonesa 82626710, Coreana 826269B8, China tradicional 82626BD8
-REX_HOOK_RAW(sub_82626840) {
-  switch (nfsmw::ediciones::Variante()) {
-    case 3:
-      nfsmw::ediciones::Visto(0x82626840, 0x82CAB680);
-      sub_82CAB680(ctx, base);
-      return;
-    case 4:
-      nfsmw::ediciones::Visto(0x82626840, 0x82CB3000);
-      sub_82CB3000(ctx, base);
-      return;
-    case 5:
-      nfsmw::ediciones::Visto(0x82626840, 0x82CBABB0);
-      sub_82CBABB0(ctx, base);
-      return;
-  }
-  __imp__sub_82626840(ctx, base);
 }
 
 // Without a Spanish function (only called by other transplanted ones): Traditional Chinese 822BA518 -> 82CB4B20,
