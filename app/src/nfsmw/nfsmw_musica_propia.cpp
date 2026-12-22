@@ -58,6 +58,7 @@ extern "C" {
 #endif
 
 #include "nfsmw_audio_nativo.h"
+#include "nfsmw_musica_azar.h"
 #include "nfsmw_musica_mega.h"
 
 REXCVAR_DEFINE_BOOL(nfsmw_musica_propia, true, "NFSMW",
@@ -66,6 +67,9 @@ REXCVAR_DEFINE_BOOL(nfsmw_musica_propia, true, "NFSMW",
 REXCVAR_DEFINE_STRING(nfsmw_musica_modo, "mezclar", "NFSMW",
                       "Con canciones propias en la carpeta music: \"mezclar\" (una propia y una del juego, por turnos), "
                       "\"propias\" (solo las propias) o \"juego\" (solo las del juego)");
+REXCVAR_DEFINE_BOOL(nfsmw_musica_azar, false, "NFSMW",
+                    "The player's own songs play in random order, none again until all have played. false: by file name. "
+                    "Changes from the next song");
 REXCVAR_DEFINE_STRING(nfsmw_musica_mega, "", "NFSMW",
                       "Enlace de una carpeta de MEGA con canciones MP3 (https://mega.nz/folder/...#...): suenan bajadas de "
                       "internet en vez de las de la carpeta music, sin ocupar la SD. Vacio: las de la carpeta music");
@@ -1233,6 +1237,29 @@ bool PrepararCancion(Cancion& c) {
 
 bool Usable(const Cancion& c) { return !c.fallida && !c.quitada; }
 
+// The order of the player's own songs: by file name (g_turno) or random (g_cola_azar). All of it with g_mutex held.
+nfsmw::musica::ColaAzar g_cola_azar(
+    uint32_t(std::chrono::system_clock::now().time_since_epoch().count() ^
+             (std::chrono::steady_clock::now().time_since_epoch().count() >> 3)));
+bool g_azar = false;  // the order in use; the menu's option changes it at the next song
+void AjustarOrden(int n) {
+  const bool azar = REXCVAR_GET(nfsmw_musica_azar);
+  if (azar != g_azar) {
+    const int sonando = g_sonando.load(std::memory_order_acquire);
+    if (azar) {
+      g_cola_azar.Reiniciar(sonando);
+    } else if (sonando >= 0) {
+      g_turno.store(sonando + 1, std::memory_order_relaxed);
+    }
+    g_azar = azar;
+  }
+  if (azar) g_cola_azar.Ajustar(n, [](int i) { return Usable(g_canciones[size_t(i)]); });
+}
+int Candidatas(int n) { return g_azar ? g_cola_azar.Quedan() : n; }
+int Candidata(int k, int n) {  // the one whose turn it is (k = 0) and those after it
+  return g_azar ? g_cola_azar.En(k) : (g_turno.load(std::memory_order_relaxed) + k) % n;
+}
+
 // The songs that have to be in the guest's memory: the one playing, the one about to play, the next two of the order
 // that can be used and the last two of the player's in the history (the current one and that of "previous"). With
 // g_mutex held.
@@ -1243,9 +1270,9 @@ std::vector<int> Ventana(int n) {
   };
   poner(g_sonando.load(std::memory_order_acquire));
   poner(g_pendiente.load(std::memory_order_acquire));
-  const int turno = g_turno.load(std::memory_order_relaxed);
-  for (int k = 0, puestas = 0; k < n && puestas < 2; ++k) {
-    const int i = (turno + k) % n;
+  AjustarOrden(n);
+  for (int k = 0, puestas = 0, de = Candidatas(n); k < de && puestas < 2; ++k) {
+    const int i = Candidata(k, n);
     if (!Usable(g_canciones[size_t(i)])) continue;
     poner(i);
     ++puestas;
@@ -1274,6 +1301,32 @@ int CargadaDesde(int desde) {
   return -1;
 }
 
+// The same from the one whose turn it is, in the order in use (by file name or random).
+int CargadaDelOrden() {
+  std::lock_guard<std::mutex> l(g_mutex);
+  const int n = int(g_canciones.size());
+  const int sonando = g_sonando.load(std::memory_order_acquire);
+  if (n > 0) AjustarOrden(n);
+  for (int k = 0, de = n > 0 ? Candidatas(n) : 0; k < de; ++k) {
+    const int i = Candidata(k, n);
+    const Cancion& c = g_canciones[size_t(i)];
+    if (c.direccion && !c.quitada && (i != sonando || (k == 0 && !g_azar) || n == 1)) return i;
+  }
+  return -1;
+}
+
+// The song chosen: the order goes on from it.
+void OrdenDesde(int propia, bool anterior) {
+  std::lock_guard<std::mutex> l(g_mutex);
+  g_turno.store(propia + 1, std::memory_order_relaxed);
+  if (!g_azar) return;
+  if (anterior) {
+    g_cola_azar.Volver(propia);
+  } else {
+    g_cola_azar.Elegida(propia);
+  }
+}
+
 // (MEGA) With the player's songs only, the next song is waited for until it is prepared (one from MEGA takes some 20
 // s the first time); meanwhile the current one goes on.
 int SiguienteSinPreparar() {
@@ -1281,9 +1334,9 @@ int SiguienteSinPreparar() {
   std::lock_guard<std::mutex> l(g_mutex);
   const int n = int(g_canciones.size());
   if (n < 2) return -1;
-  const int turno = g_turno.load(std::memory_order_relaxed);
-  for (int k = 0; k < n; ++k) {
-    const int i = (turno + k) % n;
+  AjustarOrden(n);
+  for (int k = 0, de = Candidatas(n); k < de; ++k) {
+    const int i = Candidata(k, n);
     if (Usable(g_canciones[size_t(i)])) return g_canciones[size_t(i)].direccion ? -1 : i;
   }
   return -1;
@@ -1707,10 +1760,10 @@ REX_HOOK_RAW(sub_825C5030) {
     propia = CargadaDesde(g_forzar_indice.load(std::memory_order_acquire) % listas);
     anterior = true;
   } else if (forzar != 0 && listas > 0 && eatrax >= 0 && DecisionCancion()) {
-    propia = CargadaDesde(g_turno.load(std::memory_order_relaxed) % listas);
+    propia = CargadaDelOrden();
   }
   if (propia >= 0) {
-    g_turno.store(propia + 1, std::memory_order_relaxed);
+    OrdenDesde(propia, anterior);
     g_pendiente.store(propia, std::memory_order_release);
     g_aviso.store(propia, std::memory_order_release);
     Anotar(true, propia);

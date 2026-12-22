@@ -586,6 +586,49 @@ const char* const kAyudaCanciones[blur::kMenuLanguages] = {
     "游戏中播放哪些歌曲。从下一首开始生效。没有自己的歌曲时播放游戏的歌曲。",
     "遊戲中播放哪些歌曲。從下一首開始生效。沒有自己的歌曲時播放遊戲的歌曲。",
 };
+// The player's own songs in random order (nfsmw_musica_azar), under which songs play.
+const char* const kAzar[blur::kMenuLanguages] = {
+    "Shuffle My Songs",
+    "Mes chansons en aléatoire",
+    "Meine Songs zufällig",
+    "Mie canzoni in ordine casuale",
+    "Mis canciones al azar",
+    "Moje utwory losowo",
+    "Мои песни вперемешку",
+    "Minhas músicas em ordem aleatória",
+    "自分の曲をシャッフル",
+    "내 노래 무작위 재생",
+    "随机播放我的歌曲",
+    "隨機播放我的歌曲",
+};
+const char* const kAyudaAzarSi[blur::kMenuLanguages] = {
+    "Your songs play in random order. None repeats until all have played. Changes from the next song.",
+    "Vos chansons passent dans un ordre aléatoire. Aucune ne se répète avant que toutes soient passées. Change à la chanson suivante.",
+    "Deine Songs laufen in zufälliger Reihenfolge. Keiner wiederholt sich, bis alle gelaufen sind. Gilt ab dem nächsten Song.",
+    "Le tue canzoni suonano in ordine casuale. Nessuna si ripete finché non sono passate tutte. Cambia dalla prossima canzone.",
+    "Tus canciones suenan al azar. No se repite ninguna hasta que han sonado todas. Cambia en la siguiente canción.",
+    "Twoje utwory grają w losowej kolejności. Żaden się nie powtórzy, dopóki nie zagrają wszystkie. Zmiana od następnego utworu.",
+    "Ваши песни звучат в случайном порядке. Ни одна не повторится, пока не прозвучат все. Меняется со следующей песни.",
+    "Suas músicas tocam em ordem aleatória. Nenhuma se repete até todas tocarem. Muda na próxima música.",
+    "自分の曲がランダムな順番で流れます。すべて流れるまで同じ曲は繰り返しません。次の曲から変わります。",
+    "내 노래가 무작위 순서로 나옵니다. 모두 나올 때까지 같은 노래는 반복되지 않습니다. 다음 노래부터 바뀝니다.",
+    "您的歌曲按随机顺序播放。全部播放完之前不会重复。从下一首开始生效。",
+    "您的歌曲按隨機順序播放。全部播放完之前不會重複。從下一首開始生效。",
+};
+const char* const kAyudaAzarNo[blur::kMenuLanguages] = {
+    "Your songs play in order by file name. Changes from the next song.",
+    "Vos chansons passent dans l'ordre des noms de fichier. Change à la chanson suivante.",
+    "Deine Songs laufen in der Reihenfolge der Dateinamen. Gilt ab dem nächsten Song.",
+    "Le tue canzoni suonano in ordine di nome del file. Cambia dalla prossima canzone.",
+    "Tus canciones suenan por orden del nombre del archivo. Cambia en la siguiente canción.",
+    "Twoje utwory grają w kolejności nazw plików. Zmiana od następnego utworu.",
+    "Ваши песни звучат по порядку имён файлов. Меняется со следующей песни.",
+    "Suas músicas tocam na ordem do nome do arquivo. Muda na próxima música.",
+    "自分の曲がファイル名の順番で流れます。次の曲から変わります。",
+    "내 노래가 파일 이름 순서로 나옵니다. 다음 노래부터 바뀝니다.",
+    "您的歌曲按文件名顺序播放。从下一首开始生效。",
+    "您的歌曲按檔名順序播放。從下一首開始生效。",
+};
 const char* const kVolumen[blur::kMenuLanguages] = {
     "Race Music Volume",
     "Volume de la musique en course",
@@ -700,6 +743,15 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
                {kMias[i], "propias", "\"propias\""},
                {kDelJuego[i], "juego", "\"juego\""}};
   filas.push_back(std::move(c));
+  Fila z;
+  z.label = kAzar[i];
+  z.key = "nfsmw_musica_azar";
+  z.help = kAyudaAzarNo[i];
+  z.choice_help = {kAyudaAzarSi[i], kAyudaAzarNo[i]};
+  z.always_in_file = false;
+  z.choices = {{blur::GameMenuText(blur::C_ON), "true", "true"}, {blur::GameMenuText(blur::C_OFF), "false", "false"}};
+  z.default_choice = 1;  // by file name, as before
+  filas.push_back(std::move(z));
   Fila v;
   v.label = kVolumen[i];
   v.key = "nfsmw_musica_ganancia_db";
@@ -785,7 +837,7 @@ void Preparar() {
     textos += kAyudaLimite[i];
     textos += kAyudaMsaa[i];
     textos += kAyudaLsfg[i];
-    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucionSi, kAyudaPersecucionNo, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
+    for (const auto& t : {kMusica, kCanciones, kAmbas, kMias, kDelJuego, kAyudaCanciones, kAzar, kAyudaAzarSi, kAyudaAzarNo, kVolumen, kAyudaVolumen, kVolumenMotor, kAyudaVolumenMotor, kPersecucion, kAyudaPersecucionSi, kAyudaPersecucionNo, kStick, kAlta, kPersonal, kAyudaStickOriginal, kAyudaStickAlta, kAyudaStickPersonal, kZona, kAnti, kExterior, kCurva, kAyudaZona, kAyudaAnti, kAyudaExterior, kAyudaCurva, kImagen, kDesenfoque, kAyudaDesenfoque, kFiltro, kAyudaFiltro, kOriginal, kSuave, kCielo, kNatural, kAyudaCielo}) textos += t[i];
   }
   textos += copias::TextosDelMenu();
   textos += actualizacion::Textos();

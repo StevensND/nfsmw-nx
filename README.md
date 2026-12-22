@@ -98,7 +98,7 @@ is saved for the next time. While it is open, the controls go to the menu and no
 - **Picture**: antialiasing for handheld and docked (SMAA, FXAA, MSAA 2x or 4x), motion blur, the yellow filter (the
   game's "visual treatment") and the sky glow.
 - **Controls**: the left stick's sensitivity (Original, High or Custom, with its dead zones) and the button layout.
-- **Music**: your own songs, the volume and what is playing.
+- **Audio**: your own songs, shuffle, the music and car engine volumes and the pursuit music.
 - **Saves**: create, restore and delete copies of your save.
 
 The rest of the settings are in `nfsmw.toml`, next to the NRO.
@@ -108,8 +108,11 @@ The rest of the settings are in `nfsmw.toml`, next to the NRO.
 Your MP3 files play in the races with the game's own song notice. Two ways to add them:
 
 - copy them to `sdmc:/switch/nfsmw-nx/music/`;
-- or link a folder of your own [MEGA](https://mega.nz) account: in the menu, **Music > Link with MEGA**, scan the QR code
+- or link a folder of your own [MEGA](https://mega.nz) account: in the menu, **Audio > Link with MEGA**, scan the QR code
   with your phone and paste the folder's link. Songs you add to it later show up by themselves.
+
+They play in file name order. With **Shuffle My Songs**, in the menu, they play in random order and none repeats until all
+of them have played.
 
 **ZR + Right**: next song. **ZR + Left**: previous song. **ZR + Down**: pause.
 
