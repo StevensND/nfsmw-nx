@@ -586,48 +586,53 @@ const char* const kAyudaCanciones[blur::kMenuLanguages] = {
     "游戏中播放哪些歌曲。从下一首开始生效。没有自己的歌曲时播放游戏的歌曲。",
     "遊戲中播放哪些歌曲。從下一首開始生效。沒有自己的歌曲時播放遊戲的歌曲。",
 };
-// The player's own songs in random order (nfsmw_musica_azar), under which songs play.
+// "Enabled" and "Disabled" for the Audio tab where the menu's own words are Yes and No (nullptr: the menu's).
+const char* const kActivado[blur::kMenuLanguages] = {nullptr, nullptr, nullptr, "Attivato", "Activado", nullptr,
+                                                     nullptr, "Ativado", nullptr, nullptr, nullptr, nullptr};
+const char* const kDesactivado[blur::kMenuLanguages] = {nullptr, nullptr, nullptr, "Disattivato", "Desactivado", nullptr,
+                                                        nullptr, "Desativado", nullptr, nullptr, nullptr, nullptr};
+// Random or alphabetical order (nfsmw_musica_azar), under which songs play.
 const char* const kAzar[blur::kMenuLanguages] = {
-    "Shuffle My Songs",
-    "Mes chansons en aléatoire",
-    "Meine Songs zufällig",
-    "Mie canzoni in ordine casuale",
-    "Mis canciones al azar",
-    "Moje utwory losowo",
-    "Мои песни вперемешку",
-    "Minhas músicas em ordem aleatória",
-    "自分の曲をシャッフル",
-    "내 노래 무작위 재생",
-    "随机播放我的歌曲",
-    "隨機播放我的歌曲",
+    "Shuffle Songs",
+    "Chansons en aléatoire",
+    "Songs zufällig",
+    "Canzoni in ordine casuale",
+    "Canciones al azar",
+    "Utwory losowo",
+    "Песни вперемешку",
+    "Músicas em ordem aleatória",
+    "曲をシャッフル",
+    "노래 무작위 재생",
+    "随机播放歌曲",
+    "隨機播放歌曲",
 };
 const char* const kAyudaAzarSi[blur::kMenuLanguages] = {
-    "Your songs play in random order. None repeats until all have played. Changes from the next song.",
-    "Vos chansons passent dans un ordre aléatoire. Aucune ne se répète avant que toutes soient passées. Change à la chanson suivante.",
-    "Deine Songs laufen in zufälliger Reihenfolge. Keiner wiederholt sich, bis alle gelaufen sind. Gilt ab dem nächsten Song.",
-    "Le tue canzoni suonano in ordine casuale. Nessuna si ripete finché non sono passate tutte. Cambia dalla prossima canzone.",
-    "Tus canciones suenan al azar. No se repite ninguna hasta que han sonado todas. Cambia en la siguiente canción.",
-    "Twoje utwory grają w losowej kolejności. Żaden się nie powtórzy, dopóki nie zagrają wszystkie. Zmiana od następnego utworu.",
-    "Ваши песни звучат в случайном порядке. Ни одна не повторится, пока не прозвучат все. Меняется со следующей песни.",
-    "Suas músicas tocam em ordem aleatória. Nenhuma se repete até todas tocarem. Muda na próxima música.",
-    "自分の曲がランダムな順番で流れます。すべて流れるまで同じ曲は繰り返しません。次の曲から変わります。",
-    "내 노래가 무작위 순서로 나옵니다. 모두 나올 때까지 같은 노래는 반복되지 않습니다. 다음 노래부터 바뀝니다.",
-    "您的歌曲按随机顺序播放。全部播放完之前不会重复。从下一首开始生效。",
-    "您的歌曲按隨機順序播放。全部播放完之前不會重複。從下一首開始生效。",
+    "The songs play in random order.",
+    "Les chansons passent dans un ordre aléatoire.",
+    "Die Songs laufen in zufälliger Reihenfolge.",
+    "Le canzoni vengono riprodotte in ordine casuale.",
+    "Las canciones se reproducen aleatoriamente.",
+    "Utwory są odtwarzane losowo.",
+    "Песни звучат в случайном порядке.",
+    "As músicas tocam em ordem aleatória.",
+    "曲がランダムな順番で流れます。",
+    "노래가 무작위 순서로 재생됩니다.",
+    "歌曲按随机顺序播放。",
+    "歌曲按隨機順序播放。",
 };
 const char* const kAyudaAzarNo[blur::kMenuLanguages] = {
-    "Your songs play in order by file name. Changes from the next song.",
-    "Vos chansons passent dans l'ordre des noms de fichier. Change à la chanson suivante.",
-    "Deine Songs laufen in der Reihenfolge der Dateinamen. Gilt ab dem nächsten Song.",
-    "Le tue canzoni suonano in ordine di nome del file. Cambia dalla prossima canzone.",
-    "Tus canciones suenan por orden del nombre del archivo. Cambia en la siguiente canción.",
-    "Twoje utwory grają w kolejności nazw plików. Zmiana od następnego utworu.",
-    "Ваши песни звучат по порядку имён файлов. Меняется со следующей песни.",
-    "Suas músicas tocam na ordem do nome do arquivo. Muda na próxima música.",
-    "自分の曲がファイル名の順番で流れます。次の曲から変わります。",
-    "내 노래가 파일 이름 순서로 나옵니다. 다음 노래부터 바뀝니다.",
-    "您的歌曲按文件名顺序播放。从下一首开始生效。",
-    "您的歌曲按檔名順序播放。從下一首開始生效。",
+    "The songs play in alphabetical order.",
+    "Les chansons passent dans l'ordre alphabétique.",
+    "Die Songs laufen in alphabetischer Reihenfolge.",
+    "Le canzoni vengono riprodotte in ordine alfabetico.",
+    "Las canciones se reproducen en orden alfabético.",
+    "Utwory są odtwarzane w kolejności alfabetycznej.",
+    "Песни звучат в алфавитном порядке.",
+    "As músicas tocam em ordem alfabética.",
+    "曲がアルファベット順に流れます。",
+    "노래가 알파벳 순서로 재생됩니다.",
+    "歌曲按字母顺序播放。",
+    "歌曲按字母順序播放。",
 };
 const char* const kVolumen[blur::kMenuLanguages] = {
     "Race Music Volume",
@@ -734,6 +739,8 @@ const char* const kAyudaPersecucionNo[blur::kMenuLanguages] = {
 // The Music tab.
 std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   const int i = idioma >= 0 && idioma < blur::kMenuLanguages ? idioma : 0;
+  const char* const si = kActivado[i] ? kActivado[i] : blur::GameMenuText(blur::C_ON);
+  const char* const no = kDesactivado[i] ? kDesactivado[i] : blur::GameMenuText(blur::C_OFF);
   Fila c;
   c.label = kCanciones[i];
   c.key = "nfsmw_musica_modo";
@@ -749,8 +756,8 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   z.help = kAyudaAzarNo[i];
   z.choice_help = {kAyudaAzarSi[i], kAyudaAzarNo[i]};
   z.always_in_file = false;
-  z.choices = {{blur::GameMenuText(blur::C_ON), "true", "true"}, {blur::GameMenuText(blur::C_OFF), "false", "false"}};
-  z.default_choice = 1;  // by file name, as before
+  z.choices = {{si, "true", "true"}, {no, "false", "false"}};
+  z.default_choice = 1;  // alphabetical
   filas.push_back(std::move(z));
   Fila v;
   v.label = kVolumen[i];
@@ -786,7 +793,7 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   p.help = kAyudaPersecucionSi[i];
   p.choice_help = {kAyudaPersecucionSi[i], kAyudaPersecucionNo[i]};  // the help says what the current value does
   p.always_in_file = false;
-  p.choices = {{blur::GameMenuText(blur::C_ON), "true", "true"}, {blur::GameMenuText(blur::C_OFF), "false", "false"}};
+  p.choices = {{si, "true", "true"}, {no, "false", "false"}};
   p.default_choice = 0;
   filas.push_back(std::move(p));
   filas.push_back(vincular::FilaDelMenu(i));

@@ -1,4 +1,4 @@
-// The player's own songs in random order. A queue of rounds: each round plays every song once, shuffled, and the first ones
+// The songs in random order, the player's own and the game's. A queue of rounds: each round plays every song once, shuffled, and the first ones
 // of a round are not the last ones of the round before. The queue runs ahead of the song that plays, so that the window of
 // nfsmw_musica_propia.cpp prepares the next two. No lock here: the caller holds the songs' mutex.
 #pragma once
@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace nfsmw::musica {
@@ -104,5 +105,40 @@ class ColaAzar {
   int conocidas_ = 0;
   std::mt19937 azar_;
 };
+
+// Alphabetical order by the title the notice shows (Latin-1): no case, no accents, no leading punctuation.
+inline std::string ClaveTitulo(const std::string& titulo) {
+  static constexpr char kSinAcento[] = "aaaaaaaceeeeiiiidnooooo ouuuuypsaaaaaaaceeeeiiiidnooooo ouuuuypy";
+  std::string k;
+  for (const char ch : titulo) {
+    uint8_t b = uint8_t(ch);
+    if (b >= 0xC0) b = uint8_t(kSinAcento[b - 0xC0]);
+    if (b >= 'A' && b <= 'Z') b = uint8_t(b + 32);
+    if (k.empty() && !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'))) continue;
+    k.push_back(char(b));
+  }
+  return k;
+}
+
+// A song in that order; with the same title, the player's own first and then by number.
+struct Puesto {
+  std::string clave;
+  bool juego = false;
+  int indice = -1;
+  bool operator<(const Puesto& o) const {
+    if (clave != o.clave) return clave < o.clave;
+    if (juego != o.juego) return !juego;
+    return indice < o.indice;
+  }
+};
+
+// true if, going on from `ultima` and starting again after the end, `a` comes before `b`.
+inline bool VaAntes(const Puesto& a, const Puesto& b, const Puesto* ultima) {
+  if (ultima) {
+    const bool a_despues = *ultima < a, b_despues = *ultima < b;
+    if (a_despues != b_despues) return a_despues;
+  }
+  return a < b;
+}
 
 }  // namespace nfsmw::musica

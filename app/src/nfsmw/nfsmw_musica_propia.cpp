@@ -68,8 +68,8 @@ REXCVAR_DEFINE_STRING(nfsmw_musica_modo, "mezclar", "NFSMW",
                       "Con canciones propias en la carpeta music: \"mezclar\" (una propia y una del juego, por turnos), "
                       "\"propias\" (solo las propias) o \"juego\" (solo las del juego)");
 REXCVAR_DEFINE_BOOL(nfsmw_musica_azar, false, "NFSMW",
-                    "The player's own songs play in random order, none again until all have played. false: by file name. "
-                    "Changes from the next song");
+                    "The songs, the player's own and the game's, play in random order, none again until all have played. "
+                    "false: alphabetical order by title. Changes from the next song");
 REXCVAR_DEFINE_STRING(nfsmw_musica_mega, "", "NFSMW",
                       "Enlace de una carpeta de MEGA con canciones MP3 (https://mega.nz/folder/...#...): suenan bajadas de "
                       "internet en vez de las de la carpeta music, sin ocupar la SD. Vacio: las de la carpeta music");
@@ -833,7 +833,6 @@ std::thread g_hilo;  // persistent: on the Switch a detached thread closes the g
 std::atomic<int> g_pendiente{-1};     // the player's song that replaces the next music Play
 std::atomic<int> g_sonando{-1};       // the player's song on the stream track
 std::atomic<uint32_t> g_pista_flujo{0};  // the stream track (Play r3) while the player's song plays
-std::atomic<int> g_turno{0};
 std::atomic<bool> g_fin_anotado{false};
 std::atomic<bool> g_aviso_rapido{false};  // song changed with the controller: its notice without the 5 s wait
 std::atomic<int> g_aviso{-1};  // the player's song whose title goes in the EA Trax notice (that of the last event)
@@ -1237,27 +1236,123 @@ bool PrepararCancion(Cancion& c) {
 
 bool Usable(const Cancion& c) { return !c.fallida && !c.quitada; }
 
-// The order of the player's own songs: by file name (g_turno) or random (g_cola_azar). All of it with g_mutex held.
-nfsmw::musica::ColaAzar g_cola_azar(
-    uint32_t(std::chrono::system_clock::now().time_since_epoch().count() ^
-             (std::chrono::steady_clock::now().time_since_epoch().count() >> 3)));
+// The order of the songs, the player's own and the game's: random, or alphabetical by the title the notice shows. With
+// `mezclar` the alphabetical order is a single one for both. All of it with g_mutex held.
+using nfsmw::musica::Puesto;
+const uint32_t g_semilla = uint32_t(std::chrono::system_clock::now().time_since_epoch().count() ^
+                                    (std::chrono::steady_clock::now().time_since_epoch().count() >> 3));
+nfsmw::musica::ColaAzar g_cola_azar(g_semilla);
 bool g_azar = false;  // the order in use; the menu's option changes it at the next song
+Puesto g_ultima_propia, g_ultima_juego;  // the last one of each kind that started (indice -1: none)
+bool g_ultima_es_juego = false;
+std::vector<Puesto> g_alfabetico;    // the player's own, sorted
+std::vector<std::string> g_titulos;  // the titles they were sorted by
+size_t g_inicio = 0;
+
+bool Mezcladas() {
+  const std::string modo = REXCVAR_GET(nfsmw_musica_modo);
+  return modo != "propias" && modo != "juego";
+}
+
+// Where the alphabetical order of the own songs or the game's goes on from (nullptr: from the start).
+const Puesto* UltimaDe(bool juego) {
+  const Puesto& u = (Mezcladas() ? g_ultima_es_juego : juego) ? g_ultima_juego : g_ultima_propia;
+  return u.indice >= 0 ? &u : nullptr;
+}
+
 void AjustarOrden(int n) {
   const bool azar = REXCVAR_GET(nfsmw_musica_azar);
-  if (azar != g_azar) {
-    const int sonando = g_sonando.load(std::memory_order_acquire);
-    if (azar) {
-      g_cola_azar.Reiniciar(sonando);
-    } else if (sonando >= 0) {
-      g_turno.store(sonando + 1, std::memory_order_relaxed);
-    }
-    g_azar = azar;
+  if (azar && !g_azar) g_cola_azar.Reiniciar(g_ultima_propia.indice);
+  g_azar = azar;
+  if (azar) {
+    g_cola_azar.Ajustar(n, [](int i) { return Usable(g_canciones[size_t(i)]); });
+    return;
   }
-  if (azar) g_cola_azar.Ajustar(n, [](int i) { return Usable(g_canciones[size_t(i)]); });
+  bool cambia = g_titulos.size() != size_t(n);
+  g_titulos.resize(size_t(n));
+  for (int i = 0; i < n; ++i) {
+    const std::string& t = g_canciones[size_t(i)].titulo;
+    if (g_titulos[size_t(i)] == t) continue;
+    g_titulos[size_t(i)] = t;
+    cambia = true;
+  }
+  if (cambia) {
+    g_alfabetico.clear();
+    for (int i = 0; i < n; ++i) g_alfabetico.push_back({nfsmw::musica::ClaveTitulo(g_titulos[size_t(i)]), false, i});
+    std::sort(g_alfabetico.begin(), g_alfabetico.end());
+  }
+  const Puesto* ultima = UltimaDe(false);
+  g_inicio = ultima ? size_t(std::upper_bound(g_alfabetico.begin(), g_alfabetico.end(), *ultima) - g_alfabetico.begin()) : 0;
 }
 int Candidatas(int n) { return g_azar ? g_cola_azar.Quedan() : n; }
 int Candidata(int k, int n) {  // the one whose turn it is (k = 0) and those after it
-  return g_azar ? g_cola_azar.En(k) : (g_turno.load(std::memory_order_relaxed) + k) % n;
+  return g_azar ? g_cola_azar.En(k) : g_alfabetico[(g_inicio + size_t(k)) % size_t(n)].indice;
+}
+
+// The game's songs: the EA Trax list in use (row 0 in the menus, 1 in the races) and the songs it has on, one bit each
+// (TraxMask; the game looks at 28 only).
+constexpr uint32_t kListaEATrax = 0x82A327B0;
+constexpr int kMaxEATrax = 28;
+std::atomic<int> g_fila_eatrax{-1};
+nfsmw::musica::ColaAzar g_azar_juego[2] = {nfsmw::musica::ColaAzar(g_semilla ^ 0x9E3779B9u),
+                                           nfsmw::musica::ColaAzar(g_semilla ^ 0x7F4A7C15u)};
+uint32_t g_mascara_azar[2] = {};  // the one each queue was made with (0: none)
+
+uint32_t MascaraEATrax(uint8_t* base, int fila) {
+  if (fila < 0 || fila > 1) return 0;
+  const uint32_t inicio = Leer32(base, kVectorEATrax + 4), fin = Leer32(base, kVectorEATrax + 8);
+  if (!inicio || fin <= inicio) return 0;
+  const int n = std::min(int((fin - inicio) / 4), kMaxEATrax);
+  return Leer32(base, kListaEATrax + uint32_t(fila) * 24) & ((1u << n) - 1);
+}
+
+Puesto PuestoEATrax(uint8_t* base, int indice) {
+  const uint32_t info = Leer32(base, Leer32(base, kVectorEATrax + 4) + 4 * uint32_t(indice));
+  const uint32_t texto = info ? Leer32(base, info) : 0;
+  std::string titulo;
+  for (uint32_t k = 0; texto && k < 128; ++k) {
+    const char ch = char(*nfsmw::audio_nativo::Dir(base, texto + k));
+    if (!ch) break;
+    titulo.push_back(ch);
+  }
+  return {nfsmw::musica::ClaveTitulo(titulo), true, indice};
+}
+
+// The game's song whose turn it is (indice -1: none).
+Puesto SiguienteEATrax(uint8_t* base, int fila) {
+  Puesto mejor;
+  const uint32_t mascara = MascaraEATrax(base, fila);
+  if (!mascara) return mejor;
+  if (REXCVAR_GET(nfsmw_musica_azar)) {
+    auto& cola = g_azar_juego[fila];
+    if (g_mascara_azar[fila] != mascara) cola.Reiniciar(g_ultima_juego.indice);
+    g_mascara_azar[fila] = mascara;
+    cola.Ajustar(kMaxEATrax, [&](int i) { return (mascara >> i & 1) != 0; });
+    return cola.Quedan() > 0 ? PuestoEATrax(base, cola.En(0)) : mejor;
+  }
+  g_mascara_azar[0] = g_mascara_azar[1] = 0;  // new queues when it goes back to random
+  const Puesto* ultima = UltimaDe(true);
+  for (int i = 0; i < kMaxEATrax; ++i) {
+    if (!(mascara >> i & 1)) continue;
+    Puesto p = PuestoEATrax(base, i);
+    if (mejor.indice < 0 || nfsmw::musica::VaAntes(p, mejor, ultima)) mejor = std::move(p);
+  }
+  return mejor;
+}
+
+// One of the game's starts: the order goes on from it. The game can send its event more than once.
+void OrdenDesdeEATrax(uint8_t* base, int indice, bool anterior) {
+  std::lock_guard<std::mutex> l(g_mutex);
+  if (!anterior && g_ultima_es_juego && g_ultima_juego.indice == indice) return;
+  g_ultima_juego = PuestoEATrax(base, indice);
+  g_ultima_es_juego = true;
+  const int fila = g_fila_eatrax.load(std::memory_order_acquire);
+  if (fila < 0 || fila > 1 || !g_mascara_azar[fila]) return;
+  if (anterior) {
+    g_azar_juego[fila].Volver(indice);
+  } else {
+    g_azar_juego[fila].Elegida(indice);
+  }
 }
 
 // The songs that have to be in the guest's memory: the one playing, the one about to play, the next two of the order
@@ -1301,24 +1396,39 @@ int CargadaDesde(int desde) {
   return -1;
 }
 
-// The same from the one whose turn it is, in the order in use (by file name or random).
-int CargadaDelOrden() {
-  std::lock_guard<std::mutex> l(g_mutex);
+// The same from the one whose turn it is, in the order in use (random or alphabetical). With g_mutex held.
+int CargadaQueToca() {
   const int n = int(g_canciones.size());
   const int sonando = g_sonando.load(std::memory_order_acquire);
   if (n > 0) AjustarOrden(n);
   for (int k = 0, de = n > 0 ? Candidatas(n) : 0; k < de; ++k) {
     const int i = Candidata(k, n);
     const Cancion& c = g_canciones[size_t(i)];
-    if (c.direccion && !c.quitada && (i != sonando || (k == 0 && !g_azar) || n == 1)) return i;
+    if (c.direccion && !c.quitada && (i != sonando || n == 1)) return i;
   }
   return -1;
+}
+int CargadaDelOrden() {
+  std::lock_guard<std::mutex> l(g_mutex);
+  return CargadaQueToca();
+}
+
+// `mezclar` in alphabetical order: true if the one whose turn it is is an own song (of those already in memory).
+bool AntesLaPropia(uint8_t* base) {
+  std::lock_guard<std::mutex> l(g_mutex);
+  const int propia = CargadaQueToca();
+  if (propia < 0) return false;
+  const Puesto del_juego = SiguienteEATrax(base, g_fila_eatrax.load(std::memory_order_acquire));
+  if (del_juego.indice < 0) return true;
+  const Puesto p{nfsmw::musica::ClaveTitulo(g_canciones[size_t(propia)].titulo), false, propia};
+  return nfsmw::musica::VaAntes(p, del_juego, UltimaDe(false));
 }
 
 // The song chosen: the order goes on from it.
 void OrdenDesde(int propia, bool anterior) {
   std::lock_guard<std::mutex> l(g_mutex);
-  g_turno.store(propia + 1, std::memory_order_relaxed);
+  g_ultima_propia = {nfsmw::musica::ClaveTitulo(g_canciones[size_t(propia)].titulo), false, propia};
+  g_ultima_es_juego = false;
   if (!g_azar) return;
   if (anterior) {
     g_cola_azar.Volver(propia);
@@ -1579,23 +1689,24 @@ Cancion CancionNumero(int i) {
 // By nfsmw_musica_modo, whether the song EA Trax asks for now is the player's. Only called with an EA Trax event.
 std::atomic<uint32_t> g_peticiones{0};
 bool EsEventoEATrax(uint8_t* base, uint32_t evento);
-bool TocaPropia() {
+bool TocaPropia(uint8_t* base) {
   const std::string modo = REXCVAR_GET(nfsmw_musica_modo);
   if (modo == "juego") return false;
   if (modo == "propias") return true;
+  if (!REXCVAR_GET(nfsmw_musica_azar)) return AntesLaPropia(base);
   return g_peticiones.fetch_add(1, std::memory_order_relaxed) % 2 == 0;  // mix: the player's goes first
 }
 
 // Whether to mix is decided once a song, when it starts (StartLicensedMusic): the game sends more than one EA Trax
 // event a song.
 std::atomic<int> g_decision{-1};  // -1 not decided, 0 the game's, 1 the player's
-void DecidirCancion() {
-  g_decision.store(TocaPropia() ? 1 : 0, std::memory_order_release);
+void DecidirCancion(uint8_t* base) {
+  g_decision.store(TocaPropia(base) ? 1 : 0, std::memory_order_release);
 }
-bool DecisionCancion() {
+bool DecisionCancion(uint8_t* base) {
   int d = g_decision.load(std::memory_order_acquire);
   if (d < 0) {
-    DecidirCancion();
+    DecidirCancion(base);
     d = g_decision.load(std::memory_order_acquire);
   }
   return d == 1;
@@ -1759,7 +1870,7 @@ REX_HOOK_RAW(sub_825C5030) {
     // "Previous" with one of the player's: that one, and the order goes on from it.
     propia = CargadaDesde(g_forzar_indice.load(std::memory_order_acquire) % listas);
     anterior = true;
-  } else if (forzar != 0 && listas > 0 && eatrax >= 0 && DecisionCancion()) {
+  } else if (forzar != 0 && listas > 0 && eatrax >= 0 && DecisionCancion(base)) {
     propia = CargadaDelOrden();
   }
   if (propia >= 0) {
@@ -1770,6 +1881,7 @@ REX_HOOK_RAW(sub_825C5030) {
     REXLOG_INFO("[musica] el evento 0x{:08X} de EA Trax suena con la propia {} ({}{})", evento, propia,
                 CancionNumero(propia).nombre, anterior ? ", la anterior" : "");
   } else if (eatrax >= 0) {
+    OrdenDesdeEATrax(base, eatrax, forzar == 0);
     Anotar(false, eatrax);  // one of the game's
   }
   __imp__sub_825C5030(ctx, base);
@@ -1913,7 +2025,8 @@ REX_EXTERN(__imp__sub_82200ED8);
 REX_HOOK_RAW(sub_82200ED8) {
   SinPersecucion sin(base);
   Arrancar();
-  if (g_listas.load(std::memory_order_acquire) > 0) DecidirCancion();
+  g_fila_eatrax.store(int32_t(Leer32(base, ctx.r3.u32 + 336)), std::memory_order_release);
+  if (g_listas.load(std::memory_order_acquire) > 0) DecidirCancion(base);
   if (Sonda()) {
     REXLOG_INFO("[musica] StartLicensedMusic objeto 0x{:08X} desde 0x{:08X}", ctx.r3.u32, uint32_t(ctx.lr));
   }
@@ -1995,12 +2108,26 @@ void AtenderReproductor(PPCContext& ctx, uint8_t* base) {
 // The EA Trax playlist (r3 = SFXObj_PFEATrax; StartLicensedMusic calls it at 0x822010E4): it chooses the next song of
 // row [object+336] of table 0x82A327B0 (24 bytes a row: +12 the last, +16 the chosen one, which StartLicensedMusic
 // reads right after). "Previous" with one of the game's: the chosen one becomes that one.
-constexpr uint32_t kListaEATrax = 0x82A327B0;
 REX_EXTERN(__imp__sub_82203040);
 REX_HOOK_RAW(sub_82203040) {
   const uint32_t objeto = ctx.r3.u32;
   __imp__sub_82203040(ctx, base);
-  if (g_forzar_tipo.load(std::memory_order_acquire) != 0) return;
+  if (g_forzar_tipo.load(std::memory_order_acquire) != 0) {
+    // The game's song, random or alphabetical (nfsmw_musica_azar), instead of the one its list chooses. Not when an own
+    // song is about to play: the chosen one only lends it its event.
+    const int32_t lista = int32_t(Leer32(base, objeto + 336));
+    if (lista < 0 || lista > 1 || int32_t(Leer32(base, kListaEATrax + uint32_t(lista) * 24 + 16)) < 0) return;
+    if (g_listas.load(std::memory_order_acquire) > 0 && DecisionCancion(base) && CargadaDelOrden() >= 0) return;
+    int elegida = -1;
+    {
+      std::lock_guard<std::mutex> l(g_mutex);
+      elegida = SiguienteEATrax(base, lista).indice;
+    }
+    if (elegida < 0) return;
+    nfsmw::audio_nativo::Escribir32(base, kListaEATrax + uint32_t(lista) * 24 + 16, uint32_t(elegida));
+    nfsmw::audio_nativo::Escribir32(base, kListaEATrax + uint32_t(lista) * 24 + 12, uint32_t(elegida));
+    return;
+  }
   const int32_t fila = int32_t(Leer32(base, objeto + 336));
   const int indice = g_forzar_indice.load(std::memory_order_acquire);
   const uint32_t canciones = (Leer32(base, kVectorEATrax + 8) - Leer32(base, kVectorEATrax + 4)) / 4;
@@ -2035,7 +2162,8 @@ REX_HOOK_RAW(sub_82201ED8) {
     // chooses and sends the next song, and its notice.
     g_sonando.store(-1, std::memory_order_release);
     g_aviso_rapido.store(true, std::memory_order_release);  // also when a song ends
-    if (g_listas.load(std::memory_order_acquire) > 0) DecidirCancion();
+    g_fila_eatrax.store(int32_t(Leer32(base, ctx.r3.u32 + 336)), std::memory_order_release);
+    if (g_listas.load(std::memory_order_acquire) > 0) DecidirCancion(base);
     const int forzar = g_forzar_tipo.load(std::memory_order_acquire);
     if (forzar >= 0) g_decision.store(forzar, std::memory_order_release);  // "previous": the one of its kind
     PPCContext c = ctx;

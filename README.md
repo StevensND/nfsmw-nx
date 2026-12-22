@@ -111,8 +111,8 @@ Your MP3 files play in the races with the game's own song notice. Two ways to ad
 - or link a folder of your own [MEGA](https://mega.nz) account: in the menu, **Audio > Link with MEGA**, scan the QR code
   with your phone and paste the folder's link. Songs you add to it later show up by themselves.
 
-They play in file name order. With **Shuffle My Songs**, in the menu, they play in random order and none repeats until all
-of them have played.
+All the songs, yours and the game's, play in alphabetical order by title. With **Shuffle Songs**, in the menu, they play in
+random order and none repeats until all of them have played.
 
 **ZR + Right**: next song. **ZR + Left**: previous song. **ZR + Down**: pause.
 
