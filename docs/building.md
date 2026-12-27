@@ -96,6 +96,34 @@ sdmc:/switch/nfsmw-nx/
 
 Leave `-DBANJO_PGO=use` out to build without a profile: the NRO works the same, but slower.
 
+### On Linux and WSL
+
+The same steps, with these commands instead of the `.bat` and `.ps1` ones. It was done on Ubuntu 24.04 in WSL 2 with
+clang-20 and devkitPro in `/opt/devkitpro` (`export DEVKITPRO=/opt/devkitpro`).
+
+```sh
+# 3. the code generator, and the game's code
+cmake -S sdk -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXGLUE_ENABLE_TRACY=OFF \
+  -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
+  -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3
+cmake --build out/host --target rexglue
+export REXGLUE_DUMP_IMAGE=$PWD/out/renut_image.bin
+(cd app && ../sdk/out/linux-amd64/rexglue codegen --ignore-stamp renut_manifest.toml)
+python3 tools/post_codegen.py
+# 4. the tools for the port's own shaders
+CC=clang-20 CXX=clang++-20 bash tools/deko3d_build_tools.sh
+```
+
+For step 5, add `-DBANJO_GLSLANG_VALIDATOR=/usr/bin/glslangValidator` (package `glslang-tools`) and
+`-DPYTHON_EXECUTABLE=/usr/bin/python3`.
+
+Two shortcuts, for a build of your own when you do not have everything:
+
+- **Not every edition's executable**: `tools/editions/trasplantes_parcial.py` makes `app/assets/trasplantes.bin` with
+  the ones you have (always PAL Spanish, and for example `usa`). Do not use that NRO with the discs of the others.
+- **No shader containers**: `tools/renut_empty_shader_table.py` in place of `switch_shaders.ps1` and
+  `renut_release_shaders.py`. The NRO then takes the whole shader table from the installer page's `deko3d_glsl.bin`.
+
 ### The profile
 
 [PGO](glossary.md#pgo) uses a record of which code runs most. `pgo/` has the one of the released NRO, recorded on the
