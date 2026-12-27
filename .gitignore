@@ -14,6 +14,9 @@ assets/
 
 # --- Generated from the game --------------------------------------------------
 /app/generated/
+# Left by a 1.0 build: one tree per edition, and copies of generated code
+/app_*/
+/app/src/copias_literales/
 /pgo-inplace*/
 pipeline_list*.bin
 *.dksh
@@ -32,9 +35,16 @@ build/
 *.err
 shaders/wasm/out/
 
+# --- Third-party sources (tools/fetch_thirdparty.py) --------------------------
+# Only the files this port changed are tracked; add another one with git add -f.
+/sdk/thirdparty/*/
+# Cloned by hand (docs/building.md)
+/app/thirdparty/reblue-XenosRecomp/thirdparty/dxc-bin/
+
 # --- Tools --------------------------------------------------------------------
 __pycache__/
 *.pyc
 .vs/
 .vscode/
 tools/switch/icon/
+tools/switch/icono/
