@@ -105,11 +105,17 @@ The rest of the settings are in `nfsmw.toml`, next to the NRO.
 
 ### Cheats (L + R + Left)
 
-Press **L + R + Left** (D-pad) to open the cheats, and **+** to close them. All of them are off or untouched until you use
-them.
+Press **L + R + Left** (D-pad) to open the cheats, and **+** to close them. Nothing changes until you use
+them (1x is the game's own value), and the multipliers are remembered for the next time.
 
-- **Heat level**: 1 to 5, while driving.
+- **Heat level**: 1 to 5, in steps of 0.1, while driving.
 - **Never busted**: the police can chase you but not bust you. It is remembered for the next time.
+- **Busted timer** and **Busted speed**: how long the police need to bust you (5 seconds in the game), and the speed under
+  which they can, in the units chosen in the game.
+- **Evade timer** and **Cooldown timer**: how long you have to be out of sight before the police lose you (7 seconds in the
+  game), and how long the cooldown lasts after that.
+- **Heat rise** and **Heat drop**: how fast the heat goes up in a pursuit, and how much it goes down after events and when
+  you change the car.
 - **Money** and **Bounty**: add 10,000, 100,000 or 1,000,000. Bounty goes to the career car you are driving.
 
 Money and bounty stay in your save. Before the first cheat of each session your saves are copied: you can go back to that
