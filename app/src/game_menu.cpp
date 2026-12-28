@@ -95,9 +95,9 @@ void SetGameMenuMusicRows(GameMenuPictureHook hook, void (*shown)()) {
 static GameMenuSavesHook g_saves_rows = nullptr;
 static std::string g_saves_name;
 void SetGameMenuSavesRows(GameMenuSavesHook hook) { g_saves_rows = hook; }
-static GameMenuPictureHook g_cheat_rows = nullptr;  // nfsmw-nx (2026-12-27)
-static std::string g_cheats_name;
-void SetGameMenuCheatRows(GameMenuPictureHook hook) { g_cheat_rows = hook; }
+static GameMenuCheatHook g_cheat_rows = nullptr;  // nfsmw-nx (2026-12-27)
+static std::string g_cheats_name[3];
+void SetGameMenuCheatRows(GameMenuCheatHook hook) { g_cheat_rows = hook; }
 static std::string g_extra_text;  // nfsmw-nx (2026-12-18)
 void SetGameMenuExtraText(std::string text) { g_extra_text = std::move(text); }
 
@@ -865,7 +865,7 @@ std::string TabName(int i) {
   if (i == 2) return g_music_name;
   if (i == 3) return g_saves_name;
   if (i == 4) return Tr(T_TAB_ACHIEVEMENTS);
-  if (i == 9) return g_cheats_name;
+  if (i >= 9) return g_cheats_name[i - 9];
   return TrD(T_TAB_CONTROLS, i - 4);
 }
 
@@ -883,10 +883,10 @@ std::vector<Setting> MakeSaves(GameMenuSavesEvent event) {
   return rows;
 }
 
-std::vector<Setting> MakeCheats() {
+std::vector<Setting> MakeCheats(int cheat_tab) {
   std::vector<Setting> rows;
   if (g_cheat_rows)
-    g_cheats_name = g_cheat_rows(rows, g_lang);
+    g_cheats_name[cheat_tab] = g_cheat_rows(rows, g_lang, cheat_tab);
   return rows;
 }
 
@@ -1074,11 +1074,12 @@ void GameMenuDialog::OpenCheats() {
   if (state_ != State::kClosed || !g_cheat_rows || rex::ui::GameInputBlocked())
     return;
   Open();
-  cheats_ = MakeCheats();
+  for (int i = 0; i < kCheatTabs; ++i)
+    cheats_[i] = MakeCheats(i);
   cheats_next_ = 0;
   tab_before_cheats_ = tab_;
   cheats_only_ = true;
-  tab_ = kCheats;
+  tab_ = cheat_tab_;
 }
 
 // pgr4-nx (2026-12-11, blacklight_reswitch's): the menu open, for frame generation's pause
@@ -1361,8 +1362,8 @@ int GameMenuDialog::RowCount() const {
     return int(music_.size());
   if (tab_ == kSaves)
     return int(saves_.size());
-  if (tab_ == kCheats)
-    return int(cheats_.size());
+  if (tab_ >= kCheats)
+    return int(cheats_[tab_ - kCheats].size());
   if (tab_ == kAchievements) {
     rex::system::AchievementManager* manager = Achievements();
     return manager ? int(manager->ListAchievements().size()) : 0;
@@ -1371,8 +1372,8 @@ int GameMenuDialog::RowCount() const {
 }
 
 bool GameMenuDialog::TabShown(int tab) const {
-  if (cheats_only_ || tab == kCheats)
-    return cheats_only_ && tab == kCheats;
+  if (cheats_only_ || tab >= kCheats)
+    return cheats_only_ && tab >= kCheats;
   return (tab != kPicture || !picture_.empty()) && (tab != kMusic || !music_.empty()) &&
          (tab != kSaves || !saves_.empty());
 }
@@ -1405,6 +1406,7 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
       state_ = State::kClosed;
       if (cheats_only_) {
         cheats_only_ = false;
+        cheat_tab_ = tab_;
         tab_ = tab_before_cheats_;
       }
     }
@@ -1436,9 +1438,9 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
       g_music_shown();
     RefreshMusicText();
   }
-  if (tab_ == kCheats && ImGui::GetTime() >= cheats_next_) {  // what the game has now
+  if (tab_ >= kCheats && ImGui::GetTime() >= cheats_next_) {  // what the game has now
     cheats_next_ = ImGui::GetTime() + 0.1;
-    cheats_ = MakeCheats();
+    cheats_[tab_ - kCheats] = MakeCheats(tab_ - kCheats);
   }
   if (state_ == State::kOpen) {
     if (Pressed(ImGuiKey_GamepadStart, ImGuiKey_Escape, ImGuiKey_None, false)) {
@@ -1468,7 +1470,7 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
                      : tab_ == kPicture ? picture_[size_t(row)]
                      : tab_ == kMusic   ? music_[size_t(row)]
                      : tab_ == kSaves   ? saves_[size_t(row)]
-                     : tab_ == kCheats  ? cheats_[size_t(row)]
+                     : tab_ >= kCheats  ? cheats_[tab_ - kCheats][size_t(row)]
                                         : controls_[tab_ - kP1][size_t(row)];
         // Confirm by the layout, as ImGui's own (ApplyEntry): the bottom button with the Xbox layout, else A.
         const ImGuiKey confirm = io.ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceRight : ImGuiKey_GamepadFaceDown;
@@ -1485,8 +1487,10 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
     }
   }
   refresh_saves();
-  if (tab_ != before_tab)
+  if (tab_ != before_tab) {
     scroll_to_row_ = true;
+    cheats_next_ = 0;
+  }
 
   // ---- The window ----
   // Sized to its contents : the tabs, the list in whole rows, the
@@ -1541,8 +1545,8 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
       DrawSettingsRows(music_, false, 0);
     else if (tab_ == kSaves)
       DrawSettingsRows(saves_, false, 0);
-    else if (tab_ == kCheats)
-      DrawSettingsRows(cheats_, false, 0);
+    else if (tab_ >= kCheats)
+      DrawSettingsRows(cheats_[tab_ - kCheats], false, 0);
     else if (tab_ == kAchievements)
       DrawAchievements();
     else
@@ -1571,10 +1575,9 @@ void GameMenuDialog::DrawTabs(float width) {
     const ImVec2 ts = ImGui::CalcTextSize(t);
     dl->AddText(ImVec2(a.x + (hint_w - ts.x) * 0.5f, origin.y + (height - ts.y) * 0.5f), U32(kTextDim), t);
   };
-  if (!cheats_only_) {
-    hint(origin.x, "L");
-    hint(origin.x + width - hint_w, "R");
-  }
+  hint(origin.x, "L");
+  hint(origin.x + width - hint_w, "R");
+  const int first_tab = cheats_only_ ? int(kCheats) : 0;
   const float room = width - 2.0f * (hint_w + font * 0.6f);
   ImFont* tab_font = ImGui::GetFont();
   float tab_size = font;
@@ -1584,7 +1587,7 @@ void GameMenuDialog::DrawTabs(float width) {
   bool short_players = false;
   auto name_of = [&](int i) {
     std::string name = TabName(i);
-    if (short_players && i > kP1) {
+    if (short_players && i > kP1 && i < kCheats) {
       const size_t digit = name.find_first_of("1234");
       if (digit != std::string::npos) {
         const size_t space = name.rfind(' ', digit);
@@ -1598,7 +1601,7 @@ void GameMenuDialog::DrawTabs(float width) {
     float total = 0.0f;
     for (int i = 0; i < kTabCount; ++i)
       if (TabShown(i))
-        total += f->CalcTextSizeA(size, FLT_MAX, 0.0f, name_of(i).c_str()).x + (i ? s : 0.0f);
+        total += f->CalcTextSizeA(size, FLT_MAX, 0.0f, name_of(i).c_str()).x + (i != first_tab ? s : 0.0f);
     return total;
   };
   if (total_of(tab_font, tab_size, sep) > room) {
@@ -1619,7 +1622,7 @@ void GameMenuDialog::DrawTabs(float width) {
   for (int i = 0; i < kTabCount; ++i) {
     if (!TabShown(i))
       continue;
-    if (i && !cheats_only_) {
+    if (i != first_tab) {
       const ImVec2 bar(x + sep * 0.5f, origin.y + height * 0.22f);
       dl->AddLine(bar, ImVec2(bar.x, origin.y + height * 0.78f), U32(kAccentDim), 2.0f);
       x += sep;
@@ -1865,7 +1868,7 @@ static const std::string* HelpOf(int tab, const int* rows, const std::vector<Gam
                                  const std::vector<GameMenuDialog::Setting>& music,
                                  const std::vector<GameMenuDialog::Setting>& saves,
                                  const std::vector<GameMenuDialog::Setting>* controls,
-                                 const std::vector<GameMenuDialog::Setting>& cheats, bool* warning) {
+                                 const std::vector<GameMenuDialog::Setting>* cheats, bool* warning) {
   if (warning)
     *warning = false;
   if (tab == 0 && rows[0] < int(settings.size())) {
@@ -1889,10 +1892,10 @@ static const std::string* HelpOf(int tab, const int* rows, const std::vector<Gam
       *warning = saves[size_t(rows[3])].help_warn;
     return &saves[size_t(rows[3])].help;
   }
-  if (tab == 9 && rows[9] < int(cheats.size())) {
+  if (tab >= 9 && rows[tab] < int(cheats[tab - 9].size())) {
     if (warning)
-      *warning = cheats[size_t(rows[9])].help_warn;
-    return &cheats[size_t(rows[9])].help;
+      *warning = cheats[tab - 9][size_t(rows[tab])].help_warn;
+    return &cheats[tab - 9][size_t(rows[tab])].help;
   }
   if (tab >= 5 && tab < 9 && rows[tab] < int(controls[tab - 5].size()))
     return &controls[tab - 5][size_t(rows[tab])].help;
@@ -1919,7 +1922,8 @@ float GameMenuDialog::FooterHeight(float width) const {
   taller(music_);
   taller(saves_);
   taller(controls_[0]);
-  taller(cheats_);
+  for (const auto& rows : cheats_)
+    taller(rows);
   const bool one_line = TextSize(kNote).x + TextSize(kKeysList).x + font * 1.5f <= width;
   return font * 0.55f + help_h + line * (one_line ? 1.0f : 2.0f);
 }

@@ -105,25 +105,37 @@ The rest of the settings are in `nfsmw.toml`, next to the NRO.
 
 ### Cheats (L + R + Left)
 
-Press **L + R + Left** (D-pad) to open the cheats, and **+** to close them. Nothing changes until you use
-them (1x is the game's own value), and the multipliers are remembered for the next time.
+Press **L + R + Left** (D-pad) to open the cheats, **L** and **R** to change tabs, and **+** to close them. Nothing
+changes until you use them (1x is the game's own value), and the multipliers are remembered for the next time.
+
+**Pursuit**
 
 - **Heat level**: 1 to 5, in steps of 0.1, while driving.
+- **Heat rise** and **Heat drop**: how fast the heat goes up in a pursuit, and how much it goes down after events and when
+  you change the car.
 - **Police count**: how many police cars each wave has, from the next pursuit or backup on. The row shows the number.
 - **Backup timer** and **Freeze backup timer**: how long backup takes to arrive once it is called, a countdown that has
   started included, or stop it so that backup never arrives.
 - **Never busted**: the police can chase you but not bust you. It is remembered for the next time.
-- **Spike-proof tires**: spike strips do nothing to your car. It is remembered for the next time.
-- **Reset fixes tires**: resetting the car also repairs its tires. It is remembered for the next time.
-- **Flat tire grip**: your blown tires slide but keep rolling, with this much of their grip. The game locks those wheels.
-- **Ramming weight**: how heavy your car is when it hits others. Above 1x it can also move trucks and their trailers. Its speed and handling do not change.
 - **Busted timer** and **Busted speed**: how long the police need to bust you (5 seconds in the game), and the speed under
   which they can, in the units chosen in the game.
 - **Busted distance**: how close a cop has to be to bust you (15 metres in the game).
 - **Evade timer** and **Cooldown timer**: how long you have to be out of sight before the police lose you (7 seconds in the
   game), and how long the cooldown lasts after that.
-- **Heat rise** and **Heat drop**: how fast the heat goes up in a pursuit, and how much it goes down after events and when
-  you change the car.
+
+**Car**
+
+- **Nitrous use** and **Nitrous recharge**: how fast your nitrous runs out (0x: never) and fills up again.
+- **Nitrous boost**: how hard it pushes the car.
+- **Ramming weight**: how heavy your car is when it hits others. Above 1x it can also move trucks and their trailers. Its speed and handling do not change.
+- **Spike-proof tires**: spike strips do nothing to your car. It is remembered for the next time.
+- **Flat tire grip**: your blown tires slide but keep rolling, with this much of their grip. The game locks those wheels.
+- **Reset fixes tires**: resetting the car also repairs its tires. It is remembered for the next time.
+
+**Career**
+
+- **Amount**, **Add money** and **Add bounty**: choose 10,000, 100,000 or 1,000,000 and add it. Bounty goes to the career
+  car you are driving.
 - **Unlock all cars** and **Unlock all parts**: every car and every part of the shops can be chosen, at their price in the
   career. Turning them off locks the rest again; what you bought stays. The back room's parts still need their markers.
 - **Unique part marker** and **Add this marker**: choose one of the 16 kinds of part of the shops' back room and add a
@@ -131,7 +143,6 @@ them (1x is the game's own value), and the multipliers are remembered for the ne
 - **Impound markers**: adds the three about the police: get out of a bust, one more impound strike, release a car.
 - **Rival** and **Get the rival's car**: choose a Blacklist rival, from the fifteenth to the second, and get their car as if
   you had won its pink slip. It needs a free place in the garage.
-- **Money** and **Bounty**: add 10,000, 100,000 or 1,000,000. Bounty goes to the career car you are driving.
 
 Money, bounty, markers and cars stay in your save. Before the first cheat of each session your saves are copied: you can go back to that
 copy in the menu, in **Saves**.

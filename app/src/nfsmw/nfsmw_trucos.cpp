@@ -70,6 +70,8 @@
 //    sub_82404580 marks the body as one that cannot be moved, whatever hits it. With more ramming weight than the
 //    game's, the mark is taken away while their sheet for a collision with the player's car is filled in.
 //    Without it the sheet still came out fixed (+224 is 1) in every hit logged, so that is cleared too.
+//  - nitrous: a racing car's engine works it out in sub_82424AF0 (r3: the engine): +252 is the tank, from 0 to 1, that it
+//    empties or fills, and what it returns (f1, 1 without nitrous) multiplies the torque. The three are scaled after it.
 //  - the heat only goes down in steps, never with time: ten functions (sub_822CE898 ...) multiply the heat of a career
 //    car's record (+12) by a factor, after some events and with the changes made to the car.
 #include "nfsmw_trucos.h"
@@ -146,6 +148,16 @@ REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_bajada_calor, 1.0, "NFSMW",
                       "not)")
     .range(0.0, 10.0);
 
+REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_gasto_nitro, 1.0, "NFSMW",
+                      "Cheat menu: how fast the player's nitrous is used up, times this (1: the game's; 0: it is not)")
+    .range(0.0, 10.0);
+REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_recarga_nitro, 1.0, "NFSMW",
+                      "Cheat menu: how fast the player's nitrous fills up again, times this (1: the game's; 0: it does not)")
+    .range(0.0, 10.0);
+REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_empuje_nitro, 1.0, "NFSMW",
+                      "Cheat menu: how much torque the player's nitrous adds, times this (1: the game's)")
+    .range(0.1, 10.0);
+
 REX_EXTERN(__imp__sub_82366AE0);  // AwardPlayerBounty(r3)
 REX_EXTERN(__imp__sub_82366C68);  // GetPlayerBounty() -> r3
 REX_EXTERN(__imp__sub_82367A20);  // SetWorldHeat(f1)
@@ -159,6 +171,7 @@ REX_EXTERN(__imp__sub_8211B260);  // a roadblock's update; r5: where it leaves t
 REX_EXTERN(__imp__sub_824317A8);  // a spike strip against a car (r5)
 REX_EXTERN(__imp__sub_824092B0);  // a car (r3) fills in its sheet (r6) for a collision with another body
 REX_EXTERN(__imp__sub_82417880);  // the wheel forces of a racing car (r3: its suspension, r4: its state)
+REX_EXTERN(__imp__sub_82424AF0);  // the nitrous of a racing car's engine (r3) -> f1, what multiplies the torque
 REX_EXTERN(__imp__sub_82114368);  // a pursuit (r3: its interface at +72) gets a new wave of cops
 REX_EXTERN(__imp__sub_82118F80);  // the cops a pursuit (r3) wants on the road (r4: the list, r5: its length)
 REX_EXTERN(__imp__sub_822CAE50);  // how many cars of the garage (r3) have these flags (r4)
@@ -199,6 +212,9 @@ constexpr uint32_t kCuantasFichas = 63;
 constexpr int kFichasPorTipo = 3;                           // no more of each, to leave room for those that are won
 constexpr uint32_t kInmovilEnDatos = 253;                   // in a body's rigidbodyspecs
 
+constexpr uint32_t kDepositoNitro = 252;                    // in a racing car's engine: from 0 to 1
+constexpr int64_t kCantidades[] = {10'000, 100'000, 1'000'000};
+
 constexpr uint32_t kTiposDeposito[] = {17, 20, 21};
 constexpr uint32_t kGarajeEnPerfil = 1052, kDeCarrera = 0xF0002, kDePapeles = 0x40;
 constexpr int kPrimerRival = 15, kUltimoRival = 2;
@@ -210,6 +226,7 @@ std::atomic<int64_t> g_mas_dinero{0};
 std::atomic<int64_t> g_mas_recompensa{0};
 std::atomic<int> g_ficha_pedida{0};   // the marker's type
 std::atomic<int> g_ficha{0};          // the one chosen in the menu: its place in kFichasDePiezas
+std::atomic<int> g_cantidad{0};       // the amount chosen in the menu: its place in kCantidades
 std::atomic<int> g_mas_deposito{0};   // times
 std::atomic<int> g_rival_pedido{0};   // the rival's number
 std::atomic<int> g_rival{15};         // the one chosen in the menu
@@ -851,6 +868,25 @@ static void FuerzasDeRuedas(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+static void Nitro(PPCContext& ctx, uint8_t* base) {
+  const uint32_t motor = ctx.r3.u32;
+  const double gasto = REXCVAR_GET(nfsmw_trucos_gasto_nitro), recarga = REXCVAR_GET(nfsmw_trucos_recarga_nitro);
+  const double empuje = REXCVAR_GET(nfsmw_trucos_empuje_nitro);
+  if ((gasto == 1.0 && recarga == 1.0 && empuje == 1.0) || !EsDelJugador(ctx, base, motor)) {
+    __imp__sub_82424AF0(ctx, base);
+    return;
+  }
+  const float antes = LeerF32(base, motor + kDepositoNitro);
+  __imp__sub_82424AF0(ctx, base);
+  const float ahora = LeerF32(base, motor + kDepositoNitro);
+  const double por = ahora < antes ? gasto : recarga;
+  // A step that ends it, or fills it, still does: a part of what is left each time would never get there.
+  const bool tope = ahora <= 0.0f || ahora >= 1.0f;
+  if (ahora != antes && por != 1.0 && !(tope && por > 0.0))
+    EscribirF32(base, motor + kDepositoNitro, float(std::clamp(antes + (double(ahora) - antes) * por, 0.0, 1.0)));
+  if (ctx.f1.f64 > 1.0) ctx.f1.f64 = double(float(1.0 + (ctx.f1.f64 - 1.0) * empuje));
+}
+
 // A car is put back on the road.
 static void Reinicio(PPCContext& ctx, uint8_t* base) {
   const uint32_t reiniciado = Leer32(base, ctx.r3.u32 - 28);
@@ -897,12 +933,83 @@ using Fila = blur::GameMenuDialog::Setting;
 using Texto = const char* const[blur::kMenuLanguages];
 
 // The order of the columns of game_menu_text.h.
-Texto kTrucos = {"Cheats", "Triches", "Cheats", "Trucchi", "Trucos", "Kody", "Читы", "Trapaças", "チート", "치트", "作弊", "作弊"};
+// The tabs.
+Texto kPersecucion = {"Pursuit", "Poursuite", "Verfolgung", "Inseguimento", "Persecución", "Pościg", "Погоня", "Perseguição",
+                      "追跡", "추격", "追捕", "追捕"};
+Texto kCoche = {"Car", "Voiture", "Auto", "Auto", "Coche", "Samochód", "Машина", "Carro", "車", "차량", "车辆", "車輛"};
+Texto kCarrera = {"Career", "Carrière", "Karriere", "Carriera", "Carrera", "Kariera", "Карьера", "Carreira", "キャリア", "커리어",
+                  "生涯", "生涯"};
+Texto kCantidad = {"Amount", "Montant", "Betrag", "Importo", "Cantidad", "Kwota", "Сумма", "Quantia", "金額", "금액", "数额", "數額"};
+Texto kAyudaCantidad = {
+    "How much the next two rows add.",
+    "Ce qu'ajoutent les deux lignes suivantes.",
+    "So viel fügen die nächsten beiden Zeilen hinzu.",
+    "Quanto aggiungono le due righe seguenti.",
+    "Lo que suman las dos filas siguientes.",
+    "Tyle dodają dwa następne wiersze.",
+    "Сколько добавляют две следующие строки.",
+    "Quanto adicionam as duas linhas seguintes.",
+    "次の2つの項目で加算する額です。",
+    "다음 두 항목이 더하는 금액입니다.",
+    "下面两行所增加的数额。",
+    "下面兩行所增加的數額。",
+};
+Texto kGastoNitro = {"Nitrous use", "Usage du nitro", "Lachgasverbrauch", "Consumo protossido", "Gasto de nitro", "Zużycie nitro",
+                     "Расход нитро", "Gasto de nitro", "ナイトロ消費", "니트로 소모", "氮气消耗", "氮氣消耗"};
+Texto kRecargaNitro = {"Nitrous recharge", "Recharge du nitro", "Lachgas-Aufladung", "Ricarica protossido", "Recarga de nitro",
+                       "Ładowanie nitro", "Зарядка нитро", "Recarga de nitro", "ナイトロ回復", "니트로 충전", "氮气恢复",
+                       "氮氣恢復"};
+Texto kEmpujeNitro = {"Nitrous boost", "Poussée du nitro", "Lachgasschub", "Spinta protossido", "Empuje del nitro", "Moc nitro",
+                      "Сила нитро", "Impulso do nitro", "ナイトロの加速力", "니트로 추진력", "氮气推力", "氮氣推力"};
+Texto kAyudaGastoNitro = {
+    "How fast your nitrous is used up. 0x: it never runs out. 1x is the game's.",
+    "Vitesse à laquelle votre nitro se vide. 0x : il ne s'épuise jamais. 1x est la valeur du jeu.",
+    "Wie schnell dein Lachgas verbraucht wird. 0x: Es geht nie aus. 1x ist der Wert des Spiels.",
+    "Quanto in fretta si consuma il protossido. 0x: non finisce mai. 1x è quello del gioco.",
+    "Lo rápido que se gasta tu nitro. 0x: no se acaba nunca. 1x es lo del juego.",
+    "Jak szybko zużywa się nitro. 0x: nigdy się nie kończy. 1x to wartość gry.",
+    "Как быстро расходуется нитро. 0x: не кончается. 1x — как в игре.",
+    "A rapidez com que o teu nitro se gasta. 0x: nunca acaba. 1x é o do jogo.",
+    "ナイトロが減る速さです。0xではなくなりません。1xはゲーム本来の値です。",
+    "니트로가 줄어드는 속도입니다. 0x: 떨어지지 않습니다. 1x는 게임 기본값입니다.",
+    "氮气消耗的速度。0x：永不耗尽。1x 为游戏原值。",
+    "氮氣消耗的速度。0x：永不耗盡。1x 為遊戲原值。",
+};
+Texto kAyudaRecargaNitro = {
+    "How fast your nitrous fills up again as you drive. 0x: it does not. 1x is the game's.",
+    "Vitesse à laquelle votre nitro se recharge en roulant. 0x : jamais. 1x est la valeur du jeu.",
+    "Wie schnell sich dein Lachgas beim Fahren auflädt. 0x: gar nicht. 1x ist der Wert des Spiels.",
+    "Quanto in fretta si ricarica il protossido guidando. 0x: non si ricarica. 1x è quello del gioco.",
+    "Lo rápido que se recarga tu nitro al conducir. 0x: no se recarga. 1x es lo del juego.",
+    "Jak szybko nitro ładuje się podczas jazdy. 0x: wcale. 1x to wartość gry.",
+    "Как быстро нитро заряжается на ходу. 0x: не заряжается. 1x — как в игре.",
+    "A rapidez com que o teu nitro recarrega ao conduzir. 0x: não recarrega. 1x é o do jogo.",
+    "走行中にナイトロが回復する速さです。0xでは回復しません。1xはゲーム本来の値です。",
+    "주행 중 니트로가 다시 차는 속도입니다. 0x: 차지 않습니다. 1x는 게임 기본값입니다.",
+    "行驶时氮气恢复的速度。0x：不恢复。1x 为游戏原值。",
+    "行駛時氮氣恢復的速度。0x：不恢復。1x 為遊戲原值。",
+};
+Texto kAyudaEmpujeNitro = {
+    "How hard your nitrous pushes the car. A lot of it can make the wheels spin. 1x is the game's.",
+    "Force de poussée de votre nitro. Trop forte, elle peut faire patiner les roues. 1x est la valeur du jeu.",
+    "Wie stark dein Lachgas das Auto anschiebt. Zu viel lässt die Räder durchdrehen. 1x ist der Wert des Spiels.",
+    "Quanto spinge il protossido. Troppa spinta può far slittare le ruote. 1x è quello del gioco.",
+    "La fuerza con la que empuja tu nitro. Si es mucha, las ruedas pueden patinar. 1x es lo del juego.",
+    "Jak mocno nitro popycha samochód. Zbyt duża moc może zrywać przyczepność kół. 1x to wartość gry.",
+    "Как сильно нитро толкает машину. При большой силе колёса могут буксовать. 1x — как в игре.",
+    "A força com que o teu nitro empurra o carro. Se for muita, as rodas podem patinar. 1x é o do jogo.",
+    "ナイトロが車を押す強さです。強すぎるとホイールスピンすることがあります。1xはゲーム本来の値です。",
+    "니트로가 차를 미는 힘입니다. 너무 강하면 바퀴가 헛돌 수 있습니다. 1x는 게임 기본값입니다.",
+    "氮气推动车辆的力度。力度过大可能导致车轮打滑。1x 为游戏原值。",
+    "氮氣推動車輛的力度。力度過大可能導致車輪打滑。1x 為遊戲原值。",
+};
 Texto kCalor = {"Heat level", "Niveau de recherche", "Fahndungslevel", "Livello di ricercato", "Nivel de búsqueda",
                 "Poziom pościgu", "Уровень розыска", "Nível de procurado", "手配レベル", "수배 레벨", "通缉等级", "通緝等級"};
-Texto kDinero = {"Money", "Argent", "Geld", "Denaro", "Dinero", "Pieniądze", "Деньги", "Dinheiro", "所持金", "돈", "金钱", "金錢"};
-Texto kRecompensa = {"Bounty", "Prime", "Kopfgeld", "Taglia", "Recompensa", "Nagroda", "Награда", "Recompensa", "賞金",
-                     "현상금", "悬赏金", "懸賞金"};
+Texto kDinero = {"Add money", "Ajouter de l'argent", "Geld hinzufügen", "Aggiungi denaro", "Sumar dinero", "Dodaj pieniądze",
+                 "Добавить деньги", "Adicionar dinheiro", "所持金を加算", "돈 추가", "增加金钱", "增加金錢"};
+Texto kRecompensa = {"Add bounty", "Ajouter une prime", "Kopfgeld hinzufügen", "Aggiungi taglia", "Sumar recompensa",
+                     "Dodaj nagrodę", "Добавить награду", "Adicionar recompensa", "賞金を加算", "현상금 추가", "增加悬赏金",
+                     "增加懸賞金"};
 Texto kNunca = {"Never busted", "Jamais arrêté", "Nie verhaftet", "Mai arrestato", "Nunca detenido", "Nigdy złapany",
                 "Без ареста", "Nunca apanhado", "逮捕されない", "체포되지 않음", "永不被捕", "永不被捕"};
 Texto kAyudaCalor = {
@@ -1496,10 +1603,7 @@ Fila FilaPor(const char* texto, const char* ayuda, const char* clave, double aho
                    [clave, ahora, minimo, maximo](int paso) { CambiarPor(clave, ahora, minimo, maximo, paso); });
 }
 
-// The menu's rows, made again several times a second while it is open.
-std::string Filas(std::vector<Fila>& filas, int idioma) {
-  const int i = idioma >= 0 && idioma < blur::kMenuLanguages ? idioma : 0;
-  g_mirando.store(120, std::memory_order_relaxed);
+void FilasPersecucion(std::vector<Fila>& filas, int i) {
   const int calor = g_calor_x10.load(std::memory_order_relaxed);
   std::string texto_calor = "-";
   if (calor >= 0) {
@@ -1522,15 +1626,6 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
   filas.push_back(FilaSiNo(kRefuerzosParados[i], kAyudaRefuerzosParados[i], "nfsmw_trucos_refuerzos_parados",
                            REXCVAR_GET(nfsmw_trucos_refuerzos_parados)));
   filas.push_back(FilaSiNo(kNunca[i], kAyudaNunca[i], "nfsmw_trucos_nunca_detenido", REXCVAR_GET(nfsmw_trucos_nunca_detenido)));
-  filas.push_back(FilaSiNo(kSinPinchos[i], kAyudaSinPinchos[i], "nfsmw_trucos_sin_pinchos",
-                           REXCVAR_GET(nfsmw_trucos_sin_pinchos)));
-  filas.push_back(FilaSiNo(kReinicioRuedas[i], kAyudaReinicioRuedas[i], "nfsmw_trucos_reinicio_ruedas",
-                           REXCVAR_GET(nfsmw_trucos_reinicio_ruedas)));
-  const double agarre = REXCVAR_GET(nfsmw_trucos_agarre_pinchadas);
-  filas.push_back(FilaPor(kAgarrePinchadas[i], kAyudaAgarrePinchadas[i], "nfsmw_trucos_agarre_pinchadas", agarre, 0.0, {}, 1.0));
-  if (agarre <= 0.0) filas.back().custom = blur::GameMenuText(blur::C_OFF);
-  filas.push_back(FilaPor(kPesoChoque[i], kAyudaPesoChoque[i], "nfsmw_trucos_peso_choque", REXCVAR_GET(nfsmw_trucos_peso_choque),
-                          0.25, {}, 50.0));  // a semi weighs 10,000 kg and so does its trailer
   const double detencion = REXCVAR_GET(nfsmw_trucos_tiempo_detencion);
   filas.push_back(FilaPor(kTiempoDetencion[i], kAyudaTiempoDetencion[i], "nfsmw_trucos_tiempo_detencion", detencion, 0.25,
                           Numero(5.0 * detencion) + " s"));
@@ -1554,6 +1649,40 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
   const float dura = g_enfriamiento.load(std::memory_order_relaxed);
   filas.push_back(FilaPor(kEnfriamiento[i], kAyudaEnfriamiento[i], "nfsmw_trucos_tiempo_enfriamiento", enfriamiento, 0.25,
                           dura < 0.0f ? std::string() : Numero(std::round(dura * enfriamiento * 10.0) / 10.0) + " s"));
+}
+
+void FilasCoche(std::vector<Fila>& filas, int i) {
+  filas.push_back(FilaPor(kGastoNitro[i], kAyudaGastoNitro[i], "nfsmw_trucos_gasto_nitro",
+                          REXCVAR_GET(nfsmw_trucos_gasto_nitro), 0.0, {}));
+  filas.push_back(FilaPor(kRecargaNitro[i], kAyudaRecargaNitro[i], "nfsmw_trucos_recarga_nitro",
+                          REXCVAR_GET(nfsmw_trucos_recarga_nitro), 0.0, {}, 10.0));
+  filas.push_back(FilaPor(kEmpujeNitro[i], kAyudaEmpujeNitro[i], "nfsmw_trucos_empuje_nitro",
+                          REXCVAR_GET(nfsmw_trucos_empuje_nitro), 0.25, {}));
+  filas.push_back(FilaPor(kPesoChoque[i], kAyudaPesoChoque[i], "nfsmw_trucos_peso_choque", REXCVAR_GET(nfsmw_trucos_peso_choque),
+                          0.25, {}, 50.0));  // a semi weighs 10,000 kg and so does its trailer
+  filas.push_back(FilaSiNo(kSinPinchos[i], kAyudaSinPinchos[i], "nfsmw_trucos_sin_pinchos",
+                           REXCVAR_GET(nfsmw_trucos_sin_pinchos)));
+  const double agarre = REXCVAR_GET(nfsmw_trucos_agarre_pinchadas);
+  filas.push_back(FilaPor(kAgarrePinchadas[i], kAyudaAgarrePinchadas[i], "nfsmw_trucos_agarre_pinchadas", agarre, 0.0, {}, 1.0));
+  if (agarre <= 0.0) filas.back().custom = blur::GameMenuText(blur::C_OFF);
+  filas.push_back(FilaSiNo(kReinicioRuedas[i], kAyudaReinicioRuedas[i], "nfsmw_trucos_reinicio_ruedas",
+                           REXCVAR_GET(nfsmw_trucos_reinicio_ruedas)));
+}
+
+void FilasCarrera(std::vector<Fila>& filas, int i) {
+  const int cual = g_cantidad.load(std::memory_order_relaxed);
+  const int64_t cantidad = kCantidades[cual];
+  filas.push_back(NuevaFila(kCantidad[i], Miles(cantidad), kAyudaCantidad[i], false, [cual](int paso) {
+    g_cantidad.store(std::clamp(cual + paso, 0, int(std::size(kCantidades)) - 1), std::memory_order_relaxed);
+  }));
+  filas.push_back(NuevaFila(kDinero[i], Miles(g_dinero.load(std::memory_order_relaxed)), kAyudaDinero[i], true,
+                            [cantidad](int) {
+                              if (Permitido()) g_mas_dinero.fetch_add(cantidad, std::memory_order_release);
+                            }));
+  filas.push_back(NuevaFila(kRecompensa[i], Miles(g_recompensa.load(std::memory_order_relaxed)), kAyudaRecompensa[i], true,
+                            [cantidad](int) {
+                              if (Permitido()) g_mas_recompensa.fetch_add(cantidad, std::memory_order_release);
+                            }));
   filas.push_back(FilaSiNo(kCoches[i], kAyudaCoches[i], "nfsmw_trucos_coches", REXCVAR_GET(nfsmw_trucos_coches)));
   filas.push_back(FilaSiNo(kPiezas[i], kAyudaPiezas[i], "nfsmw_trucos_piezas", REXCVAR_GET(nfsmw_trucos_piezas)));
   const int cual_ficha = g_ficha.load(std::memory_order_relaxed);
@@ -1580,24 +1709,25 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
   filas.push_back(NuevaFila(kDarRival[i], tiene < 0 ? "-" : tiene ? "1" : "0", kAyudaRival[i], true, [rival](int) {
     if (Permitido()) g_rival_pedido.store(rival, std::memory_order_release);
   }));
-  for (const int64_t n : {10'000, 100'000, 1'000'000}) {
-    filas.push_back(NuevaFila(std::string(kDinero[i]) + " +" + Miles(n), Miles(g_dinero.load(std::memory_order_relaxed)),
-                              kAyudaDinero[i], true, [n](int) {
-                                if (Permitido()) g_mas_dinero.fetch_add(n, std::memory_order_release);
-                              }));
-  }
-  for (const int64_t n : {10'000, 100'000, 1'000'000}) {
-    filas.push_back(NuevaFila(std::string(kRecompensa[i]) + " +" + Miles(n),
-                              Miles(g_recompensa.load(std::memory_order_relaxed)), kAyudaRecompensa[i], true, [n](int) {
-                                if (Permitido()) g_mas_recompensa.fetch_add(n, std::memory_order_release);
-                              }));
-  }
+}
+
+// A tab's rows, made again several times a second while it is shown. Returns its name.
+std::string Filas(std::vector<Fila>& filas, int idioma, int pestana) {
+  const int i = idioma >= 0 && idioma < blur::kMenuLanguages ? idioma : 0;
+  g_mirando.store(120, std::memory_order_relaxed);
+  if (pestana == 0)
+    FilasPersecucion(filas, i);
+  else if (pestana == 1)
+    FilasCoche(filas, i);
+  else
+    FilasCarrera(filas, i);
   // Only to measure the footer: its height does not change when a message shows.
   for (const auto* t : {&kAyudaCalor, &kAyudaNunca, &kAyudaDinero, &kAyudaRecompensa, &kConduciendo, &kSinPartida, &kSinCopia,
                         &kAyudaSinPinchos, &kAyudaReinicioRuedas, &kAyudaPolicias, &kAyudaCoches, &kAyudaPiezas, &kAyudaFichas,
                         &kAyudaDeposito, &kAyudaRival, &kGarajeLleno, &kYaTienes, &kAyudaAgarrePinchadas, &kAyudaPesoChoque, &kAyudaTiempoDetencion, &kAyudaVelocidadDetencion, &kAyudaDistanciaDetencion,
                         &kAyudaTiempoHuida, &kEnfriamiento, &kAyudaEnfriamiento, &kAyudaSubida, &kAyudaBajada,
-                        &kSinMasFichas, &kAyudaTiempoRefuerzos, &kAyudaRefuerzosParados})
+                        &kSinMasFichas, &kAyudaTiempoRefuerzos, &kAyudaRefuerzosParados, &kAyudaCantidad, &kAyudaGastoNitro,
+                        &kAyudaRecargaNitro, &kAyudaEmpujeNitro})
     filas[0].choice_help.push_back((*t)[i]);
   const Aviso aviso = g_aviso.load(std::memory_order_acquire);
   if (aviso != Aviso::kNinguno && AhoraMs() < g_aviso_hasta.load(std::memory_order_relaxed)) {
@@ -1611,14 +1741,15 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
       f.help_warn = true;
     }
   }
-  return kTrucos[i];
+  return pestana == 0 ? kPersecucion[i] : pestana == 1 ? kCoche[i] : kCarrera[i];
 }
 
 }  // namespace
 
 std::string Textos() {
   std::string s;
-  for (const auto* t : {&kTrucos, &kCalor, &kDinero, &kRecompensa, &kNunca, &kAyudaCalor, &kAyudaDinero, &kAyudaRecompensa,
+  for (const auto* t : {&kPersecucion, &kCoche, &kCarrera, &kCantidad, &kAyudaCantidad, &kGastoNitro, &kRecargaNitro,
+                        &kEmpujeNitro, &kAyudaGastoNitro, &kAyudaRecargaNitro, &kAyudaEmpujeNitro, &kCalor, &kDinero, &kRecompensa, &kNunca, &kAyudaCalor, &kAyudaDinero, &kAyudaRecompensa,
                         &kAyudaNunca, &kConduciendo, &kSinPartida, &kSinCopia, &kTiempoDetencion, &kVelocidadDetencion,
                         &kTiempoHuida, &kSubida, &kBajada, &kAyudaTiempoDetencion, &kAyudaVelocidadDetencion,
                         &kAyudaTiempoHuida, &kEnfriamiento, &kAyudaEnfriamiento, &kAyudaSubida, &kAyudaBajada,
@@ -1664,6 +1795,7 @@ REX_HOOK_RAW(sub_82431018) { nfsmw::trucos::Reinicio(ctx, base); }
 REX_HOOK_RAW(sub_82404900) { nfsmw::trucos::Choque(ctx, base); }
 REX_HOOK_RAW(sub_824027C0) { nfsmw::trucos::PasoDeCuerpo(ctx, base); }
 REX_HOOK_RAW(sub_824092B0) { nfsmw::trucos::PesoEnChoque(ctx, base); }
+REX_HOOK_RAW(sub_82424AF0) { nfsmw::trucos::Nitro(ctx, base); }
 REX_HOOK_RAW(sub_82417880) { nfsmw::trucos::FuerzasDeRuedas(ctx, base); }
 
 // The heat of a career car goes down: the first three after events, the others with the changes made to the car.

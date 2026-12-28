@@ -94,8 +94,9 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   int LanguageRow() const { return UiLanguage(); }
 
  private:
+  static constexpr int kCheatTabs = 3;
   enum class State { kClosed, kOpening, kOpen, kClosing };
-  enum Tab { kSettings, kPicture, kMusic, kSaves, kAchievements, kP1, kP2, kP3, kP4, kCheats, kTabCount };
+  enum Tab { kSettings, kPicture, kMusic, kSaves, kAchievements, kP1, kP2, kP3, kP4, kCheats, kTabCount = kCheats + kCheatTabs };
 
   void Open();
   void BeginClose();
@@ -138,10 +139,11 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   bool saves_stale_ = false;      // a row acted: made again before the next frame's input
   int saves_seen_ = -1;           // the row the last frame had (-1: another tab)
   std::vector<Setting> controls_[4];
-  std::vector<Setting> cheats_;   // SetGameMenuCheatRows: made again several times a second while shown
+  std::vector<Setting> cheats_[kCheatTabs];  // SetGameMenuCheatRows: the shown one is made again several times a second
   double cheats_next_ = 0;
   bool cheats_only_ = false;      // opened by OpenCheats
   int tab_before_cheats_ = kSettings;
+  int cheat_tab_ = kCheats;       // the last one shown
   bool loaded_ = false;
   float row_height_ = 0.0f;
   uint32_t draws_since_open_ = 0;  // port 436: the frames drawn since Open (the log's first and 120th)
@@ -160,8 +162,10 @@ using GameMenuPictureHook = std::string (*)(std::vector<GameMenuDialog::Setting>
 void SetGameMenuPictureRows(GameMenuPictureHook hook);
 // and a third one, right of it (NFSMW's music); shown is called twice a second while that tab is in view
 void SetGameMenuMusicRows(GameMenuPictureHook hook, void (*shown)());
-// nfsmw-nx (2026-12-27): the cheats' rows, never among the menu's tabs: OpenCheats shows them alone.
-void SetGameMenuCheatRows(GameMenuPictureHook hook);
+// nfsmw-nx (2026-12-27): the cheats' rows, never among the menu's tabs: OpenCheats shows them alone, in three tabs of
+// their own (cheat_tab: 0 to 2). The hook returns that tab's name.
+using GameMenuCheatHook = std::string (*)(std::vector<GameMenuDialog::Setting>& rows, int language_row, int cheat_tab);
+void SetGameMenuCheatRows(GameMenuCheatHook hook);
 // nfsmw-nx (2026-12-18): the characters of a game's own rows, for the menu's font (before AddGameMenuFonts).
 void SetGameMenuExtraText(std::string text);
 // nfsmw-nx (2026-12-19): the save copies' tab, right of Music. Its rows act by themselves and are made again after each
