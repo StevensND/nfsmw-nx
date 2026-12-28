@@ -45,6 +45,31 @@
 //  - flat tires: the wheel forces (sub_82417880, r4: the car's state) put the brake of every blown wheel (a bit each at
 //    +206) full on and leave it 0.3 of its grip. Without those bits it works out the wheels as whole ones; the grip
 //    (+248 of each wheel, their addresses from +452 of the suspension) is lowered after it.
+//  - police count: a wave of cops starts with the pursuit, and another one each time the backup timer runs out, both with
+//    sub_82114368 (r3: the pursuit's interface at +72): it copies from the heat level's record how many cops it has
+//    (record +112 -> +324) and how many can be lost before backup is called (+156 -> +328). They are scaled after it.
+//    sub_82118F80 lists the cops wanted on the road (r4: 24 bytes each, +8 the type, +16 how many; r5: how many
+//    entries): with less than 1x they are fewer too. More than the game's are not put on the road at once.
+//  - backup timer: with enough cops lost, the update sets +600 to 1 and +604 to the heat level's time (record +160), and
+//    takes the time from it until it is below 0: then the wave comes and +600 is 0 again. The record is scaled for that
+//    call; a countdown that has already started is scaled when the multiplier changes. Frozen: +604 is put back after it.
+//  - unlocks: the menus ask the game's unlock system before they list a car (sub_822EA0C0) or a part (sub_822E9D98 for
+//    the performance packages, sub_822E9E58 and sub_822E9F28 for the rest; r7: 1 in the shop's back room, where the
+//    parts are paid for with markers and nothing is changed). With the cheat they answer yes; nothing is written. The
+//    game's own byte to unlock everything (0x82A2CE00) is not used: it also opens the career's races.
+//  - markers: the ones won from the Blacklist are a table of 63 at 0x82A391B0, saved with the career: type, detail (0),
+//    1 if it can be used. Types 1 to 16 are the back room's parts (the names are at 0x8290D698). They are added as the
+//    game does (sub_822EBDF0), in the first entry whose type is 0; a part bought there uses one up (sub_822EAEB0).
+//    17, 20 and 21 are the ones about the police and the impound (get out of a bust, one more strike, release a car).
+//  - rivals' cars: what a won pink slip does, sub_822CB180 (r3: the garage, the profile's +1052; r4: the hash of "BL15"
+//    to "BL2", the names of the cars made for each rival). It does not look whether there is room, so that is done here:
+//    the garage has 200 entries of 20 bytes (+0 the car or -1, +4 and +8 its model, +12 flags: 2 of the career, 0x40 won
+//    with a pink slip), 75 sets of parts of 408 at +4000 (+404: 255 if free) and 25 career records of 56 at +34600 (+0:
+//    255 if free). The first rival's car is left out: it is the story's (sub_822CB180 marks it in the profile).
+//  - trucks: the rigidbodyspecs of the trucks and the trailers have byte +253 set (the cars' do not), and with it
+//    sub_82404580 marks the body as one that cannot be moved, whatever hits it. With more ramming weight than the
+//    game's, the mark is taken away while their sheet for a collision with the player's car is filled in.
+//    Without it the sheet still came out fixed (+224 is 1) in every hit logged, so that is cleared too.
 //  - the heat only goes down in steps, never with time: ten functions (sub_822CE898 ...) multiply the heat of a career
 //    car's record (+12) by a factor, after some events and with the changes made to the car.
 #include "nfsmw_trucos.h"
@@ -99,6 +124,20 @@ REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_agarre_pinchadas, 0.0, "NFSMW",
                       "Cheat menu: the player's blown tires roll with this much of their grip (0: the game's, which locks "
                       "those wheels)")
     .range(0.0, 1.0);
+REXCVAR_DEFINE_BOOL(nfsmw_diag_choques, false, "NFSMW",
+                    "Diagnosis only: writes to the log what the player's car hits, with the weights and the speeds before "
+                    "and after");
+REXCVAR_DEFINE_BOOL(nfsmw_trucos_coches, false, "NFSMW", "Cheat menu: every car is unlocked");
+REXCVAR_DEFINE_BOOL(nfsmw_trucos_piezas, false, "NFSMW",
+                    "Cheat menu: every part of the shops is unlocked (not those of the back room)");
+REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_policias, 1.0, "NFSMW",
+                      "Cheat menu: how many cops each wave of a pursuit has, times this (1: the game's)")
+    .range(0.1, 10.0);
+REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_tiempo_refuerzos, 1.0, "NFSMW",
+                      "Cheat menu: how long backup takes to arrive in a pursuit, times this (1: the game's)")
+    .range(0.1, 10.0);
+REXCVAR_DEFINE_BOOL(nfsmw_trucos_refuerzos_parados, false, "NFSMW",
+                    "Cheat menu: the backup timer of a pursuit does not go down");
 REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_subida_calor, 1.0, "NFSMW",
                       "Cheat menu: how fast the heat goes up in a pursuit, times this (1: the game's; 0: it does not)")
     .range(0.0, 10.0);
@@ -120,6 +159,13 @@ REX_EXTERN(__imp__sub_8211B260);  // a roadblock's update; r5: where it leaves t
 REX_EXTERN(__imp__sub_824317A8);  // a spike strip against a car (r5)
 REX_EXTERN(__imp__sub_824092B0);  // a car (r3) fills in its sheet (r6) for a collision with another body
 REX_EXTERN(__imp__sub_82417880);  // the wheel forces of a racing car (r3: its suspension, r4: its state)
+REX_EXTERN(__imp__sub_82114368);  // a pursuit (r3: its interface at +72) gets a new wave of cops
+REX_EXTERN(__imp__sub_82118F80);  // the cops a pursuit (r3) wants on the road (r4: the list, r5: its length)
+REX_EXTERN(__imp__sub_822CAE50);  // how many cars of the garage (r3) have these flags (r4)
+REX_EXTERN(__imp__sub_822CB180);  // the garage (r3) gets a rival's car (r4: its name's hash)
+REX_EXTERN(__imp__sub_824EF948);  // the car made with this name (r3: the hash), or 0
+REX_EXTERN(__imp__sub_82404900);  // two bodies (r3, r4) hit each other
+REX_EXTERN(__imp__sub_824027C0);  // a body's step (r3)
 REX_EXTERN(__imp__sub_82431018);  // resets a car (r3: see above, r4: 1 if asked for with the button) -> r3, done
 REX_EXTERN(__imp__sub_820E2E38);  // (r3: a heat level's data) -> r3, where its BustSpeed is
 
@@ -140,26 +186,46 @@ constexpr uint32_t kPinchar = 0x8240F220;  // that interface's +12: punctures a 
 constexpr uint32_t kLeerCalor = 0x82106C70;
 constexpr uint32_t kLeerNivel = 0x820E92B0;   // IPerpetrator +16: lwz r3,64(r3)
 constexpr uint32_t kSinDato = 0x82C5F590;     // the zeros the game reads when an attribute is missing
-constexpr uint32_t kSubidaEnNivel = 120, kHuidaEnNivel = 144;
+constexpr uint32_t kTipoHelicoptero = 0x82A2DF44;  // the type of cop that is the helicopter
+constexpr uint32_t kOleadaEnNivel = 112, kSubidaEnNivel = 120, kHuidaEnNivel = 144, kRefuerzosEnNivel = 160;
 constexpr double kPerdido = 7.0;  // seconds unseen until the police lose the player
 constexpr double kDistancia = 15.0;  // metres: a cop closer than this can bust the player
 constexpr float kAltura = 1.5f;      // and no higher or lower than this
 constexpr float kLejos = 3.0e38f;
 constexpr int kCalorMinimo = 10, kCalorMaximo = 50;  // in tenths
 
-enum class Aviso { kNinguno, kConduciendo, kSinPartida, kSinCopia };
+constexpr uint32_t kFichas = 0x82A391B0;  // the career's markers: 63 of type, detail, 1 if it can be used
+constexpr uint32_t kCuantasFichas = 63;
+constexpr int kFichasPorTipo = 3;                           // no more of each, to leave room for those that are won
+constexpr uint32_t kInmovilEnDatos = 253;                   // in a body's rigidbodyspecs
+
+constexpr uint32_t kTiposDeposito[] = {17, 20, 21};
+constexpr uint32_t kGarajeEnPerfil = 1052, kDeCarrera = 0xF0002, kDePapeles = 0x40;
+constexpr int kPrimerRival = 15, kUltimoRival = 2;
+
+enum class Aviso { kNinguno, kConduciendo, kSinPartida, kSinCopia, kGarajeLleno, kYaTienes, kSinMasFichas };
 
 // What the menu asks for (0: nothing).
 std::atomic<int64_t> g_mas_dinero{0};
 std::atomic<int64_t> g_mas_recompensa{0};
+std::atomic<int> g_ficha_pedida{0};   // the marker's type
+std::atomic<int> g_ficha{0};          // the one chosen in the menu: its place in kFichasDePiezas
+std::atomic<int> g_mas_deposito{0};   // times
+std::atomic<int> g_rival_pedido{0};   // the rival's number
+std::atomic<int> g_rival{15};         // the one chosen in the menu
 std::atomic<int> g_calor_pedido{0};  // in tenths
 // What the game has now, read while the menu is open (-1: not known).
 std::atomic<int64_t> g_dinero{-1};
 std::atomic<int64_t> g_recompensa{-1};
+std::atomic<int> g_fichas{-1};      // how many there are of the chosen one
+std::atomic<int> g_deposito{-1};    // the impound's
+std::atomic<int> g_tiene_rival{-1};  // 1: the chosen rival's car is in the garage
 std::atomic<int> g_calor_x10{-1};
 std::atomic<float> g_kmh{-1.0f};  // the heat level's BustSpeed, without the multiplier
 std::atomic<bool> g_metrico{true};
 std::atomic<float> g_enfriamiento{-1.0f};  // the heat level's cooldown in seconds, without the multiplier
+std::atomic<float> g_refuerzos{-1.0f};     // the heat level's backup time in seconds, without the multiplier
+std::atomic<int> g_oleada{-1};             // the heat level's cops in a wave, without the multiplier
 // The evade multiplier while the player's pursuit is being updated; 1 the rest of the time.
 std::atomic<double> g_escala_evasion{1.0};
 // The nearest cop of the pursuit's roadblock, given by its update.
@@ -338,6 +404,95 @@ uint32_t DireccionDinero(const uint8_t* base) {
   return perfil ? perfil + kDineroEnPerfil : 0;
 }
 
+// The back room's kinds of part, in the menu's order (their names: kNombresFichas).
+constexpr uint32_t kFichasDePiezas[] = {2, 7, 5, 1, 6, 4, 3, 8, 10, 9, 12, 11, 16, 14, 15, 13};
+
+// How many markers of a type can be used.
+int ContarFichas(const uint8_t* base, uint32_t tipo) {
+  int n = 0;
+  for (uint32_t k = 0; k < kCuantasFichas; ++k) {
+    const uint32_t una = kFichas + 12 * k;
+    if (Leer32(base, una) == tipo && Leer32(base, una + 8) == 1) ++n;
+  }
+  return n;
+}
+
+template <size_t N>
+int ContarFichas(const uint8_t* base, const uint32_t (&tipos)[N]) {
+  int n = 0;
+  for (const uint32_t tipo : tipos) n += ContarFichas(base, tipo);
+  return n;
+}
+
+// One more marker of each of these types.
+template <size_t N>
+void SumarFichas(uint8_t* base, const uint32_t (&tipos)[N]) {
+  const int antes = ContarFichas(base, tipos);
+  for (const uint32_t tipo : tipos) {
+    if (ContarFichas(base, tipo) >= kFichasPorTipo) continue;
+    for (uint32_t k = 0; k < kCuantasFichas; ++k) {
+      const uint32_t una = kFichas + 12 * k;
+      if (Leer32(base, una)) continue;
+      Escribir32(base, una, tipo);
+      Escribir32(base, una + 4, 0);
+      Escribir32(base, una + 8, 1);
+      break;
+    }
+  }
+  const int ahora = ContarFichas(base, tipos);
+  if (ahora == antes) Avisar(Aviso::kSinMasFichas);
+  REXLOG_INFO("[cheats] markers {} to {}: {} -> {}", tipos[0], tipos[N - 1], antes, ahora);
+}
+
+// The game's hash of a rival's car's name.
+uint32_t NombreDeRival(int rival) {
+  uint32_t h = 0xFFFFFFFFu;
+  for (const char c : "BL" + std::to_string(rival)) h = h * 33 + uint8_t(c);
+  return h;
+}
+
+// Is the car won from this rival in the garage?
+bool TieneCocheDeRival(const uint8_t* base, uint32_t garaje, int rival) {
+  const uint32_t nombre = NombreDeRival(rival);
+  uint32_t suyo = 0;
+  for (uint32_t k = 0; k < 200 && !suyo; ++k)
+    if (Leer32(base, garaje + 20 * k) == nombre) suyo = garaje + 20 * k;
+  if (!suyo) return false;
+  for (uint32_t k = 0; k < 200; ++k) {
+    const uint32_t uno = garaje + 20 * k, marcas = Leer32(base, uno + 12);
+    if (uno != suyo && Leer32(base, uno) != 0xFFFFFFFFu && (marcas & kDePapeles) && (marcas & 2) &&
+        Leer32(base, uno + 4) == Leer32(base, suyo + 4) && Leer32(base, uno + 8) == Leer32(base, suyo + 8))
+      return true;
+  }
+  return false;
+}
+
+void DarCocheDeRival(PPCContext& ctx, uint8_t* base, uint32_t garaje, int rival) {
+  const uint32_t nombre = NombreDeRival(rival);
+  const uint32_t antes = garaje ? Llamar(ctx, base, __imp__sub_822CAE50, garaje, kDeCarrera) : 0;
+  if (!antes || !Llamar(ctx, base, __imp__sub_824EF948, nombre)) {
+    Avisar(Aviso::kSinPartida);
+    return;
+  }
+  if (TieneCocheDeRival(base, garaje, rival)) {
+    Avisar(Aviso::kYaTienes);
+    return;
+  }
+  // It takes two entries and two sets of parts: the rival's car as it was made, and the player's copy.
+  int entradas = 0, piezas = 0, fichas = 0;
+  for (uint32_t k = 0; k < 200; ++k) entradas += Leer32(base, garaje + 20 * k) == 0xFFFFFFFFu;
+  for (uint32_t k = 0; k < 75; ++k) piezas += base[garaje + 4000 + 408 * k + 404] == 255;
+  for (uint32_t k = 0; k < 25; ++k) fichas += base[garaje + 34600 + 56 * k] == 255;
+  if (antes >= 25 || entradas < 2 || piezas < 2 || fichas < 1) {
+    Avisar(Aviso::kGarajeLleno);
+    REXLOG_INFO("[cheats] no room for BL{}: {} career cars; free: {}, {}, {}", rival, antes, entradas, piezas, fichas);
+    return;
+  }
+  Llamar(ctx, base, __imp__sub_822CB180, garaje, nombre);
+  REXLOG_INFO("[cheats] BL{}'s car: {} career cars -> {}", rival, antes,
+              Llamar(ctx, base, __imp__sub_822CAE50, garaje, kDeCarrera));
+}
+
 }  // namespace
 
 void EnFotograma(PPCContext& ctx, uint8_t* base) {
@@ -357,6 +512,20 @@ void EnFotograma(PPCContext& ctx, uint8_t* base) {
       REXLOG_INFO("[cheats] money {} -> {}", antes, ahora);
     }
   }
+  if (const int tipo = g_ficha_pedida.exchange(0, std::memory_order_acquire); tipo > 0) {
+    const uint32_t una[] = {uint32_t(tipo)};
+    if (dinero)
+      SumarFichas(base, una);
+    else
+      Avisar(Aviso::kSinPartida);
+  }
+  if (const int veces = g_mas_deposito.exchange(0, std::memory_order_acquire); veces > 0) {
+    if (!dinero) Avisar(Aviso::kSinPartida);
+    for (int k = 0; dinero && k < std::min(veces, kFichasPorTipo); ++k) SumarFichas(base, kTiposDeposito);
+  }
+  const uint32_t garaje = dinero ? dinero - kDineroEnPerfil + kGarajeEnPerfil : 0;
+  if (const int rival = g_rival_pedido.exchange(0, std::memory_order_acquire); rival > 0)
+    DarCocheDeRival(ctx, base, garaje, rival);
   if (const int64_t mas = g_mas_recompensa.exchange(0, std::memory_order_acquire); mas > 0) {
     const uint32_t antes = en_mundo ? Llamar(ctx, base, __imp__sub_82366C68) : 0;
     if (en_mundo && antes < kDineroMaximo) Llamar(ctx, base, __imp__sub_82366AE0, uint32_t(mas));
@@ -375,6 +544,10 @@ void EnFotograma(PPCContext& ctx, uint8_t* base) {
   }
 
   g_dinero.store(dinero ? int64_t(Leer32(base, dinero)) : -1, std::memory_order_relaxed);
+  g_fichas.store(dinero ? ContarFichas(base, kFichasDePiezas[g_ficha.load(std::memory_order_relaxed)]) : -1, std::memory_order_relaxed);
+  g_deposito.store(dinero ? ContarFichas(base, kTiposDeposito) : -1, std::memory_order_relaxed);
+  g_tiene_rival.store(garaje ? TieneCocheDeRival(base, garaje, g_rival.load(std::memory_order_relaxed)) : -1,
+                      std::memory_order_relaxed);
   g_recompensa.store(en_mundo ? int64_t(Llamar(ctx, base, __imp__sub_82366C68)) : -1, std::memory_order_relaxed);
   const float calor = en_mundo ? Calor(ctx, base) : -1.0f;
   g_calor_x10.store(calor < 0.0f ? -1 : int(calor * 10.0f + 0.001f), std::memory_order_relaxed);
@@ -385,9 +558,45 @@ void EnFotograma(PPCContext& ctx, uint8_t* base) {
   const uint32_t nivel = perpetrador ? Leer32(base, perpetrador + 64) : 0;
   const uint32_t ficha = nivel ? Leer32(base, nivel + 8) : 0;
   const float total = ficha ? LeerF32(base, ficha + kHuidaEnNivel) : -1.0f;
+  const uint32_t oleada = ficha ? Leer32(base, ficha + kOleadaEnNivel) : 0;
+  g_oleada.store(oleada > 0 && oleada < 1000 ? int(oleada) : -1, std::memory_order_relaxed);
   g_enfriamiento.store(total > kPerdido && total < 10000.0f ? float(total - kPerdido) : -1.0f, std::memory_order_relaxed);
+  const float refuerzos = ficha ? LeerF32(base, ficha + kRefuerzosEnNivel) : -1.0f;
+  g_refuerzos.store(refuerzos > 0.0f && refuerzos < 10000.0f ? refuerzos : -1.0f, std::memory_order_relaxed);
   if (dinero) g_metrico.store(base[dinero - kDineroEnPerfil + kMetricoEnPerfil] == 1, std::memory_order_relaxed);
 }
+
+// The multiplier the backup countdown was made with. The simulation's thread alone uses it.
+static double g_refuerzos_por = 1.0;
+
+// The countdown until backup arrives, during the pursuit's update.
+class Refuerzos {
+ public:
+  Refuerzos(uint8_t* base, uint32_t persecucion, double por, bool parados, double dt)
+      : base_(base), estado_(persecucion + 600), reloj_(persecucion + 604) {
+    const bool vienen = Leer32(base, estado_) == 1;
+    const float queda = LeerF32(base, reloj_);
+    if (vienen && std::isfinite(queda) && queda > 0.0f) {
+      if (por != g_refuerzos_por) EscribirF32(base, reloj_, float(queda * por / g_refuerzos_por));
+      if (parados) {
+        antes_ = Leer32(base, reloj_);
+        parado_ = true;
+        EscribirF32(base, reloj_, float(LeerF32(base, reloj_) + dt + 1.0));  // so that it cannot run out in this call
+      }
+    }
+    g_refuerzos_por = por;
+  }
+  Refuerzos(const Refuerzos&) = delete;
+  Refuerzos& operator=(const Refuerzos&) = delete;
+  ~Refuerzos() {
+    if (parado_ && Leer32(base_, estado_) == 1) Escribir32(base_, reloj_, antes_);
+  }
+
+ private:
+  uint8_t* base_;
+  uint32_t estado_, reloj_, antes_ = 0;
+  bool parado_ = false;
+};
 
 // The pursuit's update (sub_82117950; r3: the pursuit, r4: which of its two tasks).
 static void Persecucion(PPCContext& ctx, uint8_t* base) {
@@ -398,9 +607,11 @@ static void Persecucion(PPCContext& ctx, uint8_t* base) {
   const double evasion = std::max(REXCVAR_GET(nfsmw_trucos_tiempo_huida), 0.1);
   const double enfriamiento = REXCVAR_GET(nfsmw_trucos_tiempo_enfriamiento);
   const double subida = REXCVAR_GET(nfsmw_trucos_subida_calor);
+  const double refuerzos = std::max(REXCVAR_GET(nfsmw_trucos_tiempo_refuerzos), 0.1);
+  const bool parados = REXCVAR_GET(nfsmw_trucos_refuerzos_parados);
   const uint32_t persecucion = ctx.r3.u32;
   if ((!nunca && detencion == 1.0 && velocidad == 1.0 && distancia == 1.0 && evasion == 1.0 && enfriamiento == 1.0 &&
-       subida == 1.0) ||
+       subida == 1.0 && refuerzos == 1.0 && g_refuerzos_por == 1.0 && !parados) ||
       !(Llamar(ctx, base, __imp__sub_82117860, persecucion + 64) & 0xFF)) {
     __imp__sub_82117950(ctx, base);
     return;
@@ -416,7 +627,8 @@ static void Persecucion(PPCContext& ctx, uint8_t* base) {
     __imp__sub_82117950(ctx, base);
     return;
   }
-  Prestado nivel_velocidad, nivel_enfriamiento, nivel_subida;
+  const Refuerzos cuenta(base, persecucion, refuerzos, parados, ctx.f1.f64);
+  Prestado nivel_velocidad, nivel_enfriamiento, nivel_subida, nivel_refuerzos;
   const uint32_t objetivo = Leer32(base, persecucion + 180);  // its target
   const uint32_t perpetrador = Perpetrador(ctx, base, objetivo ? Leer32(base, objetivo + 44) : 0);
   const uint32_t nivel = perpetrador ? Leer32(base, perpetrador + 64) : 0;
@@ -426,6 +638,7 @@ static void Persecucion(PPCContext& ctx, uint8_t* base) {
     const float total = LeerF32(base, ficha + kHuidaEnNivel);
     if (enfriamiento != 1.0 && total > kPerdido && std::isfinite(total))
       nivel_enfriamiento.Poner(base, ficha + kHuidaEnNivel, kPerdido + (total - kPerdido) * enfriamiento);
+    nivel_refuerzos.Multiplicar(base, ficha + kRefuerzosEnNivel, refuerzos);
     nivel_subida.Multiplicar(base, ficha + kSubidaEnNivel, subida > 0.0 ? 1.0 / subida : 1.0e9);
   }
   const uint32_t reloj = persecucion + 360;
@@ -466,6 +679,65 @@ static void Pinchos(PPCContext& ctx, uint8_t* base) {
   __imp__sub_824317A8(ctx, base);
 }
 
+// A wave of cops with the multiplier: never empty.
+static int Oleada(int cuantos, double por) { return std::max(1, int(std::lround(cuantos * por))); }
+
+static void NuevaOleada(PPCContext& ctx, uint8_t* base) {
+  const uint32_t persecucion = ctx.r3.u32;
+  __imp__sub_82114368(ctx, base);
+  const double por = REXCVAR_GET(nfsmw_trucos_policias);
+  if (por == 1.0 || !(Llamar(ctx, base, __imp__sub_82117860, persecucion) & 0xFF)) return;
+  const int cuantos = int(Leer32(base, persecucion + 324)), perdidos = int(Leer32(base, persecucion + 328));
+  if (cuantos <= 0 || cuantos >= 1000) return;
+  const int ahora = Oleada(cuantos, por);
+  // Backup has to be called before the last one is lost, if it was.
+  int limite = int(std::lround(perdidos * por));
+  if (perdidos < cuantos) limite = std::min(limite, ahora - 1);
+  Escribir32(base, persecucion + 324, uint32_t(ahora));
+  Escribir32(base, persecucion + 328, uint32_t(limite));
+  REXLOG_INFO("[cheats] a wave of {} cops instead of {} (backup after losing more than {}, not {})", ahora, cuantos, limite,
+              perdidos);
+}
+
+static void PoliciasEnCalle(PPCContext& ctx, uint8_t* base) {
+  const uint32_t persecucion = ctx.r3.u32, lista = ctx.r4.u32, longitud = ctx.r5.u32;
+  __imp__sub_82118F80(ctx, base);
+  const double por = REXCVAR_GET(nfsmw_trucos_policias);
+  if (por >= 1.0 || !(Llamar(ctx, base, __imp__sub_82117860, persecucion + 72) & 0xFF)) return;
+  const uint32_t n = std::min(Leer32(base, longitud), 8u);  // the callers' lists have room for eight
+  const uint32_t helicoptero = Leer32(base, kTipoHelicoptero);
+  int suma = 0, puestos = 0;
+  for (uint32_t k = 0; k < n; ++k) {
+    const uint32_t uno = lista + 24 * k;
+    const int cuantos = int(Leer32(base, uno + 16));
+    if (Leer32(base, uno + 8) == helicoptero || cuantos <= 0) continue;
+    // Each type gets what is missing up to the scaled sum so far, so what is rounded does not pile up.
+    suma += cuantos;
+    const int ahora = Oleada(suma, por) - puestos;
+    Escribir32(base, uno + 16, uint32_t(ahora));
+    puestos += ahora;
+  }
+}
+
+// The unlock system is asked about a car, or about a part.
+template <typename Funcion>
+static void CocheDesbloqueado(PPCContext& ctx, uint8_t* base, const Funcion& original) {
+  if (REXCVAR_GET(nfsmw_trucos_coches)) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  original(ctx, base);
+}
+
+template <typename Funcion>
+static void PiezaDesbloqueada(PPCContext& ctx, uint8_t* base, const Funcion& original) {
+  if (REXCVAR_GET(nfsmw_trucos_piezas) && !(ctx.r7.u32 & 0xFF)) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  original(ctx, base);
+}
+
 // Is this behaviour (its car at +52) of player 1's car?
 static bool EsDelJugador(PPCContext& ctx, uint8_t* base, uint32_t comportamiento) {
   const uint32_t suyo = Leer32(base, comportamiento + 52);
@@ -473,10 +745,87 @@ static bool EsDelJugador(PPCContext& ctx, uint8_t* base, uint32_t comportamiento
   return coche && Leer32(base, coche + 4) == Leer32(base, suyo + 4);
 }
 
+// nfsmw_diag_choques. The simulation's thread alone uses these.
+static uint32_t g_diag_cuerpo = 0;   // the body that was hit
+static int g_diag_pasos = 0;         // steps of it left to write
+static bool g_diag_choque = false;   // inside a hit that is being written
+static int64_t g_diag_ultimo = 0;
+
+static uint32_t EstadoDeCuerpo(const uint8_t* base, uint32_t cuerpo) {
+  const uint32_t lista = Leer32(base, cuerpo + 120);
+  return lista ? Leer32(base, lista) : 0;
+}
+
+static std::string TextoDeCuerpo(const uint8_t* base, uint32_t cuerpo) {
+  const uint32_t e = EstadoDeCuerpo(base, cuerpo), datos = Leer32(base, cuerpo + 132);
+  if (!e) return "no state";
+  char t[200];
+  std::snprintf(t, sizeof(t), "table %08X mass %.0f flags %04X still %d immovable %d speed %.2f %.2f %.2f turn %.2f",
+                Leer32(base, cuerpo), LeerF32(base, e + 44), Leer32(base, e + 28) >> 16, base[e + 109],
+                datos ? base[datos + kInmovilEnDatos] : -1, LeerF32(base, e + 32), LeerF32(base, e + 36),
+                LeerF32(base, e + 40), LeerF32(base, e + 52));
+  return t;
+}
+
+static void Choque(PPCContext& ctx, uint8_t* base) {
+  if (!REXCVAR_GET(nfsmw_diag_choques)) [[likely]] {
+    __imp__sub_82404900(ctx, base);
+    return;
+  }
+  const uint32_t a = ctx.r3.u32, b = ctx.r4.u32;
+  const bool mio_a = EsDelJugador(ctx, base, a), mio_b = !mio_a && EsDelJugador(ctx, base, b);
+  if ((!mio_a && !mio_b) || AhoraMs() - g_diag_ultimo < 400) {
+    __imp__sub_82404900(ctx, base);
+    return;
+  }
+  const uint32_t mio = mio_a ? a : b, otro = mio_a ? b : a;
+  REXLOG_INFO("[hit] weight {}x; mine before: {}", REXCVAR_GET(nfsmw_trucos_peso_choque), TextoDeCuerpo(base, mio));
+  REXLOG_INFO("[hit] other before: {}", TextoDeCuerpo(base, otro));
+  g_diag_choque = true;
+  __imp__sub_82404900(ctx, base);
+  g_diag_choque = false;
+  if (!(ctx.r3.u32 & 0xFF)) {
+    REXLOG_INFO("[hit] no answer");
+    return;
+  }
+  g_diag_ultimo = AhoraMs();
+  g_diag_cuerpo = otro;
+  g_diag_pasos = 12;
+  REXLOG_INFO("[hit] mine after: {}", TextoDeCuerpo(base, mio));
+  REXLOG_INFO("[hit] other after: {}", TextoDeCuerpo(base, otro));
+}
+
+static void PasoDeCuerpo(PPCContext& ctx, uint8_t* base) {
+  const uint32_t cuerpo = ctx.r3.u32;
+  if (g_diag_pasos <= 0 || cuerpo != g_diag_cuerpo) [[likely]] {
+    __imp__sub_824027C0(ctx, base);
+    return;
+  }
+  --g_diag_pasos;
+  const std::string antes = TextoDeCuerpo(base, cuerpo);
+  __imp__sub_824027C0(ctx, base);
+  REXLOG_INFO("[hit] step: {} -> {}", antes, TextoDeCuerpo(base, cuerpo));
+}
+
 static void PesoEnChoque(PPCContext& ctx, uint8_t* base) {
-  const uint32_t cuerpo = ctx.r3.u32, ficha = ctx.r6.u32;
-  __imp__sub_824092B0(ctx, base);
+  const uint32_t cuerpo = ctx.r3.u32, otro = ctx.r4.u32, ficha = ctx.r6.u32;
   const double por = REXCVAR_GET(nfsmw_trucos_peso_choque);
+  // A truck or a trailer hit by the player's car can be moved.
+  const uint32_t datos = por > 1.0 ? Leer32(base, cuerpo + 132) : 0;
+  const uint8_t inmovil = datos ? base[datos + kInmovilEnDatos] : 0;
+  const bool soltar = inmovil && otro && EsDelJugador(ctx, base, otro);
+  if (soltar) base[datos + kInmovilEnDatos] = 0;
+  __imp__sub_824092B0(ctx, base);
+  const uint8_t fijo = base[ficha + 224];
+  if (soltar) {
+    base[datos + kInmovilEnDatos] = inmovil;
+    base[ficha + 224] = 0;  // the data is not the only thing that can fix it
+  }
+  if (g_diag_choque) {
+    REXLOG_INFO("[hit] sheet of {:08X}: freed {} fixed {} (was {}) until {:.2f} mass {:.0f} share {:.2f} no push {}", cuerpo, soltar,
+                base[ficha + 224], fijo, LeerF32(base, ficha + 228), LeerF32(base, ficha + 232), LeerF32(base, ficha + 308),
+                base[ficha + 312]);
+  }
   if (por == 1.0 || !EsDelJugador(ctx, base, cuerpo)) return;
   const float masa = LeerF32(base, ficha + 232);
   if (!std::isfinite(masa) || masa <= 0.0f) return;
@@ -670,24 +1019,237 @@ Texto kSinPinchos = {"Spike-proof tires", "Pneus anti-herses", "Nagelsichere Rei
 Texto kReinicioRuedas = {"Reset fixes tires", "Pneus réparés au reset", "Reset repariert Reifen", "Il reset ripara le gomme",
                          "Reiniciar repara ruedas", "Reset naprawia opony", "Сброс чинит шины", "Reiniciar repara pneus",
                          "リセットでタイヤ修理", "리셋 시 타이어 수리", "重置时修复轮胎", "重置時修復輪胎"};
+Texto kCoches = {"Unlock all cars", "Débloquer les voitures", "Alle Autos freischalten", "Sblocca tutte le auto",
+                 "Desbloquear coches", "Odblokuj samochody", "Открыть все машины", "Desbloquear carros", "全車両を解除",
+                 "모든 차량 잠금 해제", "解锁所有车辆", "解鎖所有車輛"};
+Texto kPiezas = {"Unlock all parts", "Débloquer les pièces", "Alle Teile freischalten", "Sblocca tutti i pezzi",
+                 "Desbloquear piezas", "Odblokuj części", "Открыть все детали", "Desbloquear peças", "全パーツを解除",
+                 "모든 부품 잠금 해제", "解锁所有部件", "解鎖所有部件"};
+Texto kAyudaCoches = {
+    "Every car can be chosen or bought. Reopen the menu to see them. Off: as before, but you keep the cars you bought.",
+    "Toutes les voitures sont disponibles. Rouvrez le menu pour les voir. Désactivé : vous gardez celles achetées.",
+    "Alle Autos sind verfügbar. Öffne das Menü neu, um sie zu sehen. Aus: Gekaufte Autos behältst du.",
+    "Tutte le auto sono disponibili. Riapri il menu per vederle. No: tieni quelle comprate.",
+    "Se pueden elegir o comprar todos los coches. Vuelve a abrir el menú para verlos. No: conservas los comprados.",
+    "Wszystkie samochody są dostępne. Otwórz menu ponownie, aby je zobaczyć. Wył.: kupione zostają.",
+    "Доступны все машины. Откройте меню заново, чтобы их увидеть. Выкл.: купленные остаются.",
+    "Todos os carros ficam disponíveis. Reabre o menu para os ver. Não: ficas com os que compraste.",
+    "すべての車を選択・購入できます。メニューを開き直すと表示されます。オフにしても購入した車は残ります。",
+    "모든 차량을 선택하거나 구입할 수 있습니다. 메뉴를 다시 열면 보입니다. 꺼도 구입한 차량은 남습니다.",
+    "可选择或购买所有车辆。重新打开菜单即可看到。关闭后已购车辆仍会保留。",
+    "可選擇或購買所有車輛。重新開啟選單即可看到。關閉後已購車輛仍會保留。",
+};
+Texto kAyudaPiezas = {
+    "The shops sell every part; you still pay for them. Reopen the shop to see them. Back room parts still need markers.",
+    "Les magasins vendent toutes les pièces, toujours payantes. Rouvrez le magasin. L'arrière-boutique exige des marqueurs.",
+    "Die Läden verkaufen alle Teile, du zahlst weiterhin. Laden neu öffnen. Das Hinterzimmer braucht weiter Marker.",
+    "I negozi vendono tutti i pezzi, sempre a pagamento. Riapri il negozio. Il retrobottega richiede ancora i gettoni.",
+    "Las tiendas venden todas las piezas, pagándolas. Vuelve a abrir la tienda. La trastienda sigue pidiendo marcadores.",
+    "Sklepy sprzedają wszystkie części, nadal za pieniądze. Otwórz sklep ponownie. Zaplecze wymaga znaczników.",
+    "В магазинах есть все детали, но за деньги. Откройте магазин заново. Для подсобки по-прежнему нужны маркеры.",
+    "As lojas vendem todas as peças, sempre pagas. Reabre a loja. A sala das traseiras ainda exige marcadores.",
+    "ショップで全パーツを購入できます（有料）。開き直すと表示されます。裏部屋のパーツにはマーカーが必要です。",
+    "상점에서 모든 부품을 살 수 있습니다(유료). 상점을 다시 여세요. 뒷방 부품은 여전히 마커가 필요합니다.",
+    "商店出售所有部件，仍需付款。重新打开商店即可看到。密室部件仍需要标记。",
+    "商店出售所有部件，仍需付款。重新開啟商店即可看到。密室部件仍需要標記。",
+};
+Texto kFichasTexto = {"Unique part marker", "Marqueur de pièce", "Marker für Teile", "Gettone pezzo unico",
+                      "Marcador de pieza", "Znacznik części", "Маркер детали", "Marcador de peça", "パーツのマーカー",
+                      "부품 마커", "独特部件标记", "獨特部件標記"};
+Texto kDarFicha = {"Add this marker", "Ajouter ce marqueur", "Marker hinzufügen", "Aggiungi il gettone", "Añadir el marcador",
+                   "Dodaj znacznik", "Добавить маркер", "Adicionar o marcador", "マーカーを追加", "마커 추가", "添加标记",
+                   "新增標記"};
+// The kinds of kFichasDePiezas, in its order.
+Texto kNombresFichas[] = {
+    {"Engine", "Moteur", "Motor", "Motore", "Motor", "Silnik", "Двигатель", "Motor", "エンジン", "엔진", "引擎", "引擎"},
+    {"Transmission", "Transmission", "Getriebe", "Trasmissione", "Transmisión", "Skrzynia biegów", "Трансмиссия",
+     "Transmissão", "トランスミッション", "변속기", "变速箱", "變速箱"},
+    {"Chassis", "Châssis", "Fahrwerk", "Telaio", "Chasis", "Podwozie", "Шасси", "Chassis", "シャシー", "섀시", "底盘", "底盤"},
+    {"Brakes", "Freins", "Bremsen", "Freni", "Frenos", "Hamulce", "Тормоза", "Travões", "ブレーキ", "브레이크", "刹车", "煞車"},
+    {"Tires", "Pneus", "Reifen", "Pneumatici", "Neumáticos", "Opony", "Шины", "Pneus", "タイヤ", "타이어", "轮胎", "輪胎"},
+    {"Turbo/supercharger", "Turbo/compresseur", "Turbo/Kompressor", "Turbo/compressore", "Turbo/compresor",
+     "Turbo/kompresor", "Турбо/компрессор", "Turbo/compressor", "ターボ／過給機", "터보/슈퍼차저", "涡轮/机械增压",
+     "渦輪/機械增壓"},
+    {"Nitrous", "Nitro", "Lachgas", "Protossido", "Nitro", "Nitro", "Нитро", "Nitro", "ナイトロ", "니트로", "氮气", "氮氣"},
+    {"Body kit", "Kit carrosserie", "Bodykit", "Kit carrozzeria", "Kit de carrocería", "Pakiet nadwozia", "Обвес",
+     "Kit de carroçaria", "ボディキット", "바디 키트", "车身套件", "車身套件"},
+    {"Spoiler", "Aileron", "Spoiler", "Spoiler", "Alerón", "Spoiler", "Спойлер", "Aileron", "スポイラー", "스포일러", "尾翼", "尾翼"},
+    {"Hood", "Capot", "Motorhaube", "Cofano", "Capó", "Maska", "Капот", "Capô", "ボンネット", "보닛", "引擎盖", "引擎蓋"},
+    {"Roof scoop", "Prise d'air de toit", "Dachlufteinlass", "Presa d'aria", "Toma de aire", "Wlot dachowy",
+     "Воздухозаборник", "Entrada de ar", "ルーフスクープ", "루프 스쿠프", "车顶进气口", "車頂進氣口"},
+    {"Rims", "Jantes", "Felgen", "Cerchi", "Llantas", "Felgi", "Диски", "Jantes", "ホイール", "휠", "轮毂", "輪圈"},
+    {"Paint", "Peinture", "Lackierung", "Vernice", "Pintura", "Lakier", "Краска", "Pintura", "ペイント", "페인트", "喷漆", "噴漆"},
+    {"Vinyls", "Vinyles", "Vinyls", "Vinili", "Vinilos", "Winyle", "Винилы", "Vinis", "バイナル", "바이닐", "车身贴花", "車身貼花"},
+    {"Decals", "Autocollants", "Aufkleber", "Decalcomanie", "Calcomanías", "Naklejki", "Наклейки", "Decalques", "デカール",
+     "데칼", "贴纸", "貼紙"},
+    {"Gauges", "Compteurs", "Instrumente", "Strumenti", "Indicadores", "Wskaźniki", "Приборы", "Mostradores", "メーター",
+     "계기판", "仪表", "儀表"},
+};
+static_assert(std::size(kNombresFichas) == std::size(kFichasDePiezas));
+Texto kAyudaFichas = {
+    "Choose a kind of unique part, then add a marker for it, up to three. Spend it in the shops' back room.",
+    "Choisissez un type de pièce unique, puis ajoutez son marqueur, trois au plus. À utiliser dans l'arrière-boutique.",
+    "Wähle eine Art von Einzelteil und füge ihren Marker hinzu, höchstens drei. Einlösbar im Hinterzimmer der Läden.",
+    "Scegli un tipo di pezzo unico e aggiungi il suo gettone, al massimo tre. Si usa nel retrobottega.",
+    "Elige un tipo de pieza única y añade su marcador, hasta tres. Se gasta en la trastienda de las tiendas.",
+    "Wybierz rodzaj unikatowej części i dodaj jej znacznik, do trzech. Użyj go na zapleczu sklepu.",
+    "Выберите вид уникальной детали и добавьте её маркер, не больше трёх. Тратится в подсобке магазина.",
+    "Escolhe um tipo de peça única e adiciona o seu marcador, até três. Usa-se na sala das traseiras.",
+    "ユニークパーツの種類を選び、マーカーを追加します（3つまで）。ショップの裏部屋で使えます。",
+    "고유 부품 종류를 골라 마커를 추가합니다(3개까지). 상점 뒷방에서 사용합니다.",
+    "选择一种独特部件，然后添加其标记，最多三个。在商店密室使用。",
+    "選擇一種獨特部件，然後新增其標記，最多三個。在商店密室使用。",
+};
+Texto kSinMasFichas = {
+    "Not done: no more of these markers can be added. Use one first.",
+    "Rien n'a été fait : impossible d'ajouter d'autres marqueurs de ce type. Utilisez-en un d'abord.",
+    "Nicht ausgeführt: Mehr von diesen Markern sind nicht möglich. Benutze zuerst einen.",
+    "Non eseguito: non si possono aggiungere altri gettoni di questo tipo. Usane prima uno.",
+    "No se ha hecho: no se pueden añadir más marcadores de estos. Gasta antes uno.",
+    "Nie wykonano: nie można dodać więcej takich znaczników. Najpierw użyj jednego.",
+    "Не выполнено: больше таких маркеров добавить нельзя. Сначала потратьте один.",
+    "Não foi feito: não se podem adicionar mais marcadores destes. Usa primeiro um.",
+    "実行できません。このマーカーはこれ以上追加できません。先に使ってください。",
+    "실행하지 못했습니다. 이 마커는 더 추가할 수 없습니다. 먼저 하나를 사용하세요.",
+    "未执行：无法再添加此类标记。请先使用一个。",
+    "未執行：無法再新增此類標記。請先使用一個。",
+};
+Texto kTiempoRefuerzos = {"Backup timer", "Délai des renforts", "Verstärkungszeit", "Tempo dei rinforzi",
+                          "Tiempo de refuerzos", "Czas do posiłków", "Время подкрепления", "Tempo dos reforços",
+                          "応援までの時間", "지원 도착 시간", "增援计时", "增援計時"};
+Texto kRefuerzosParados = {"Freeze backup timer", "Bloquer les renforts", "Verstärkung anhalten", "Blocca i rinforzi",
+                           "Congelar refuerzos", "Zatrzymaj posiłki", "Остановить подкрепление", "Congelar reforços",
+                           "応援タイマーを停止", "지원 타이머 정지", "冻结增援计时", "凍結增援計時"};
+Texto kAyudaTiempoRefuerzos = {
+    "How long backup takes to arrive once it is called. Higher is easier. The game's changes with the heat level.",
+    "Le temps que mettent les renforts à arriver. Plus haut : plus facile. Celui du jeu dépend du niveau de recherche.",
+    "Wie lange gerufene Verstärkung braucht. Höher ist leichter. Die Zeit des Spiels hängt vom Fahndungslevel ab.",
+    "Quanto impiegano i rinforzi ad arrivare. Più alto è più facile. Quello del gioco dipende dal livello di ricercato.",
+    "Lo que tardan en llegar los refuerzos. Más alto es más fácil. El del juego depende del nivel de búsqueda.",
+    "Jak długo jadą wezwane posiłki. Więcej jest łatwiej. Wartość gry zależy od poziomu pościgu.",
+    "Сколько едет вызванное подкрепление. Больше — легче. Значение игры зависит от уровня розыска.",
+    "Quanto demoram os reforços a chegar. Mais alto é mais fácil. O do jogo depende do nível de procurado.",
+    "応援を呼んでから到着するまでの時間です。高いほど簡単です。本来の値は手配レベルで変わります。",
+    "지원 요청 후 도착까지의 시간입니다. 높을수록 쉽습니다. 기본값은 수배 레벨에 따라 다릅니다.",
+    "呼叫增援后到达所需的时间。越高越容易。游戏原值随通缉等级变化。",
+    "呼叫增援後到達所需的時間。越高越容易。遊戲原值隨通緝等級變化。",
+};
+Texto kAyudaRefuerzosParados = {
+    "The countdown to backup stops, so it never arrives. Turn it off and it goes on from where it was.",
+    "Le compte à rebours des renforts s'arrête : ils n'arrivent jamais. Désactivé, il reprend où il en était.",
+    "Der Countdown der Verstärkung steht still, sie kommt nie an. Aus: Er läuft von dort weiter.",
+    "Il conto alla rovescia dei rinforzi si ferma e non arrivano mai. No: riprende da dov'era.",
+    "La cuenta atrás de los refuerzos se para y no llegan nunca. No: sigue desde donde estaba.",
+    "Odliczanie do posiłków staje, więc nigdy nie dotrą. Wył.: rusza od tego samego miejsca.",
+    "Отсчёт до подкрепления стоит, и оно не приезжает. Выкл.: отсчёт продолжается с того же места.",
+    "A contagem dos reforços para e eles nunca chegam. Não: continua de onde estava.",
+    "応援到着のカウントダウンが止まり、応援は来ません。オフにすると続きから再開します。",
+    "지원 도착 카운트다운이 멈춰 지원이 오지 않습니다. 끄면 멈춘 곳부터 이어집니다.",
+    "增援倒计时停止，增援永不到达。关闭后从停止处继续。",
+    "增援倒數停止，增援永不到達。關閉後從停止處繼續。",
+};
+// From the fifteenth to the second, with the cars made for them.
+constexpr const char* kRivales[] = {"Sonny (Golf GTI)",   "Taz (IS300)",       "Vic (Supra)",     "Izzy (RX-8)",
+                                    "Big Lou (Eclipse)",  "Baron (Cayman S)",  "Earl (Lancer Evo)", "Jewels (Mustang GT)",
+                                    "Kaze (CLK 500)",     "Ming (Gallardo)",   "Webster (Corvette)", "JV (Viper)",
+                                    "Ronnie (DB9)",       "Bull (SLR)"};
+Texto kDepositoTexto = {"Impound markers", "Marqueurs de fourrière", "Marker: Verwahrung", "Gettoni sequestro",
+                        "Marcadores de depósito", "Znaczniki: parking", "Маркеры штрафстоянки", "Marcadores do parque",
+                        "押収マーカー", "압류 마커", "扣押标记", "扣押標記"};
+Texto kAyudaDeposito = {
+    "Adds three markers: get out of a bust, one more impound strike and release an impounded car. Up to three of each.",
+    "Ajoute trois marqueurs : éviter l'arrestation, un avertissement de plus et libérer une voiture. Trois de chaque au plus.",
+    "Gibt drei Marker: Verhaftung entgehen, ein Verwarnungsfeld mehr und Auto auslösen. Höchstens drei von jedem.",
+    "Aggiunge tre gettoni: evitare l'arresto, un'ammonizione in più e riscattare un'auto. Al massimo tre per tipo.",
+    "Añade tres marcadores: librarse de una detención, un aviso más y sacar un coche del depósito. Hasta tres de cada uno.",
+    "Dodaje trzy znaczniki: uniknięcie aresztu, dodatkowe ostrzeżenie i odzyskanie auta. Do trzech każdego.",
+    "Даёт три маркера: уйти от ареста, ещё одно предупреждение и вернуть машину. Не больше трёх каждого.",
+    "Adiciona três marcadores: escapar a uma detenção, mais um aviso e libertar um carro. Até três de cada.",
+    "3種類のマーカーを追加します：逮捕の回避、押収までの猶予、押収車の返還（各3つまで）。",
+    "마커 3종을 추가합니다: 체포 모면, 압류 경고 한도 추가, 압류 차량 회수(각 3개까지).",
+    "增加三种标记：免于被捕、增加一次扣押警告、取回被扣车辆。每种最多三个。",
+    "增加三種標記：免於被捕、增加一次扣押警告、取回被扣車輛。每種最多三個。",
+};
+Texto kRivalTexto = {"Rival", "Rival", "Rivale", "Rivale", "Rival", "Rywal", "Соперник", "Rival", "ライバル", "라이벌", "对手", "對手"};
+Texto kDarRival = {"Get the rival's car", "Obtenir sa voiture", "Auto des Rivalen holen", "Ottieni la sua auto",
+                   "Conseguir su coche", "Zdobądź jego auto", "Получить его машину", "Obter o carro dele", "ライバルの車を入手",
+                   "라이벌 차량 받기", "获得对手的车", "獲得對手的車"};
+Texto kAyudaRival = {
+    "Choose a Blacklist rival, then get their car as if you had won its pink slip. Needs a free place in your garage.",
+    "Choisissez un rival de la Blacklist, puis obtenez sa voiture comme si vous aviez gagné sa carte grise.",
+    "Wähle einen Blacklist-Rivalen und hol dir sein Auto, als hättest du den Fahrzeugbrief gewonnen.",
+    "Scegli un rivale della Blacklist e ottieni la sua auto come se avessi vinto il libretto.",
+    "Elige un rival de la Blacklist y consigue su coche como si hubieras ganado sus papeles. Necesita sitio en el garaje.",
+    "Wybierz rywala z Czarnej Listy i zdobądź jego auto, jakbyś wygrał dowód rejestracyjny.",
+    "Выберите соперника из Чёрного списка и получите его машину, как будто выиграли её документы.",
+    "Escolhe um rival da Blacklist e fica com o carro dele, como se tivesses ganho os documentos.",
+    "ブラックリストのライバルを選び、その車を入手します。ガレージに空きが必要です。",
+    "블랙리스트 라이벌을 골라 그 차량을 받습니다. 차고에 빈자리가 필요합니다.",
+    "选择黑名单对手，获得其车辆，如同赢得车辆所有权。车库需有空位。",
+    "選擇黑名單對手，獲得其車輛，如同贏得車輛所有權。車庫需有空位。",
+};
+Texto kGarajeLleno = {
+    "Not done: there is no room in your garage. Sell a car first.",
+    "Rien n'a été fait : votre garage est plein. Vendez d'abord une voiture.",
+    "Nicht ausgeführt: Deine Garage ist voll. Verkaufe zuerst ein Auto.",
+    "Non eseguito: il garage è pieno. Vendi prima un'auto.",
+    "No se ha hecho: no queda sitio en el garaje. Vende antes un coche.",
+    "Nie wykonano: garaż jest pełny. Najpierw sprzedaj samochód.",
+    "Не выполнено: в гараже нет места. Сначала продайте машину.",
+    "Não foi feito: a garagem está cheia. Vende primeiro um carro.",
+    "実行できません。ガレージに空きがありません。先に車を売却してください。",
+    "실행하지 못했습니다. 차고에 자리가 없습니다. 먼저 차량을 판매하세요.",
+    "未执行：车库已满。请先出售一辆车。",
+    "未執行：車庫已滿。請先出售一輛車。",
+};
+Texto kYaTienes = {
+    "Not done: you already have this rival's car.",
+    "Rien n'a été fait : vous avez déjà la voiture de ce rival.",
+    "Nicht ausgeführt: Du hast das Auto dieses Rivalen schon.",
+    "Non eseguito: hai già l'auto di questo rivale.",
+    "No se ha hecho: ya tienes el coche de este rival.",
+    "Nie wykonano: masz już samochód tego rywala.",
+    "Не выполнено: машина этого соперника у вас уже есть.",
+    "Não foi feito: já tens o carro deste rival.",
+    "実行できません。このライバルの車はすでに持っています。",
+    "실행하지 못했습니다. 이 라이벌의 차량을 이미 가지고 있습니다.",
+    "未执行：您已拥有该对手的车。",
+    "未執行：您已擁有該對手的車。",
+};
+Texto kPolicias = {"Police count", "Nombre de policiers", "Anzahl Polizisten", "Numero di poliziotti", "Cantidad de policías",
+                   "Liczba policjantów", "Число полицейских", "Número de polícias", "警察の台数", "경찰 수", "警车数量", "警車數量"};
+Texto kAyudaPolicias = {
+    "How many police cars each wave has. It starts with the next pursuit or backup. More only makes waves last longer.",
+    "Le nombre de voitures de chaque vague, dès la prochaine poursuite ou les renforts. Plus : des vagues plus longues.",
+    "Wie viele Polizeiautos jede Welle hat, ab der nächsten Verfolgung oder Verstärkung. Mehr macht Wellen nur länger.",
+    "Quante auto ha ogni ondata, dal prossimo inseguimento o rinforzo. Di più fa solo durare di più le ondate.",
+    "Cuántos coches de policía trae cada oleada, desde la próxima persecución o refuerzo. Más solo alarga las oleadas.",
+    "Ile radiowozów ma każda fala, od następnego pościgu lub posiłków. Więcej tylko wydłuża fale.",
+    "Сколько машин в каждой волне, со следующей погони или подкрепления. Больше — волны лишь длиннее.",
+    "Quantos carros da polícia tem cada vaga, a partir da próxima perseguição ou reforço. Mais só prolonga as vagas.",
+    "1波あたりのパトカーの数です。次の追跡か応援から有効です。増やすと波が長く続くだけです。",
+    "한 차례에 나오는 경찰차 수입니다. 다음 추격이나 지원부터 적용됩니다. 늘리면 더 오래 이어질 뿐입니다.",
+    "每一波警车的数量，从下次追逐或增援开始生效。调高只会让每波持续更久。",
+    "每一波警車的數量，從下次追逐或增援開始生效。調高只會讓每波持續更久。",
+};
 Texto kPesoChoque = {"Ramming weight", "Poids à l'impact", "Rammgewicht", "Peso negli urti", "Peso al embestir", "Masa przy taranowaniu",
                      "Вес при таране", "Peso ao abalroar", "体当たりの重さ", "충돌 무게", "撞击重量", "撞擊重量"};
 Texto kAgarrePinchadas = {"Flat tire grip", "Adhérence à plat", "Grip mit Platten", "Aderenza a terra", "Agarre con pinchazo",
                           "Przyczepność bez opon", "Сцепление без шин", "Aderência com furo", "パンク時のグリップ",
                           "펑크 시 접지력", "爆胎抓地力", "爆胎抓地力"};
 Texto kAyudaPesoChoque = {
-    "How heavy your car is when it hits others: more knocks them away. Its speed and handling stay the same.",
-    "Le poids de votre voiture quand elle en percute d'autres : plus lourd, il les écarte. Vitesse et conduite inchangées.",
-    "Wie schwer dein Auto beim Aufprall ist: Mehr stößt andere weg. Tempo und Fahrverhalten bleiben gleich.",
-    "Quanto pesa la tua auto quando ne urta altre: di più le spinge via. Velocità e guida restano uguali.",
-    "Lo que pesa tu coche al chocar con otros: más los aparta. La velocidad y el manejo no cambian.",
-    "Ile waży twój samochód przy zderzeniu: więcej odpycha innych. Prędkość i prowadzenie bez zmian.",
-    "Вес вашей машины при столкновении: больше — сильнее отбрасывает других. Скорость и управление те же.",
-    "Quanto pesa o teu carro ao bater noutros: mais afasta-os. A velocidade e a condução não mudam.",
-    "他の車にぶつかるときの重さです。重いほど相手を弾き飛ばします。速度と操作性は変わりません。",
-    "다른 차와 부딪칠 때의 무게입니다. 무거울수록 상대를 밀어냅니다. 속도와 조작감은 그대로입니다.",
-    "您的车撞击其他车辆时的重量：越重越能撞开对方。速度和操控不变。",
-    "您的車撞擊其他車輛時的重量：越重越能撞開對方。速度和操控不變。",
+    "How heavy your car is when it hits others. Above 1x it can move trucks too. Its speed and handling stay the same.",
+    "Le poids de votre voiture lors des chocs. Au-dessus de 1x, elle déplace aussi les camions. Conduite inchangée.",
+    "Wie schwer dein Auto beim Aufprall ist. Über 1x bewegt es auch Lastwagen. Das Fahrverhalten bleibt gleich.",
+    "Quanto pesa la tua auto negli urti. Sopra 1x sposta anche i camion. La guida resta uguale.",
+    "Lo que pesa tu coche al chocar con otros. Por encima de 1x también mueve camiones. El manejo no cambia.",
+    "Ile waży twój samochód przy zderzeniu. Powyżej 1x przesuwa też ciężarówki. Prowadzenie bez zmian.",
+    "Вес вашей машины при столкновении. Выше 1x она сдвигает и грузовики. Управление то же.",
+    "Quanto pesa o teu carro nos choques. Acima de 1x também move camiões. A condução não muda.",
+    "他の車にぶつかるときの重さです。1xより上ではトラックも動かせます。操作性は変わりません。",
+    "다른 차와 부딪칠 때의 무게입니다. 1x보다 높으면 트럭도 밀 수 있습니다. 조작감은 그대로입니다.",
+    "您的车撞击其他车辆时的重量。高于 1x 时也能撞动卡车。操控不变。",
+    "您的車撞擊其他車輛時的重量。高於 1x 時也能撞動卡車。操控不變。",
 };
 Texto kAyudaAgarrePinchadas = {
     "Blown tires slide but keep rolling, with this much of their grip. Off: the game's, which locks those wheels.",
@@ -947,6 +1509,16 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
                           0.0, {}));
   filas.push_back(FilaPor(kBajada[i], kAyudaBajada[i], "nfsmw_trucos_bajada_calor", REXCVAR_GET(nfsmw_trucos_bajada_calor),
                           0.0, {}));
+  const double policias = REXCVAR_GET(nfsmw_trucos_policias);
+  const int oleada = g_oleada.load(std::memory_order_relaxed);
+  filas.push_back(FilaPor(kPolicias[i], kAyudaPolicias[i], "nfsmw_trucos_policias", policias, 0.25,
+                          oleada < 0 ? std::string() : std::to_string(Oleada(oleada, policias))));
+  const double refuerzos = REXCVAR_GET(nfsmw_trucos_tiempo_refuerzos);
+  const float tardan = g_refuerzos.load(std::memory_order_relaxed);
+  filas.push_back(FilaPor(kTiempoRefuerzos[i], kAyudaTiempoRefuerzos[i], "nfsmw_trucos_tiempo_refuerzos", refuerzos, 0.25,
+                          tardan < 0.0f ? std::string() : Numero(std::round(tardan * refuerzos * 10.0) / 10.0) + " s"));
+  filas.push_back(FilaSiNo(kRefuerzosParados[i], kAyudaRefuerzosParados[i], "nfsmw_trucos_refuerzos_parados",
+                           REXCVAR_GET(nfsmw_trucos_refuerzos_parados)));
   filas.push_back(FilaSiNo(kNunca[i], kAyudaNunca[i], "nfsmw_trucos_nunca_detenido", REXCVAR_GET(nfsmw_trucos_nunca_detenido)));
   filas.push_back(FilaSiNo(kSinPinchos[i], kAyudaSinPinchos[i], "nfsmw_trucos_sin_pinchos",
                            REXCVAR_GET(nfsmw_trucos_sin_pinchos)));
@@ -956,7 +1528,7 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
   filas.push_back(FilaPor(kAgarrePinchadas[i], kAyudaAgarrePinchadas[i], "nfsmw_trucos_agarre_pinchadas", agarre, 0.0, {}, 1.0));
   if (agarre <= 0.0) filas.back().custom = blur::GameMenuText(blur::C_OFF);
   filas.push_back(FilaPor(kPesoChoque[i], kAyudaPesoChoque[i], "nfsmw_trucos_peso_choque", REXCVAR_GET(nfsmw_trucos_peso_choque),
-                          0.25, {}, 50.0));  // a semi weighs as much as many cars
+                          0.25, {}, 50.0));  // a semi weighs 10,000 kg and so does its trailer
   const double detencion = REXCVAR_GET(nfsmw_trucos_tiempo_detencion);
   filas.push_back(FilaPor(kTiempoDetencion[i], kAyudaTiempoDetencion[i], "nfsmw_trucos_tiempo_detencion", detencion, 0.25,
                           Numero(5.0 * detencion) + " s"));
@@ -980,6 +1552,32 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
   const float dura = g_enfriamiento.load(std::memory_order_relaxed);
   filas.push_back(FilaPor(kEnfriamiento[i], kAyudaEnfriamiento[i], "nfsmw_trucos_tiempo_enfriamiento", enfriamiento, 0.25,
                           dura < 0.0f ? std::string() : Numero(std::round(dura * enfriamiento * 10.0) / 10.0) + " s"));
+  filas.push_back(FilaSiNo(kCoches[i], kAyudaCoches[i], "nfsmw_trucos_coches", REXCVAR_GET(nfsmw_trucos_coches)));
+  filas.push_back(FilaSiNo(kPiezas[i], kAyudaPiezas[i], "nfsmw_trucos_piezas", REXCVAR_GET(nfsmw_trucos_piezas)));
+  const int cual_ficha = g_ficha.load(std::memory_order_relaxed);
+  filas.push_back(NuevaFila(kFichasTexto[i], kNombresFichas[cual_ficha][i], kAyudaFichas[i], false, [](int paso) {
+    const int n = g_ficha.load(std::memory_order_relaxed) + paso;
+    g_ficha.store(std::clamp(n, 0, int(std::size(kFichasDePiezas)) - 1), std::memory_order_relaxed);
+  }));
+  filas.push_back(NuevaFila(kDarFicha[i], Miles(g_fichas.load(std::memory_order_relaxed)), kAyudaFichas[i], true,
+                            [cual_ficha](int) {
+                              if (Permitido())
+                                g_ficha_pedida.store(int(kFichasDePiezas[cual_ficha]), std::memory_order_release);
+                            }));
+  filas.push_back(NuevaFila(kDepositoTexto[i], Miles(g_deposito.load(std::memory_order_relaxed)), kAyudaDeposito[i], true,
+                            [](int) {
+                              if (Permitido()) g_mas_deposito.fetch_add(1, std::memory_order_release);
+                            }));
+  const int rival = g_rival.load(std::memory_order_relaxed);
+  filas.push_back(NuevaFila(kRivalTexto[i], "#" + std::to_string(rival) + " " + kRivales[kPrimerRival - rival], kAyudaRival[i],
+                            false, [](int paso) {
+                              const int n = g_rival.load(std::memory_order_relaxed) - paso;
+                              g_rival.store(std::clamp(n, kUltimoRival, kPrimerRival), std::memory_order_relaxed);
+                            }));
+  const int tiene = g_tiene_rival.load(std::memory_order_relaxed);
+  filas.push_back(NuevaFila(kDarRival[i], tiene < 0 ? "-" : tiene ? "1" : "0", kAyudaRival[i], true, [rival](int) {
+    if (Permitido()) g_rival_pedido.store(rival, std::memory_order_release);
+  }));
   for (const int64_t n : {10'000, 100'000, 1'000'000}) {
     filas.push_back(NuevaFila(std::string(kDinero[i]) + " +" + Miles(n), Miles(g_dinero.load(std::memory_order_relaxed)),
                               kAyudaDinero[i], true, [n](int) {
@@ -994,13 +1592,20 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
   }
   // Only to measure the footer: its height does not change when a message shows.
   for (const auto* t : {&kAyudaCalor, &kAyudaNunca, &kAyudaDinero, &kAyudaRecompensa, &kConduciendo, &kSinPartida, &kSinCopia,
-                        &kAyudaSinPinchos, &kAyudaReinicioRuedas, &kAyudaAgarrePinchadas, &kAyudaPesoChoque, &kAyudaTiempoDetencion, &kAyudaVelocidadDetencion, &kAyudaDistanciaDetencion,
-                        &kAyudaTiempoHuida, &kEnfriamiento, &kAyudaEnfriamiento, &kAyudaSubida, &kAyudaBajada})
+                        &kAyudaSinPinchos, &kAyudaReinicioRuedas, &kAyudaPolicias, &kAyudaCoches, &kAyudaPiezas, &kAyudaFichas,
+                        &kAyudaDeposito, &kAyudaRival, &kGarajeLleno, &kYaTienes, &kAyudaAgarrePinchadas, &kAyudaPesoChoque, &kAyudaTiempoDetencion, &kAyudaVelocidadDetencion, &kAyudaDistanciaDetencion,
+                        &kAyudaTiempoHuida, &kEnfriamiento, &kAyudaEnfriamiento, &kAyudaSubida, &kAyudaBajada,
+                        &kSinMasFichas, &kAyudaTiempoRefuerzos, &kAyudaRefuerzosParados})
     filas[0].choice_help.push_back((*t)[i]);
   const Aviso aviso = g_aviso.load(std::memory_order_acquire);
   if (aviso != Aviso::kNinguno && AhoraMs() < g_aviso_hasta.load(std::memory_order_relaxed)) {
     for (Fila& f : filas) {
-      f.help = aviso == Aviso::kConduciendo ? kConduciendo[i] : aviso == Aviso::kSinPartida ? kSinPartida[i] : kSinCopia[i];
+      f.help = aviso == Aviso::kConduciendo   ? kConduciendo[i]
+               : aviso == Aviso::kSinPartida  ? kSinPartida[i]
+               : aviso == Aviso::kGarajeLleno ? kGarajeLleno[i]
+               : aviso == Aviso::kYaTienes    ? kYaTienes[i]
+               : aviso == Aviso::kSinMasFichas ? kSinMasFichas[i]
+                                              : kSinCopia[i];
       f.help_warn = true;
     }
   }
@@ -1017,8 +1622,13 @@ std::string Textos() {
                         &kAyudaTiempoHuida, &kEnfriamiento, &kAyudaEnfriamiento, &kAyudaSubida, &kAyudaBajada,
                         &kDistanciaDetencion, &kAyudaDistanciaDetencion, &kSinPinchos, &kAyudaSinPinchos,
                         &kReinicioRuedas, &kAyudaReinicioRuedas, &kPesoChoque, &kAyudaPesoChoque, &kAgarrePinchadas,
-                        &kAyudaAgarrePinchadas})
+                        &kAyudaAgarrePinchadas, &kPolicias, &kAyudaPolicias, &kCoches, &kPiezas, &kAyudaCoches,
+                        &kAyudaPiezas, &kFichasTexto, &kAyudaFichas, &kDepositoTexto, &kAyudaDeposito,
+                        &kRivalTexto, &kDarRival, &kAyudaRival, &kGarajeLleno, &kYaTienes, &kDarFicha, &kSinMasFichas,
+                        &kTiempoRefuerzos, &kRefuerzosParados, &kAyudaTiempoRefuerzos, &kAyudaRefuerzosParados})
     for (const char* texto : *t) s += texto;
+  for (const auto& nombre : kNombresFichas)
+    for (const char* texto : nombre) s += texto;
   return s;
 }
 
@@ -1046,7 +1656,11 @@ REX_HOOK_RAW(sub_82117950) { nfsmw::trucos::Persecucion(ctx, base); }
 REX_HOOK_RAW(sub_820E9418) { nfsmw::trucos::TiempoSinVer(ctx, base); }
 REX_HOOK_RAW(sub_8211B260) { nfsmw::trucos::Corte(ctx, base); }
 REX_HOOK_RAW(sub_824317A8) { nfsmw::trucos::Pinchos(ctx, base); }
+REX_HOOK_RAW(sub_82114368) { nfsmw::trucos::NuevaOleada(ctx, base); }
+REX_HOOK_RAW(sub_82118F80) { nfsmw::trucos::PoliciasEnCalle(ctx, base); }
 REX_HOOK_RAW(sub_82431018) { nfsmw::trucos::Reinicio(ctx, base); }
+REX_HOOK_RAW(sub_82404900) { nfsmw::trucos::Choque(ctx, base); }
+REX_HOOK_RAW(sub_824027C0) { nfsmw::trucos::PasoDeCuerpo(ctx, base); }
 REX_HOOK_RAW(sub_824092B0) { nfsmw::trucos::PesoEnChoque(ctx, base); }
 REX_HOOK_RAW(sub_82417880) { nfsmw::trucos::FuerzasDeRuedas(ctx, base); }
 
@@ -1065,3 +1679,12 @@ NFSMW_BAJADA(sub_822CEE10)
 NFSMW_BAJADA(sub_822CEEF0)
 NFSMW_BAJADA(sub_822CEFD0)
 #undef NFSMW_BAJADA
+
+#define NFSMW_DESBLOQUEO(funcion, cual) \
+  REX_EXTERN(__imp__##funcion);         \
+  REX_HOOK_RAW(funcion) { nfsmw::trucos::cual(ctx, base, __imp__##funcion); }
+NFSMW_DESBLOQUEO(sub_822EA0C0, CocheDesbloqueado)
+NFSMW_DESBLOQUEO(sub_822E9D98, PiezaDesbloqueada)
+NFSMW_DESBLOQUEO(sub_822E9E58, PiezaDesbloqueada)
+NFSMW_DESBLOQUEO(sub_822E9F28, PiezaDesbloqueada)
+#undef NFSMW_DESBLOQUEO
