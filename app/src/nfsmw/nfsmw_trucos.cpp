@@ -1064,7 +1064,9 @@ Texto kNombresFichas[] = {
     {"Engine", "Moteur", "Motor", "Motore", "Motor", "Silnik", "Двигатель", "Motor", "エンジン", "엔진", "引擎", "引擎"},
     {"Transmission", "Transmission", "Getriebe", "Trasmissione", "Transmisión", "Skrzynia biegów", "Трансмиссия",
      "Transmissão", "トランスミッション", "변속기", "变速箱", "變速箱"},
-    {"Chassis", "Châssis", "Fahrwerk", "Telaio", "Chasis", "Podwozie", "Шасси", "Chassis", "シャシー", "섀시", "底盘", "底盤"},
+    // The game's data calls it chassis; its shops, suspension.
+    {"Suspension", "Suspension", "Fahrwerk", "Sospensioni", "Suspensión", "Zawieszenie", "Подвеска", "Suspensão",
+     "サスペンション", "서스펜션", "悬挂", "懸吊"},
     {"Brakes", "Freins", "Bremsen", "Freni", "Frenos", "Hamulce", "Тормоза", "Travões", "ブレーキ", "브레이크", "刹车", "煞車"},
     {"Tires", "Pneus", "Reifen", "Pneumatici", "Neumáticos", "Opony", "Шины", "Pneus", "タイヤ", "타이어", "轮胎", "輪胎"},
     {"Turbo/supercharger", "Turbo/compresseur", "Turbo/Kompressor", "Turbo/compressore", "Turbo/compresor",
@@ -1515,7 +1517,7 @@ std::string Filas(std::vector<Fila>& filas, int idioma) {
                           oleada < 0 ? std::string() : std::to_string(Oleada(oleada, policias))));
   const double refuerzos = REXCVAR_GET(nfsmw_trucos_tiempo_refuerzos);
   const float tardan = g_refuerzos.load(std::memory_order_relaxed);
-  filas.push_back(FilaPor(kTiempoRefuerzos[i], kAyudaTiempoRefuerzos[i], "nfsmw_trucos_tiempo_refuerzos", refuerzos, 0.25,
+  filas.push_back(FilaPor(kTiempoRefuerzos[i], kAyudaTiempoRefuerzos[i], "nfsmw_trucos_tiempo_refuerzos", refuerzos, 0.1,
                           tardan < 0.0f ? std::string() : Numero(std::round(tardan * refuerzos * 10.0) / 10.0) + " s"));
   filas.push_back(FilaSiNo(kRefuerzosParados[i], kAyudaRefuerzosParados[i], "nfsmw_trucos_refuerzos_parados",
                            REXCVAR_GET(nfsmw_trucos_refuerzos_parados)));
