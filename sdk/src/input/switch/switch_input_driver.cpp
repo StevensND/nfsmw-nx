@@ -262,6 +262,8 @@ void (*rex_switch_capture_combo)() = nullptr;
 void (*rex_switch_music_combo)(int action) = nullptr;
 // nfsmw (2026-12-19): the new version's dialog (nfsmw_actualizacion.cpp): L + R + Down, once per press; null: not looked at.
 void (*rex_switch_update_combo)() = nullptr;
+// nfsmw (2026-12-27): the cheat menu (nfsmw_trucos.cpp): L + R + Left, once per press; null: not looked at.
+void (*rex_switch_cheat_combo)() = nullptr;
 
 REXCVAR_DECLARE(bool, input_rumble_shaped);  // input_system.cpp (port 543)
 
@@ -1445,6 +1447,9 @@ void SwitchInputDriver::Poll(size_t index) {
     }
     if (zr) held &= ~kMusicMask;
   }
+  // nfsmw (2026-12-27): with L and R held, Left is the cheat menu's and does not reach the game.
+  if (constexpr uint64_t kLR = HidNpadButton_L | HidNpadButton_R; rex_switch_cheat_combo && (held & kLR) == kLR)
+    held &= ~uint64_t(HidNpadButton_Left);
   // blur-nx (2026-11-18): the game menu's buttons (input_menu_combo, A+B+X+Y+L+R by default). While the combo's
   // shoulders and triggers (two or more of its L, R, ZL, ZR) are all held, its other buttons do not reach the game:
   // held first, they keep the rest of the combo from it (by default: L and R held, A, B, X and Y are the menu's). They
@@ -1636,6 +1641,13 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
     const bool before = (slot.menu_shortcuts & kBitUpdate) != 0;
     if (now && !before && !rex::ui::GameInputBlocked()) rex_switch_update_combo();
     slot.menu_shortcuts = now ? (slot.menu_shortcuts | kBitUpdate) : (slot.menu_shortcuts & ~kBitUpdate);
+  }
+  if (rex_switch_cheat_combo) {  // nfsmw (2026-12-27): L + R + Left
+    const uint64_t kBitCheats = uint64_t(1) << 23;  // a bit no other shortcut uses
+    const bool now = modifier && (held & HidNpadButton_Left) != 0 && !game_menus(kModifier | HidNpadButton_Left);
+    const bool before = (slot.menu_shortcuts & kBitCheats) != 0;
+    if (now && !before && !rex::ui::GameInputBlocked()) rex_switch_cheat_combo();
+    slot.menu_shortcuts = now ? (slot.menu_shortcuts | kBitCheats) : (slot.menu_shortcuts & ~kBitCheats);
   }
   if (rex_switch_capture_combo) [[unlikely]] {
     const uint64_t kBitCapture = uint64_t(1) << 20;  // a bit no other shortcut uses

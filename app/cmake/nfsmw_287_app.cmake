@@ -64,6 +64,7 @@ set(RENUT_SOURCES
     src/nfsmw/nfsmw_menu_ajustes.cpp
     src/nfsmw/nfsmw_panel_perfil.cpp
     src/nfsmw/nfsmw_copias_partidas.cpp
+    src/nfsmw/nfsmw_trucos.cpp  # nfsmw-nx (2026-12-27): the cheat menu (L + R + Left)
     src/nfsmw/nfsmw_pgo.cpp
     src/nfsmw/nfsmw_dk_nucleo.cpp
     src/nfsmw/nfsmw_dk_glsl.cpp

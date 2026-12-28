@@ -1318,6 +1318,25 @@ void RegistrarApartadoSave(const fs::path& saves) {
   blur::SetGameMenuSavesRows(FilasPartidas);
 }
 
+bool CopiarPartidas() {
+  auto& s = EstadoApartado();
+  if (s.saves.empty()) return false;
+  Releer(s);
+  int hechas = 0, fallidas = 0;
+  bool en_uso = false;
+  for (const Perfil& p : std::vector<Perfil>(s.perfiles)) {
+    if (!p.tiene_partida) continue;
+    HacerCopia(s, p);
+    ++(s.aviso_error ? fallidas : hechas);
+    en_uso |= s.aviso == Aviso::kEnUso;
+  }
+  Releer(s);
+  s.aviso = Aviso::kNinguno;
+  s.aviso_error = false;
+  // One old profile that cannot be read does not count when another was copied.
+  return !en_uso && (fallidas == 0 || hechas > 0);
+}
+
 std::string TextosDelMenu() {
   std::string textos;
   for (int i = 0; i < blur::kMenuLanguages; ++i) {

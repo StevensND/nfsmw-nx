@@ -95,6 +95,9 @@ void SetGameMenuMusicRows(GameMenuPictureHook hook, void (*shown)()) {
 static GameMenuSavesHook g_saves_rows = nullptr;
 static std::string g_saves_name;
 void SetGameMenuSavesRows(GameMenuSavesHook hook) { g_saves_rows = hook; }
+static GameMenuPictureHook g_cheat_rows = nullptr;  // nfsmw-nx (2026-12-27)
+static std::string g_cheats_name;
+void SetGameMenuCheatRows(GameMenuPictureHook hook) { g_cheat_rows = hook; }
 static std::string g_extra_text;  // nfsmw-nx (2026-12-18)
 void SetGameMenuExtraText(std::string text) { g_extra_text = std::move(text); }
 
@@ -862,6 +865,7 @@ std::string TabName(int i) {
   if (i == 2) return g_music_name;
   if (i == 3) return g_saves_name;
   if (i == 4) return Tr(T_TAB_ACHIEVEMENTS);
+  if (i == 9) return g_cheats_name;
   return TrD(T_TAB_CONTROLS, i - 4);
 }
 
@@ -876,6 +880,13 @@ std::vector<Setting> MakeSaves(GameMenuSavesEvent event) {
   std::vector<Setting> rows;
   if (g_saves_rows)
     g_saves_name = g_saves_rows(rows, g_lang, event);
+  return rows;
+}
+
+std::vector<Setting> MakeCheats() {
+  std::vector<Setting> rows;
+  if (g_cheat_rows)
+    g_cheats_name = g_cheat_rows(rows, g_lang);
   return rows;
 }
 
@@ -1059,6 +1070,17 @@ void GameMenuDialog::Toggle() {
   }
 }
 
+void GameMenuDialog::OpenCheats() {
+  if (state_ != State::kClosed || !g_cheat_rows || rex::ui::GameInputBlocked())
+    return;
+  Open();
+  cheats_ = MakeCheats();
+  cheats_next_ = 0;
+  tab_before_cheats_ = tab_;
+  cheats_only_ = true;
+  tab_ = kCheats;
+}
+
 // pgr4-nx (2026-12-11, blacklight_reswitch's): the menu open, for frame generation's pause
 // (renut_engine/gpu/backend/lsfg_present.cpp); the overlay always has a frame of its own, so its draws cannot tell.
 std::atomic<bool> g_renut_game_menu_open{false};
@@ -1207,6 +1229,7 @@ void GameMenuDialog::Change(Setting& s, int step) {
   if (s.act) {  // made again later: the caller still holds the row
     s.act(step);
     saves_stale_ = true;
+    cheats_next_ = 0;
     return;
   }
   if (s.key == kResetKey) {
@@ -1338,6 +1361,8 @@ int GameMenuDialog::RowCount() const {
     return int(music_.size());
   if (tab_ == kSaves)
     return int(saves_.size());
+  if (tab_ == kCheats)
+    return int(cheats_.size());
   if (tab_ == kAchievements) {
     rex::system::AchievementManager* manager = Achievements();
     return manager ? int(manager->ListAchievements().size()) : 0;
@@ -1345,11 +1370,17 @@ int GameMenuDialog::RowCount() const {
   return int(controls_[tab_ - kP1].size());
 }
 
+bool GameMenuDialog::TabShown(int tab) const {
+  if (cheats_only_ || tab == kCheats)
+    return cheats_only_ && tab == kCheats;
+  return (tab != kPicture || !picture_.empty()) && (tab != kMusic || !music_.empty()) &&
+         (tab != kSaves || !saves_.empty());
+}
+
 void GameMenuDialog::StepTab(int step) {
   do {
     tab_ = (tab_ + step + kTabCount) % kTabCount;
-  } while ((tab_ == kPicture && picture_.empty()) || (tab_ == kMusic && music_.empty()) ||
-           (tab_ == kSaves && saves_.empty()));
+  } while (!TabShown(tab_));
 }
 
 void GameMenuDialog::OnDraw(ImGuiIO& io) {
@@ -1372,6 +1403,10 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
     if (!AnyButtonDown()) {
       rex::ui::SetGameInputBlocked(false);
       state_ = State::kClosed;
+      if (cheats_only_) {
+        cheats_only_ = false;
+        tab_ = tab_before_cheats_;
+      }
     }
     return;
   }
@@ -1401,6 +1436,10 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
       g_music_shown();
     RefreshMusicText();
   }
+  if (tab_ == kCheats && ImGui::GetTime() >= cheats_next_) {  // what the game has now
+    cheats_next_ = ImGui::GetTime() + 0.1;
+    cheats_ = MakeCheats();
+  }
   if (state_ == State::kOpen) {
     if (Pressed(ImGuiKey_GamepadStart, ImGuiKey_Escape, ImGuiKey_None, false)) {
       if (font)
@@ -1429,6 +1468,7 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
                      : tab_ == kPicture ? picture_[size_t(row)]
                      : tab_ == kMusic   ? music_[size_t(row)]
                      : tab_ == kSaves   ? saves_[size_t(row)]
+                     : tab_ == kCheats  ? cheats_[size_t(row)]
                                         : controls_[tab_ - kP1][size_t(row)];
         // Confirm by the layout, as ImGui's own (ApplyEntry): the bottom button with the Xbox layout, else A.
         const ImGuiKey confirm = io.ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceRight : ImGuiKey_GamepadFaceDown;
@@ -1501,6 +1541,8 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
       DrawSettingsRows(music_, false, 0);
     else if (tab_ == kSaves)
       DrawSettingsRows(saves_, false, 0);
+    else if (tab_ == kCheats)
+      DrawSettingsRows(cheats_, false, 0);
     else if (tab_ == kAchievements)
       DrawAchievements();
     else
@@ -1529,8 +1571,10 @@ void GameMenuDialog::DrawTabs(float width) {
     const ImVec2 ts = ImGui::CalcTextSize(t);
     dl->AddText(ImVec2(a.x + (hint_w - ts.x) * 0.5f, origin.y + (height - ts.y) * 0.5f), U32(kTextDim), t);
   };
-  hint(origin.x, "L");
-  hint(origin.x + width - hint_w, "R");
+  if (!cheats_only_) {
+    hint(origin.x, "L");
+    hint(origin.x + width - hint_w, "R");
+  }
   const float room = width - 2.0f * (hint_w + font * 0.6f);
   ImFont* tab_font = ImGui::GetFont();
   float tab_size = font;
@@ -1553,7 +1597,7 @@ void GameMenuDialog::DrawTabs(float width) {
   auto total_of = [&](ImFont* f, float size, float s) {
     float total = 0.0f;
     for (int i = 0; i < kTabCount; ++i)
-      if ((i != kPicture || !picture_.empty()) && (i != kMusic || !music_.empty()) && (i != kSaves || !saves_.empty()))
+      if (TabShown(i))
         total += f->CalcTextSizeA(size, FLT_MAX, 0.0f, name_of(i).c_str()).x + (i ? s : 0.0f);
     return total;
   };
@@ -1573,9 +1617,9 @@ void GameMenuDialog::DrawTabs(float width) {
   const float total = total_of(tab_font, tab_size, sep);
   float x = origin.x + hint_w + font * 0.6f + std::max(0.0f, (room - total) * 0.5f);
   for (int i = 0; i < kTabCount; ++i) {
-    if ((i == kPicture && picture_.empty()) || (i == kMusic && music_.empty()) || (i == kSaves && saves_.empty()))
+    if (!TabShown(i))
       continue;
-    if (i) {
+    if (i && !cheats_only_) {
       const ImVec2 bar(x + sep * 0.5f, origin.y + height * 0.22f);
       dl->AddLine(bar, ImVec2(bar.x, origin.y + height * 0.78f), U32(kAccentDim), 2.0f);
       x += sep;
@@ -1820,7 +1864,8 @@ static const std::string* HelpOf(int tab, const int* rows, const std::vector<Gam
                                  const std::vector<GameMenuDialog::Setting>& picture,
                                  const std::vector<GameMenuDialog::Setting>& music,
                                  const std::vector<GameMenuDialog::Setting>& saves,
-                                 const std::vector<GameMenuDialog::Setting>* controls, bool* warning) {
+                                 const std::vector<GameMenuDialog::Setting>* controls,
+                                 const std::vector<GameMenuDialog::Setting>& cheats, bool* warning) {
   if (warning)
     *warning = false;
   if (tab == 0 && rows[0] < int(settings.size())) {
@@ -1843,6 +1888,11 @@ static const std::string* HelpOf(int tab, const int* rows, const std::vector<Gam
     if (warning)
       *warning = saves[size_t(rows[3])].help_warn;
     return &saves[size_t(rows[3])].help;
+  }
+  if (tab == 9 && rows[9] < int(cheats.size())) {
+    if (warning)
+      *warning = cheats[size_t(rows[9])].help_warn;
+    return &cheats[size_t(rows[9])].help;
   }
   if (tab >= 5 && tab < 9 && rows[tab] < int(controls[tab - 5].size()))
     return &controls[tab - 5][size_t(rows[tab])].help;
@@ -1869,6 +1919,7 @@ float GameMenuDialog::FooterHeight(float width) const {
   taller(music_);
   taller(saves_);
   taller(controls_[0]);
+  taller(cheats_);
   const bool one_line = TextSize(kNote).x + TextSize(kKeysList).x + font * 1.5f <= width;
   return font * 0.55f + help_h + line * (one_line ? 1.0f : 2.0f);
 }
@@ -1885,7 +1936,7 @@ void GameMenuDialog::DrawFooter(float height) {
   const ImVec2 p = ImGui::GetCursorScreenPos();
   dl->AddLine(ImVec2(p.x - 4.0f, p.y + font * 0.2f), ImVec2(p.x + width + 4.0f, p.y + font * 0.2f), U32(kAccentDim), 2.0f);
   bool warning = false;
-  const std::string* help = HelpOf(tab_, row_, settings_, picture_, music_, saves_, controls_, &warning);
+  const std::string* help = HelpOf(tab_, row_, settings_, picture_, music_, saves_, controls_, cheats_, &warning);
   if (help && !help->empty())
     dl->AddText(g_text_font, g_text_size, ImVec2(p.x + font * 0.3f, p.y + font * 0.45f),
                 U32(warning ? kWarn : kTextDim), help->c_str(), nullptr, width - font * 0.6f);

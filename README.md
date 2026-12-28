@@ -103,6 +103,18 @@ is saved for the next time. While it is open, the controls go to the menu and no
 
 The rest of the settings are in `nfsmw.toml`, next to the NRO.
 
+### Cheats (L + R + Left)
+
+Press **L + R + Left** (D-pad) to open the cheats, and **+** to close them. All of them are off or untouched until you use
+them.
+
+- **Heat level**: 1 to 5, while driving.
+- **Never busted**: the police can chase you but not bust you. It is remembered for the next time.
+- **Money** and **Bounty**: add 10,000, 100,000 or 1,000,000. Bounty goes to the career car you are driving.
+
+Money and bounty stay in your save. Before the first cheat of each session your saves are copied: you can go back to that
+copy in the menu, in **Saves**.
+
 ## Your own music
 
 Your MP3 files play in the races with the game's own song notice. Two ways to add them:

@@ -14,6 +14,7 @@
 #include "nfsmw_musica_propia.h"
 #include "nfsmw_vincular_mega.h"
 #include "nfsmw_copias_partidas.h"
+#include "nfsmw_trucos.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -819,6 +820,7 @@ void Preparar() {
   textos += copias::TextosDelMenu();
   textos += actualizacion::Textos();
   textos += vincular::Textos();
+  textos += trucos::Textos();
   blur::SetGameMenuExtraText(textos);
   blur::SetGameMenuRows(AjustarFilas);
   blur::SetGameMenuPictureRows(FilasImagen);

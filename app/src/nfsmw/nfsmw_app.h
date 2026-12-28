@@ -41,6 +41,7 @@ void Registrar();  // nfsmw_ediciones.cpp
 #endif
 #include "nfsmw_panel_perfil.h"
 #include "nfsmw_copias_partidas.h"
+#include "nfsmw_trucos.h"
 #include "nfsmw_dos_jugadores.h"
 #include "nfsmw_deko3d_d3d_app.h"  // 19/10: renderizador deko3d a nivel de Direct3D
 #include "nfsmw_entorno_mesa.h"
@@ -1025,6 +1026,12 @@ class NfsmwApp : public rex::ReXApp {
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
     game_menu_ = std::make_unique<blur::GameMenuDialog>(drawer, config_path(), [this] { return runtime(); },
                                                         [this] { return immediate_drawer(); });
+    // The cheat menu (L + R + Left): the same dialog with its own rows.
+    nfsmw::trucos::Arrancar(config_path(), [this] {
+      app_context().CallInUIThreadDeferred([this] {
+        if (game_menu_) game_menu_->OpenCheats();
+      });
+    });
     // The new version notice (L + R + Down) and its download.
     actualizacion_.reset(nfsmw::actualizacion::CrearDialogo(
         drawer, config_path(), [this] { return game_menu_ ? game_menu_->LanguageRow() : 0; },

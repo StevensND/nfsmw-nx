@@ -1,6 +1,7 @@
 // nfsmw - automated tests on the PC (see nfsmw_prueba_entrada.h).
 
 #include "nfsmw_prueba_entrada.h"
+#include "nfsmw_trucos.h"
 
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -1049,5 +1050,6 @@ REX_HOOK_RAW(sub_824411B8) {
   if (REXCVAR_GET(nfsmw_prueba_ia_conduce)) {
     nfsmw::prueba::IaConduce(ctx, base);
   }
+  nfsmw::trucos::EnFotograma(ctx, base);  // what the cheat menu asked for
   __imp__sub_824411B8(ctx, base);
 }
