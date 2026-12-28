@@ -110,8 +110,13 @@ them (1x is the game's own value), and the multipliers are remembered for the ne
 
 - **Heat level**: 1 to 5, in steps of 0.1, while driving.
 - **Never busted**: the police can chase you but not bust you. It is remembered for the next time.
+- **Spike-proof tires**: spike strips do nothing to your car. It is remembered for the next time.
+- **Reset fixes tires**: resetting the car also repairs its tires. It is remembered for the next time.
+- **Flat tire grip**: your blown tires slide but keep rolling, with this much of their grip. The game locks those wheels.
+- **Ramming weight**: how heavy your car is when it hits others. Its speed and handling do not change.
 - **Busted timer** and **Busted speed**: how long the police need to bust you (5 seconds in the game), and the speed under
   which they can, in the units chosen in the game.
+- **Busted distance**: how close a cop has to be to bust you (15 metres in the game).
 - **Evade timer** and **Cooldown timer**: how long you have to be out of sight before the police lose you (7 seconds in the
   game), and how long the cooldown lasts after that.
 - **Heat rise** and **Heat drop**: how fast the heat goes up in a pursuit, and how much it goes down after events and when
