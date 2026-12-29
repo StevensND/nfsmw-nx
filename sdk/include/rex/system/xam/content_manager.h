@@ -14,6 +14,7 @@
 #include <mutex>
 #include <algorithm>
 #include <memory>
+#include <mutex>  // port 1013
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -241,6 +242,9 @@ class ContentManager {
 
   // TODO(benvanik): remove use of global lock, it's bad here!
   rex::thread::global_critical_region global_critical_region_;
+  // Port 1013: a content's files deleted or its thumbnail read or written, one at a time. Taken with no other lock held
+  // and none taken under it (the file work of these three ran under the global critical region).
+  std::mutex disk_mutex_;
   std::unordered_map<string::string_key_case, ContentPackage*, string::string_key_case::Hash>
       open_packages_;
   // rr6-nx (2026-11-18): RegisterPackageFile's packages, by file name, in the order registered.

@@ -80,8 +80,14 @@ def symbols(elf):
     return starts, names, by_name, in_place
 
 
+# Port 1050 (smwos-nx F7, 2026-12-26): what GCC adds to the name of a function's clone or split-off part. In an LTO build's profile the
+# samples of `__imp__sub_X.constprop.0`, `sub_X.part.0`, `sub_X.cold` ... counted as host code, so hot functions were missing from the list.
+CLONE = re.compile(r'(?:\.(?:constprop|part|isra|cold|lto_priv|localalias)(?:\.\d+)?)+$')
+
+
 def demangled_kind(name, by_name, in_place=frozenset()):
     """('gen', 'sub_X') for generated code, ('hook', 'sub_X') for a hook's copy or original, ('host', name)."""
+    name = CLONE.sub('', name)
     m = re.fullmatch(r'(?:__imp__)?(sub_[0-9A-F]{8})', name)
     if m:
         sub = m.group(1)

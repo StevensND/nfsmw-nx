@@ -45,6 +45,17 @@ struct YYLTYPE;
  *
  *@{
  */
+// Renut patch 32 (port 1495): what the glsl_compiler tool prints (dump_ast, dump_hir: always false here) is not in the console's
+// build: 12 KB, the first half of it held by the classes' vtables.
+#if defined(__SWITCH__) && !defined(UAM_NO_DUMP)
+#define UAM_NO_DUMP 1
+#endif
+#ifdef UAM_NO_DUMP
+#define UAM_DUMP(declaration)
+#else
+#define UAM_DUMP(declaration) declaration
+#endif
+
 /**
  * Base class of all abstract syntax tree nodes
  */
@@ -55,7 +66,7 @@ public:
    /**
     * Print an AST node in something approximating the original GLSL code
     */
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    /**
     * Convert the AST node to the high-level intermediate representation
@@ -245,7 +256,7 @@ public:
                      struct _mesa_glsl_parse_state *state,
                      bool needs_rvalue);
 
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    enum ast_operators oper;
 
@@ -291,7 +302,7 @@ class ast_expression_bin : public ast_expression {
 public:
    ast_expression_bin(int oper, ast_expression *, ast_expression *);
 
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 };
 
 /**
@@ -341,7 +352,7 @@ private:
 class ast_subroutine_list : public ast_node
 {
 public:
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
    exec_list declarations;
 };
 
@@ -364,7 +375,7 @@ public:
              this->array_dimensions.get_tail_raw()->prev->is_head_sentinel();
    }
 
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    /* This list contains objects of type ast_node containing the
     * array dimensions in outermost-to-innermost order.
@@ -433,7 +444,7 @@ public:
 class ast_compound_statement : public ast_node {
 public:
    ast_compound_statement(int new_scope, ast_node *statements);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -447,7 +458,7 @@ public:
    ast_declaration(const char *identifier,
                    ast_array_specifier *array_specifier,
                    ast_expression *initializer);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    const char *identifier;
 
@@ -864,7 +875,7 @@ class ast_struct_specifier : public ast_node {
 public:
    ast_struct_specifier(const char *identifier,
                         ast_declarator_list *declarator_list);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -908,7 +919,7 @@ public:
 				     struct _mesa_glsl_parse_state *state)
       const;
 
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    ir_rvalue *hir(exec_list *, struct _mesa_glsl_parse_state *);
 
@@ -925,7 +936,7 @@ public:
 
 class ast_fully_specified_type : public ast_node {
 public:
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
    bool has_qualifiers(_mesa_glsl_parse_state *state) const;
 
    ast_fully_specified_type() : qualifier(), specifier(NULL)
@@ -944,7 +955,7 @@ public:
 class ast_declarator_list : public ast_node {
 public:
    ast_declarator_list(ast_fully_specified_type *);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -974,7 +985,7 @@ public:
       /* empty */
    }
 
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1004,7 +1015,7 @@ class ast_function : public ast_node {
 public:
    ast_function(void);
 
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1042,7 +1053,7 @@ private:
 class ast_expression_statement : public ast_node {
 public:
    ast_expression_statement(ast_expression *);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1054,7 +1065,7 @@ public:
 class ast_case_label : public ast_node {
 public:
    ast_case_label(ast_expression *test_value);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1069,7 +1080,7 @@ public:
 class ast_case_label_list : public ast_node {
 public:
    ast_case_label_list(void);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1084,7 +1095,7 @@ public:
 class ast_case_statement : public ast_node {
 public:
    ast_case_statement(ast_case_label_list *labels);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1101,7 +1112,7 @@ public:
 class ast_case_statement_list : public ast_node {
 public:
    ast_case_statement_list(void);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1116,7 +1127,7 @@ public:
 class ast_switch_body : public ast_node {
 public:
    ast_switch_body(ast_case_statement_list *stmts);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1130,7 +1141,7 @@ public:
    ast_selection_statement(ast_expression *condition,
 			   ast_node *then_statement,
 			   ast_node *else_statement);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1145,7 +1156,7 @@ class ast_switch_statement : public ast_node {
 public:
    ast_switch_statement(ast_expression *test_expression,
 			ast_node *body);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1162,7 +1173,7 @@ public:
    ast_iteration_statement(int mode, ast_node *init, ast_node *condition,
 			   ast_expression *rest_expression, ast_node *body);
 
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *, struct _mesa_glsl_parse_state *);
 
@@ -1192,7 +1203,7 @@ public:
 class ast_jump_statement : public ast_node {
 public:
    ast_jump_statement(int mode, ast_expression *return_value);
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);
@@ -1214,7 +1225,7 @@ public:
    {
    }
 
-   virtual void print(void) const;
+   UAM_DUMP(virtual void print(void) const;)
 
    virtual ir_rvalue *hir(exec_list *instructions,
 			  struct _mesa_glsl_parse_state *state);

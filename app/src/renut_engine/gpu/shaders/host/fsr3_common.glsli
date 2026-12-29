@@ -1,0 +1,17 @@
+// Port 1341 (FSR 3.1, our form of its passes, 2026-12-27): the constants its passes share (render/fsr3.cpp Fsr3Constants).
+layout(std140, binding = 5) uniform Fsr3Constants
+{
+    vec4 lr;    // the scene's size, 1 / it
+    vec4 hr;    // the output's size, 1 / it
+    vec4 jit;   // this frame's jitter in the scene's pixels (how far the picture is shifted), the frame before's
+    vec4 dep;   // view depth = dep.y / (depth - dep.x); dep.z: 0.05 of a metre in its unit; dep.w: 1 with vectors of draws
+    vec4 k0;    // 1: no history; 0.1 / the jitter's phases; where this frame's rounding begins; the frame's number
+    vec4 k1;    // 1 / the eighth size's width; RCAS's sharpness; 1 / the eighth size's height; the disocclusion's
+    vec4 k2;    // 1 / half the scene's size, 1 / a quarter of it (each rounded up)
+    vec4 cam0;  // the camera's motion: (u, v, depth, 1) of now to where it was the frame before (u, v and w, times w)
+    vec4 cam1;
+    vec4 cam2;
+    vec4 acc0;  // for the accumulation: the jitter - 0.5; -0.5 of a pixel of the output in the scene's
+    vec4 acc1;  // the jitter in the picture's size; the Lanczos' greatest width - 1
+    vec4 acc2;  // a pixel of the output in the scene's
+};

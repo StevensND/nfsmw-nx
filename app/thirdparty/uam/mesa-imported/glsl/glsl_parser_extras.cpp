@@ -40,6 +40,9 @@
 #include "ir_optimization.h"
 #include "loop_analysis.h"
 #include "builtin_functions.h"
+#include "uam_log.h"
+
+extern "C" unsigned nv50_ir_get_banjo_flags2(void);  /* port 1942 (nv50_ir_peephole.cpp) */
 
 /**
  * Format a short human-readable description of the given GLSL version.
@@ -1100,6 +1103,7 @@ _mesa_ast_process_interface_block(YYLTYPE *locp,
    }
 }
 
+#ifndef UAM_NO_DUMP
 static void
 _mesa_ast_type_qualifier_print(const struct ast_type_qualifier *q)
 {
@@ -1151,13 +1155,16 @@ _mesa_ast_type_qualifier_print(const struct ast_type_qualifier *q)
    if (q->flags.q.noperspective)
       printf("noperspective ");
 }
+#endif
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_node::print(void) const
 {
    printf("unhandled node ");
 }
+#endif
 
 
 ast_node::ast_node(void)
@@ -1170,14 +1177,17 @@ ast_node::ast_node(void)
 }
 
 
+#ifndef UAM_NO_DUMP
 static void
 ast_opt_array_dimensions_print(const ast_array_specifier *array_specifier)
 {
    if (array_specifier)
       array_specifier->print();
 }
+#endif
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_compound_statement::print(void) const
 {
@@ -1189,6 +1199,7 @@ ast_compound_statement::print(void) const
 
    printf("}\n");
 }
+#endif
 
 
 ast_compound_statement::ast_compound_statement(int new_scope,
@@ -1202,6 +1213,7 @@ ast_compound_statement::ast_compound_statement(int new_scope,
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_expression::print(void) const
 {
@@ -1336,6 +1348,7 @@ ast_expression::print(void) const
       break;
    }
 }
+#endif
 
 ast_expression::ast_expression(int oper,
 			       ast_expression *ex0,
@@ -1352,6 +1365,7 @@ ast_expression::ast_expression(int oper,
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_expression_statement::print(void) const
 {
@@ -1360,6 +1374,7 @@ ast_expression_statement::print(void) const
 
    printf("; ");
 }
+#endif
 
 
 ast_expression_statement::ast_expression_statement(ast_expression *ex) :
@@ -1369,6 +1384,7 @@ ast_expression_statement::ast_expression_statement(ast_expression *ex) :
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_function::print(void) const
 {
@@ -1381,6 +1397,7 @@ ast_function::print(void) const
 
    printf(")");
 }
+#endif
 
 
 ast_function::ast_function(void)
@@ -1391,6 +1408,7 @@ ast_function::ast_function(void)
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_fully_specified_type::print(void) const
 {
@@ -1428,6 +1446,7 @@ ast_declaration::print(void) const
       initializer->print();
    }
 }
+#endif
 
 
 ast_declaration::ast_declaration(const char *identifier,
@@ -1440,6 +1459,7 @@ ast_declaration::ast_declaration(const char *identifier,
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_declarator_list::print(void) const
 {
@@ -1461,6 +1481,7 @@ ast_declarator_list::print(void) const
 
    printf("; ");
 }
+#endif
 
 
 ast_declarator_list::ast_declarator_list(ast_fully_specified_type *type)
@@ -1470,6 +1491,7 @@ ast_declarator_list::ast_declarator_list(ast_fully_specified_type *type)
    this->precise = false;
 }
 
+#ifndef UAM_NO_DUMP
 void
 ast_jump_statement::print(void) const
 {
@@ -1492,6 +1514,7 @@ ast_jump_statement::print(void) const
       break;
    }
 }
+#endif
 
 
 ast_jump_statement::ast_jump_statement(int mode, ast_expression *return_value)
@@ -1504,6 +1527,7 @@ ast_jump_statement::ast_jump_statement(int mode, ast_expression *return_value)
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_selection_statement::print(void) const
 {
@@ -1518,6 +1542,7 @@ ast_selection_statement::print(void) const
       else_statement->print();
    }
 }
+#endif
 
 
 ast_selection_statement::ast_selection_statement(ast_expression *condition,
@@ -1530,6 +1555,7 @@ ast_selection_statement::ast_selection_statement(ast_expression *condition,
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_switch_statement::print(void) const
 {
@@ -1539,6 +1565,7 @@ ast_switch_statement::print(void) const
 
    body->print();
 }
+#endif
 
 
 ast_switch_statement::ast_switch_statement(ast_expression *test_expression,
@@ -1549,6 +1576,7 @@ ast_switch_statement::ast_switch_statement(ast_expression *test_expression,
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_switch_body::print(void) const
 {
@@ -1558,6 +1586,7 @@ ast_switch_body::print(void) const
    }
    printf("}\n");
 }
+#endif
 
 
 ast_switch_body::ast_switch_body(ast_case_statement_list *stmts)
@@ -1566,6 +1595,7 @@ ast_switch_body::ast_switch_body(ast_case_statement_list *stmts)
 }
 
 
+#ifndef UAM_NO_DUMP
 void ast_case_label::print(void) const
 {
    if (test_value != NULL) {
@@ -1576,6 +1606,7 @@ void ast_case_label::print(void) const
       printf("default: ");
    }
 }
+#endif
 
 
 ast_case_label::ast_case_label(ast_expression *test_value)
@@ -1584,6 +1615,7 @@ ast_case_label::ast_case_label(ast_expression *test_value)
 }
 
 
+#ifndef UAM_NO_DUMP
 void ast_case_label_list::print(void) const
 {
    foreach_list_typed(ast_node, ast, link, & this->labels) {
@@ -1591,6 +1623,7 @@ void ast_case_label_list::print(void) const
    }
    printf("\n");
 }
+#endif
 
 
 ast_case_label_list::ast_case_label_list(void)
@@ -1598,6 +1631,7 @@ ast_case_label_list::ast_case_label_list(void)
 }
 
 
+#ifndef UAM_NO_DUMP
 void ast_case_statement::print(void) const
 {
    labels->print();
@@ -1606,6 +1640,7 @@ void ast_case_statement::print(void) const
       printf("\n");
    }
 }
+#endif
 
 
 ast_case_statement::ast_case_statement(ast_case_label_list *labels)
@@ -1614,12 +1649,14 @@ ast_case_statement::ast_case_statement(ast_case_label_list *labels)
 }
 
 
+#ifndef UAM_NO_DUMP
 void ast_case_statement_list::print(void) const
 {
    foreach_list_typed(ast_node, ast, link, & this->cases) {
       ast->print();
    }
 }
+#endif
 
 
 ast_case_statement_list::ast_case_statement_list(void)
@@ -1627,6 +1664,7 @@ ast_case_statement_list::ast_case_statement_list(void)
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_iteration_statement::print(void) const
 {
@@ -1666,6 +1704,7 @@ ast_iteration_statement::print(void) const
       break;
    }
 }
+#endif
 
 
 ast_iteration_statement::ast_iteration_statement(int mode,
@@ -1682,6 +1721,7 @@ ast_iteration_statement::ast_iteration_statement(int mode,
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_struct_specifier::print(void) const
 {
@@ -1691,6 +1731,7 @@ ast_struct_specifier::print(void) const
    }
    printf("} ");
 }
+#endif
 
 
 ast_struct_specifier::ast_struct_specifier(const char *identifier,
@@ -1701,6 +1742,7 @@ ast_struct_specifier::ast_struct_specifier(const char *identifier,
    this->declarations.push_degenerate_list_at_head(&declarator_list->link);
 }
 
+#ifndef UAM_NO_DUMP
 void ast_subroutine_list::print(void) const
 {
    foreach_list_typed (ast_node, ast, link, & this->declarations) {
@@ -1709,6 +1751,7 @@ void ast_subroutine_list::print(void) const
       ast->print();
    }
 }
+#endif
 
 static void
 set_shader_inout_layout(struct gl_shader *shader,
@@ -2017,8 +2060,9 @@ opt_shader_and_create_symbol_table(struct gl_context *ctx,
                              ctx->Const.NativeIntegers);
    } else {
       /* Repeat it until it stops making changes. */
+      optimization_memory memory;
       while (do_common_optimization(shader->ir, false, false, options,
-                                    ctx->Const.NativeIntegers))
+                                    ctx->Const.NativeIntegers, &memory))
          ;
    }
 
@@ -2114,12 +2158,14 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
      do_late_parsing_checks(state);
    }
 
+#ifndef UAM_NO_DUMP
    if (dump_ast) {
       foreach_list_typed(ast_node, ast, link, &state->translation_unit) {
          ast->print();
       }
       printf("\n\n");
    }
+#endif
 
    ralloc_free(shader->ir);
    shader->ir = new(shader) exec_list;
@@ -2130,9 +2176,11 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
       validate_ir_tree(shader->ir);
 
       /* Print out the unoptimized IR. */
+#ifndef UAM_NO_DUMP
       if (dump_hir) {
          _mesa_print_ir(stdout, shader->ir, state);
       }
+#endif
    }
 
    if (shader->InfoLog)
@@ -2197,12 +2245,27 @@ bool
 do_common_optimization(exec_list *ir, bool linked,
 		       bool uniform_locations_assigned,
                        const struct gl_shader_compiler_options *options,
-                       bool native_integers)
+                       bool native_integers,
+                       struct optimization_memory *memory)
 {
    const bool debug = false;
    GLboolean progress = GL_FALSE;
+   optimization_memory none;
+   if (!memory || debug || (nv50_ir_get_banjo_flags2() & 32768u))   /* (the bit: every pass in every round, as Mesa) */
+      memory = &none;
+#ifndef __SWITCH__
+   /* The PC tool's check: what would be left out is run, and must find nothing. */
+   static const bool check = getenv("UAM_CHECK_REPEATS") != NULL;
+#else
+   constexpr bool check = false;
+#endif
+   unsigned pass = 0;
 
 #define OPT(PASS, ...) do {                                             \
+      unsigned &nothing = memory->nothing[pass++];                      \
+      const bool again = nothing == memory->changes;                    \
+      if (again && !check)                                              \
+         break; /* port 1942 */                                         \
       if (debug) {                                                      \
          fprintf(stderr, "START GLSL optimization %s\n", #PASS);        \
          const bool opt_progress = PASS(__VA_ARGS__);                   \
@@ -2211,8 +2274,13 @@ do_common_optimization(exec_list *ir, bool linked,
             _mesa_print_ir(stderr, ir, NULL);                           \
          fprintf(stderr, "GLSL optimization %s: %s progress\n",         \
                  #PASS, opt_progress ? "made" : "no");                  \
+      } else if (PASS(__VA_ARGS__)) {                                   \
+         progress = true;                                               \
+         memory->changes++;                                             \
+         if (again)                                                     \
+            uam_logf("error: UAM_CHECK_REPEATS: %s found something in a program it had found nothing in\n", #PASS); \
       } else {                                                          \
-         progress = PASS(__VA_ARGS__) || progress;                      \
+         nothing = memory->changes;                                     \
       }                                                                 \
    } while (false)
 
@@ -2223,7 +2291,8 @@ do_common_optimization(exec_list *ir, bool linked,
       OPT(do_dead_functions, ir);
       OPT(do_structure_splitting, ir);
    }
-   propagate_invariance(ir);
+   if (propagate_invariance(ir))
+      memory->changes++;
    OPT(do_if_simplification, ir);
    OPT(opt_flatten_nested_if_blocks, ir);
    OPT(opt_conditional_discard, ir);
@@ -2240,7 +2309,23 @@ do_common_optimization(exec_list *ir, bool linked,
       OPT(do_dead_code, ir, uniform_locations_assigned);
    else
       OPT(do_dead_code_unlinked, ir);
-   OPT(do_dead_code_local, ir);
+   {
+      /* Its answer is that of the last block only (Mesa's fault: it is never `true` for what it did in an earlier one). The rounds go by
+       * that answer as before, or shaders would come out otherwise; the memory needs the true one.
+       */
+      unsigned &nothing = memory->nothing[pass++];
+      const bool again = nothing == memory->changes;
+      if (!again || check) {
+         bool changed = false;
+         progress = do_dead_code_local(ir, &changed) || progress;
+         if (changed)
+            memory->changes++;
+         else
+            nothing = memory->changes;
+         if (changed && again)
+            uam_logf("error: UAM_CHECK_REPEATS: do_dead_code_local found something in a program it had found nothing in\n");
+      }
+   }
    OPT(do_tree_grafting, ir);
    OPT(do_constant_propagation, ir);
    if (linked)
@@ -2260,10 +2345,17 @@ do_common_optimization(exec_list *ir, bool linked,
    OPT(optimize_split_arrays, ir, linked);
    OPT(optimize_redundant_jumps, ir);
 
-   if (options->MaxUnrollIterations) {
+   unsigned &no_loop = memory->nothing[pass];
+   const bool again = no_loop == memory->changes;
+   if (options->MaxUnrollIterations && (!again || check)) {
+      no_loop = memory->changes;
       loop_state *ls = analyze_loop_variables(ir);
       if (ls->loop_found) {
          bool loop_progress = unroll_loops(ir, ls, options);
+         if (loop_progress)   /* (Mesa does not say so to its caller: `progress` below is what the last round of the while gave) */
+            memory->changes++;
+         if (loop_progress && again)
+            uam_logf("error: UAM_CHECK_REPEATS: unroll_loops found something in a program it had found nothing in\n");
          while (loop_progress) {
             loop_progress = false;
             loop_progress |= do_constant_propagation(ir);

@@ -19,6 +19,9 @@
 
 #include <rex/types.h>
 
+#include "renut_engine/gpu/d3d/early_xdk_rule.h"  // port 1107
+#include "renut_engine/gpu/d3d/late_xdk_rule.h"   // port 1273
+
 namespace renut::gpu::d3d {
 
 // ---------------------------------------------------------------------------
@@ -267,6 +270,30 @@ static_assert(offsetof(Device, m_ValuesPacket) == 0x28CC);
 static_assert(offsetof(Device, m_ProgramPacket) == 0x2920);
 static_assert(offsetof(Device, m_ControlPacket) == 0x2934);
 static_assert(offsetof(Device, m_TessellatorPacket) == 0x2964);
+
+// Port 1107 (burnout-nx, 2026-12-26): an early XDK (2.0.2417; early_xdk_rule.h, docs/xdk-notes.md). A port of such a game
+// changes these; with the base's values nothing below or in the hooks differs from before.
+inline constexpr bool kEarlyIndexFormats = false;  // CreateIndexBuffer's 0 / 1 are 16 / 32-bit indices
+inline constexpr bool kEarlyTextureTypes = false;  // 4 volume, 5 cube, 8 array
+// Port 1273 (MPayne3-nx, 2026-12-26): true for a game of XDK 2.0.21076 (late_xdk_rule.h, docs/xdk-notes.md): its Destroy
+// frees resource types 10, 11 and 12 too. No other XDK between was looked at: read the port's own Destroy first.
+inline constexpr bool kLateDestroyTypes = false;
+// The words the game's inlined constant setters mark: 2 and 3 there. The renderer's own setters stay with 0 and 1, and
+// its state tags then stay out of the device (Device::Dirty), or a capture would take them for constant groups.
+inline constexpr u32 kInlineVertexTagWord = 0, kInlinePixelTagWord = 1;
+static_assert(early::ConstantTagWordsOk(kInlineVertexTagWord, kInlinePixelTagWord));
+inline constexpr bool kInlineConstantTags = kInlineVertexTagWord != 0;
+// nfsmw-nx (2026-12-29): one of the dirty masks (d3d_nfsmw.h adds those its FlushState took out of the device).
+[[gnu::always_inline]] inline u64 PendingMask(const Device *device, u32 word) { return device->m_Pending[word]; }
+// A device's dirty float-constant groups (bit 63 - group).
+[[gnu::always_inline]] inline u64 PendingVertexGroups(const Device *device) {
+  const u64 own = device->m_Pending[0];
+  return kInlineConstantTags ? own | u64(device->m_Pending[kInlineVertexTagWord]) : own;
+}
+[[gnu::always_inline]] inline u64 PendingPixelGroups(const Device *device) {
+  const u64 own = device->m_Pending[1];
+  return kInlineConstantTags ? own | u64(device->m_Pending[kInlinePixelTagWord]) : own;
+}
 static_assert(offsetof(Device, m_MiscPacket) == 0x29B8);
 static_assert(offsetof(Device, m_PointPacket) == 0x2A50);
 static_assert(offsetof(Device, m_MaxAnisotropy) == 0x2A70);
@@ -290,15 +317,39 @@ constexpr u32 kDeviceOffsetStreamStrides = 0x30E8;      // SetStreamSource, u8[1
 constexpr u32 kDeviceOffsetTextures = 0x30F8;           // SetTexture, [kTextureFetchSlots] (katamari-nx: 0x3108->0x30F8)
 constexpr u32 kDeviceOffsetPixelShader = 0x318C;        // SetPixelShader (katamari-nx: 0x319C->0x318C)
 constexpr u32 kDeviceOffsetVertexShader = 0x3190;       // SetVertexShader (katamari-nx: 0x31A0->0x3190)
-// nfsmw-nx (2026-12-09): the live word and the snapshot's are one here (d3d_nfsmw.h: NFSMW's lies past the snapshot).
-constexpr u32 kDeviceOffsetVertexShaderLive = kDeviceOffsetVertexShader;
 // nfsmw-nx (2026-12-09): two registers draw.cpp read at their Katamari offsets: PA_SU_VTX_CNTL (0x2302: the half-pixel
 // bit) and PA_SC_AA_MASK (0x2312), in m_MiscPacket.
 constexpr u32 kDeviceOffsetVtxCntl = 0x29C0;
 constexpr u32 kDeviceOffsetAaMask = 0x2A00;
+// Port 1099 (smwos-nx, Enslaved-NX, 2026-12-26): layout values that were numbers in several files. A port to another XDK sets
+// them here, and the static_asserts below stop a build in which only some of them moved.
+// The vertex declaration inside the device (the one SetFVF builds; render/draw.h kDeviceOwnDeclarationBegin).
+constexpr u32 kDeviceOffsetOwnDeclaration = 0x2F98;  // (katamari-nx: 0x2FA8->0x2F98)
+// The private copies of the render states, with the vertex declaration's word among them (render/draw.h FieldOfOffset,
+// d3d_native.h kStateTagChunks).
+constexpr u32 kDeviceOffsetPrivateStates = 0x2DF8;     // (katamari-nx: 0x2E04->0x2DF8)
+constexpr u32 kDeviceOffsetPrivateStatesEnd = 0x2EF8;  // (katamari-nx: 0x2F08->0x2EF8)
+constexpr u32 kDeviceOffsetScissorRect = 0x317C;       // SetScissorRect's RECT (katamari-nx: 0x318C->0x317C)
+// Private words the render thread never reads: from the first 64-byte chunk past m_MiscPacket's words to the chunk that
+// holds the vertex declaration (backend/queued.cpp DeltaChunkRead, render/draw.cpp's census).
+constexpr u32 kDeviceUnreadBegin = 0x2A80, kDeviceUnreadEnd = kDeviceOffsetVertexDeclaration & ~63u;
+static_assert(kDeviceUnreadBegin % 64 == 0 && kDeviceUnreadBegin < kDeviceUnreadEnd);
+static_assert(kDeviceOffsetPrivateStates <= kDeviceOffsetVertexDeclaration &&
+              kDeviceOffsetVertexDeclaration < kDeviceOffsetPrivateStatesEnd &&
+              kDeviceOffsetPrivateStatesEnd <= kDeviceOffsetOwnDeclaration &&
+              kDeviceOffsetOwnDeclaration < kDeviceOffsetIndexBuffer);
+static_assert(kDeviceOffsetIndexBuffer < kDeviceOffsetRenderTargets &&
+              kDeviceOffsetRenderTargets + 16 == kDeviceOffsetDepthStencil &&
+              kDeviceOffsetDepthStencil + 4 == kDeviceOffsetStreamSources &&
+              kDeviceOffsetStreamSources + 16 * 4 <= kDeviceOffsetStreamStrides &&
+              kDeviceOffsetStreamStrides + 16 <= kDeviceOffsetTextures);
+static_assert(kDeviceOffsetTextures + 4 * kTextureFetchSlots <= kDeviceOffsetScissorRect &&
+              kDeviceOffsetScissorRect + 16 <= kDeviceOffsetPixelShader &&
+              kDeviceOffsetPixelShader < kDeviceOffsetVertexShader);
 // renut-ultimate (2026-11-14, port 138; blur-nx's #55): CDevice's viewport floats (x, y, width, height), which D3D
 // clamps a clear to (katamari-nx: 0x3170->0x3160; blur-nx's XDK: 0x3218). A port at another XDK sets its own.
 constexpr u32 kDeviceOffsetViewport = 0x3160;
+static_assert(kDeviceOffsetViewport + 24 <= kDeviceOffsetScissorRect);  // port 1099 (with min and max z)
 // In m_TessellatorPacket, which holds registers 0x2280 on: VGT_HOS_CNTL
 // (tessellation mode in bits 0-1: 0 discrete, 1 continuous, 2 adaptive) and
 // the float VGT_HOS_MAX_TESS_LEVEL / VGT_HOS_MIN_TESS_LEVEL.
@@ -322,6 +373,10 @@ static_assert(kDeviceOffsetPredication + 4 <= kDeviceSnapshotSize);
 constexpr u32 kDeviceOffsetVerticesRingEnd = 0x3474;  // katamari-nx: 0x3484->0x3474
 // Swap bookkeeping (D3DDevice_Swap 0x822554F8).
 constexpr u32 kDeviceOffsetSwapCount = 0x4098;  // katamari-nx: 0x40B0->0x4098
+// Port 1106 (guest/vblank.cpp): the vertical blank's callback and count (Katamari's handler sub_824E8750; 2.0.6132 0x4090 / 0x4094,
+// 2.0.8276 0x40A0 / 0x40A4).
+constexpr u32 kDeviceOffsetVBlankCallback = 0x4088;
+constexpr u32 kDeviceOffsetVBlankCount = 0x408C;
 constexpr u32 kDeviceOffsetFenceTag = 0x2A9C;         // current fence tag
 constexpr u32 kDeviceOffsetSwapFenceTag = 0x2AB0;     // fence tag at the last Swap
 constexpr u32 kDeviceOffsetPresentFenceTag = 0x3A44;  // fence tag of the last presented frame (katamari-nx: 0x3A5C->0x3A44)

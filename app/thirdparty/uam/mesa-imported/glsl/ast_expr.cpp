@@ -86,6 +86,7 @@ ast_expression_bin::ast_expression_bin(int oper, ast_expression *ex0,
 }
 
 
+#ifndef UAM_NO_DUMP
 void
 ast_expression_bin::print(void) const
 {
@@ -93,3 +94,4 @@ ast_expression_bin::print(void) const
    printf("%s ", operator_string(oper));
    subexpressions[1]->print();
 }
+#endif

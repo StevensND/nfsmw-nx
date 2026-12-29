@@ -12,6 +12,13 @@
  * answered only when it names a live object of that kind; otherwise a new object replaces it. Threads, timers and the
  * rest are stashed by their own objects and answered as before. (A critical section's initialisation also clears the
  * wait list words, as KeInitializeEvent's zeroing does: xboxkrnl_rtl.cpp.)
+ *
+ * Port 1003 (burnout-nx, JediSolar1, 2026-12-26: with the key on, XDK OpenMP's worker thread had a stash replaced and the
+ * first fork failed): a header the host made for its object (XObject::CreateNative: NtCreateSemaphore's, NtCreateEvent's, an
+ * enumerator's) has type 0 whatever the object is, so a semaphore taken by its pointer (ObReferenceObjectByHandle, then
+ * KeReleaseSemaphore, KeWaitForSingleObject or ObDereferenceObject) looked like an event header naming a semaphore: a new
+ * event replaced it, and its waiters and releasers no longer met. Such a header names its own object (`own`: the object's
+ * guest address is this header) and is answered while that object lives, whatever its type says.
  */
 #pragma once
 
@@ -38,9 +45,9 @@ constexpr StashKind StashKindOfHeader(int32_t header_type) {
 }
 
 // Whether the stashed object is answered: always with the key off or an unchecked kind (as before, a dead handle's
-// null included); a checked kind only with a live object of that kind.
-constexpr bool StashAnswers(bool on, StashKind want, bool live, StashKind have) {
-  return !on || want == StashKind::kUnchecked || (live && have == want);
+// null included); a checked kind only with a live object of that kind, or the live object this header was made for (own).
+constexpr bool StashAnswers(bool on, StashKind want, bool live, StashKind have, bool own) {
+  return !on || want == StashKind::kUnchecked || (live && (have == want || own));
 }
 
 }  // namespace rex::system

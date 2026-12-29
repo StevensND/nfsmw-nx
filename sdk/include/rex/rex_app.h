@@ -158,6 +158,14 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// Called after logging is initialized. Add log sinks here.
   virtual void OnPostInitLogging() {}
 
+  /// Port 1259 (gracemeria-nx): the entry point of the XEX that was loaded, its title update applied. A port made from
+  /// an updated XEX answers with what to tell the player when it is another one (the start ends with that message, where
+  /// it would run the wrong code); empty: it is right.
+  virtual std::string ValidateXexEntryPoint(uint32_t entry_point) const {
+    (void)entry_point;
+    return {};
+  }
+
   /// Called after Runtime::LoadXexImage succeeds. The XEX is loaded and
   /// mapped into guest memory but the module has not launched.
   /// Use this for data patches and recomp-specific achievement registration.

@@ -65,6 +65,10 @@ const plume::RenderInputSlot kVertexSlot(0, sizeof(rex::ui::ImmediateVertex),
 // The latest recorded frame (UI thread writes, presenting thread reads).
 std::mutex g_frame_mutex;
 std::shared_ptr<const OverlayDrawer::Frame> g_latest;
+// Port 1448 (host code round, 2026-12-27): whether g_latest holds a frame and g_released a texture, each written under its mutex:
+// a present and a tick of the pump with nothing on screen (the game being played) read these instead of taking the locks, copying
+// the shared pointer and swapping the list.
+std::atomic<bool> g_latest_there{false}, g_released_there{false};
 uint64_t g_frames_recorded = 0;  // UI thread
 // Port 436 (2026-11-30; Theft4-NX's U21): presents that drew a recorded frame, and why the others drew none (no recorded
 // frame, a frame without draws, no size, the resources not made); the recorded frames with draws. Relaxed counters, one
@@ -188,6 +192,7 @@ void ReleaseTexturesLocked() {
   {
     std::lock_guard lock(g_release_mutex);
     released.swap(g_released);
+    g_released_there.store(false, std::memory_order_relaxed);
   }
   for (Released &r : released) {
     // Frame lists in flight may still sample it: retire rather than free.
@@ -224,6 +229,7 @@ OverlayTextureData::~OverlayTextureData() {
     return;
   std::lock_guard lock(g_release_mutex);
   g_released.push_back({std::move(texture), std::move(view), slot});
+  g_released_there.store(true, std::memory_order_release);
 }
 
 OverlayTexture::OverlayTexture(std::shared_ptr<OverlayTextureData> data)
@@ -234,6 +240,7 @@ OverlayDrawer::OverlayDrawer() = default;
 OverlayDrawer::~OverlayDrawer() {
   std::lock_guard lock(g_frame_mutex);
   g_latest.reset();
+  g_latest_there.store(false, std::memory_order_relaxed);
 }
 
 std::unique_ptr<rex::ui::ImmediateTexture>
@@ -309,6 +316,7 @@ void OverlayDrawer::End() {
   {
     std::lock_guard lock(g_frame_mutex);
     g_latest.swap(frame);
+    g_latest_there.store(g_latest != nullptr, std::memory_order_release);
   }
   // The frame replaced (and any texture only it held) goes here, unlocked.
   frame.reset();
@@ -321,7 +329,7 @@ uint64_t OverlayDrawer::FramesRecorded() {
 }
 
 // Port 436: for the game menu's log (game_menu.cpp declares it: no plume headers there).
-std::string OverlayDiag() {
+[[gnu::cold]] std::string OverlayDiag() {
   const auto n = [](const std::atomic<uint64_t> &a) { return a.load(std::memory_order_relaxed); };
   return fmt::format("recorded {} (with draws {}), presented {}; presents without it: no frame {}, no draws {}, no size "
                      "{}, resources not made {}",
@@ -330,21 +338,39 @@ std::string OverlayDiag() {
 }
 
 bool OverlayDrawer::HasLatest() {
+  if (!g_latest_there.load(std::memory_order_acquire))
+    return false;
   std::lock_guard lock(g_frame_mutex);
   return g_latest && !g_latest->draws.empty();
 }
 
 void OverlayDrawer::ClearLatest() {
+  if (!g_latest_there.load(std::memory_order_relaxed)) [[likely]]  // (the UI thread alone sets it)
+    return;
   std::shared_ptr<const Frame> frame;
   {
     std::lock_guard lock(g_frame_mutex);
     g_latest.swap(frame);
+    g_latest_there.store(false, std::memory_order_relaxed);
   }
 }
 
+static void DrawLatestNow(plume::RenderCommandList *cmd, plume::RenderFramebuffer *framebuffer, uint32_t width,
+                          uint32_t height);
 void OverlayDrawer::DrawLatestLocked(plume::RenderCommandList *cmd,
                                      plume::RenderFramebuffer *framebuffer, uint32_t width,
                                      uint32_t height) {
+  if (!g_latest_there.load(std::memory_order_acquire) && !g_released_there.load(std::memory_order_acquire)) [[likely]] {
+    // (State().mutex held: one present at a time adds to it)
+    g_skip_none.store(g_skip_none.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    return;
+  }
+  DrawLatestNow(cmd, framebuffer, width, height);
+}
+
+[[gnu::noinline]] static void DrawLatestNow(plume::RenderCommandList *cmd, plume::RenderFramebuffer *framebuffer,
+                                            uint32_t width, uint32_t height) {
+  using Frame = OverlayDrawer::Frame;
   ReleaseTexturesLocked();
   std::shared_ptr<const Frame> frame;
   {

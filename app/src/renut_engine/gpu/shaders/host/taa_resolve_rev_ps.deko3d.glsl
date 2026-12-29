@@ -1,0 +1,6 @@
+#version 460
+// banjo-dk ubo=0x20 ssbo=0x0 tex=3
+// Port 1866: TAA (taa_resolve.glsli), a depth whose larger values are the nearer ones.
+#define NEARER max
+//#include "taa_common.glsli"
+//#include "taa_resolve.glsli"

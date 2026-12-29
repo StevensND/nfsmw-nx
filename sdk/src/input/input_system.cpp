@@ -22,14 +22,18 @@
 #include <utility>  // port 631: std::move
 #include <vector>
 
+#include <rex/chrono/raw_ticks.h>  // port 1694
 #include <rex/dbg.h>
 #include <rex/input/device_assignment.h>
+#include <rex/input/device_places.h>  // port 1472
 #include <rex/input/flags.h>
 #include <rex/input/input_driver.h>
 #include <rex/input/input_system.h>
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/input/nop/nop_input_driver.h>
 #include <rex/input/rumble_shaper.h>  // port 543
+#include <rex/input/rumble_target_rule.h>  // port 1022
+#include <rex/input/rumble_test_rule.h>    // port 1570
 #if REX_PLATFORM_SWITCH
 #include <rex/input/switch/switch_input_driver.h>
 #else
@@ -62,9 +66,13 @@ REXCVAR_DEFINE_BOOL(input_single_player, true, "Input",
                     "and sticks are merged; users 1-3 report no controller, except in the game's split screen (one "
                     "player per controller there). false: one player per controller always")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1020 (torchlight-nx): rex/input/keystroke_repeat_rule.h; the Switch and SDL drivers.
+REXCVAR_DEFINE_BOOL(input_keystroke_repeat_held, true, "Input",
+                    "XInputGetKeystroke repeats a button only while it is held. false: a button let go while the game did "
+                    "not ask for key events is repeated once more before its KEYUP, as before");
 REXCVAR_DEFINE_STRING(input_script, "", "Input",
                       "Test automation: button presses for user 0 as 'seconds:button,...' counted from the first input "
-                      "poll (buttons A B X Y START BACK UP DOWN LEFT RIGHT LB RB), each held 0.2 s, or as long as "
+                      "poll (buttons A B X Y START BACK UP DOWN LEFT RIGHT LB RB, LS RS the sticks pressed in), each held 0.2 s, or as long as "
                       "'@seconds' after the name says; the sticks pushed all the way with LSUP LSDOWN LSLEFT LSRIGHT "
                       "and RSUP RSDOWN RSLEFT RSRIGHT (e.g. '30:LSUP@2.5'), the triggers pulled all the way with LT RT "
                       "(e.g. '90:RT@300'). A button with '@Nr' is held for N of the game's controller reads from "
@@ -120,6 +128,15 @@ REXCVAR_DEFINE_BOOL(input_rumble, true, "Input",
 REXCVAR_DEFINE_BOOL(input_vibracion, false, "Input",
                     "Controller vibration (off by default: controllers only get zero vibration). true = the game's "
                     "rumble (input_rumble must be on too)");
+// Port 1022 (smwos-nx; gracemeria-nx): rex/input/rumble_target_rule.h. Both live.
+REXCVAR_DEFINE_BOOL(input_rumble_active_pad_only, true, "Input",
+                    "With several controllers on one player (input_single_player) only the one last used rumbles, not also "
+                    "the ones lying on the table or on the console. false: all of them, as before");
+REXCVAR_DEFINE_INT32(input_rumble_intensity, 100, "Input",
+                     "Strength of the game's rumble in percent, both motors, every driver: the game menu's Rumble "
+                     "strength. 100: the game's own values; 0: none. With input_rumble_shaped the two strengths multiply "
+                     "(input_rumble_strength is that shape's own)")
+    .range(0, 100);
 // Port 543 (wwe2k14-nx v1.0.1, its a79e8407 + 71c3dd35, tuned in 0906b13f; hardened): the Switch driver shapes the two
 // motors into HD bands (rex/input/rumble_shaper.h) on its own thread. Off: the base's rumble path, unchanged.
 REXCVAR_DEFINE_BOOL(input_rumble_shaped, false, "Input",
@@ -189,7 +206,7 @@ RumbleTuning RumbleTuningFromCvars() {
   auto pct = [](int32_t v) { return float(std::clamp(v, 0, 100)) / 100.0f; };
   auto ms = [](int32_t v) { return float(std::clamp(v, 0, 2000)); };
   RumbleTuning t;
-  t.strength = pct(REXCVAR_GET(input_rumble_strength));
+  t.strength = ShapedGain(REXCVAR_GET(input_rumble_strength), REXCVAR_GET(input_rumble_intensity));  // port 1570: the menu's too
   t.low_hz = float(std::clamp(REXCVAR_GET(input_rumble_low_hz), 41, 626));
   t.low_hz_hit = float(std::clamp(REXCVAR_GET(input_rumble_low_hz_hit), 41, 626));
   t.high_hz = float(std::clamp(REXCVAR_GET(input_rumble_high_hz), 82, 1252));
@@ -213,23 +230,12 @@ uint32_t RumbleHoldMs() {
   return uint32_t(std::clamp(REXCVAR_GET(input_rumble_hold_ms), 0, 60000));
 }
 
-namespace {
-// blur-nx (2026-11-17, the Renut audit's #27, exact): the device list of a controller call kept per thread, so a call
-// copies into a vector that already has room instead of making one (GetState, SetState and the others, several times
-// a frame). DevicesForUser clears it first; none of these calls makes another while it holds the list.
-std::vector<DeviceId>& UserDeviceScratch() {
-  thread_local std::vector<DeviceId> ids;
-  return ids;
+InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {
+  // Port 1472 (host code round, 2026-12-27): the users whose controller is a test script. These keys are read at start only; a text that
+  // holds no press is no script either (Scripted* look at the parsed one), so this only says whom to ask.
+  scripted_users_ = uint8_t((REXCVAR_GET(input_script).empty() ? 0 : 1) | (REXCVAR_GET(input_script_p2).empty() ? 0 : 2) |
+                            (REXCVAR_GET(input_script_p3).empty() ? 0 : 4) | (REXCVAR_GET(input_script_p4).empty() ? 0 : 8));
 }
-
-// Synthetic devices are parked past every physical ordinal so they cannot push
-// a real pad off guest user 0. SlotAssignment routes them by their synthetic
-// flag and never reads this value.
-constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
-
-}  // namespace
-
-InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
 
 InputSystem::~InputSystem() = default;
 
@@ -243,10 +249,12 @@ void InputSystem::Shutdown() {
   devices_.clear();
   device_owners_.clear();
   drivers_.clear();
+  settled_ = false;
 }
 
 void InputSystem::AddDriver(std::unique_ptr<InputDriver> driver) {
   drivers_.push_back(std::move(driver));
+  settled_ = false;
 }
 
 void InputSystem::AttachWindow(rex::ui::Window* window) {
@@ -268,169 +276,94 @@ void InputSystem::SetDeviceAssignment(std::unique_ptr<DeviceAssignment> assignme
   if (assignment_) {
     assignment_->OnDevicesChanged(devices_);
   }
+  NoteNobody();
 }
 
-void InputSystem::RefreshDevices() {
-  std::lock_guard<std::recursive_mutex> devices_lock(devices_mutex_);  // sasrt-nx (2026-11-08): devices_mutex_
-  /*
-   * At most one enumeration every 50 ms.
-   *
-   * Stack sampling found the thread that prepares each game frame spending 5.8 % of its time
-   * inside SetState (vibration), and every game call to the controller went through here:
-   * three new vectors and a query to each driver, several times per frame. A controller is not
-   * connected or disconnected 30 times per second; with 50 ms a new controller shows up before
-   * anyone notices. The first call always enumerates.
-   */
-  {
-    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch())
-                              .count();
-    const int64_t last = last_refresh_ns_.load(std::memory_order_relaxed);
-    if (last != 0 && !devices_.empty() && now - last < 50000000) {
-      return;
-    }
-    last_refresh_ns_.store(now, std::memory_order_relaxed);
+// Port 1472: the callers hold devices_mutex_ (every one of them did; it was locked here once more), and the enumeration itself, 20
+// times a second at most, is a function of its own.
+/*
+ * At most one enumeration every 50 ms.
+ *
+ * Stack sampling found the thread that prepares each game frame spending 5.8 % of its time
+ * inside SetState (vibration), and every game call to the controller went through here:
+ * three new vectors and a query to each driver, several times per frame. A controller is not
+ * connected or disconnected 30 times per second; with 50 ms a new controller shows up before
+ * anyone notices. The first call always enumerates.
+ */
+static constexpr uint64_t kRefreshTicks = rex::chrono::RawTicksOfMs(50);
+inline void InputSystem::RefreshDevices() {
+  const uint64_t now = rex::chrono::RawTicks();  // (port 1694: the counter as it is, not its nanoseconds)
+  const uint64_t last = last_refresh_.load(std::memory_order_relaxed);
+  if (last != 0 && !devices_.empty() && now - last < kRefreshTicks) [[likely]] {
+    return;
   }
-  std::vector<DeviceInfo> seen;
-  std::vector<InputDriver*> owners;
+  last_refresh_.store(now, std::memory_order_relaxed);
+  Enumerate();
+}
+
+// Port 1694 (host code round, 2026-12-27): a game asks for players 2 to 4 as often as for player 1, and mostly there is none: each such
+// call took the lock, looked at the clock, had the list copied and came back with "not connected". The bit says so at once, for as long
+// as the call would not have looked for new devices either.
+[[gnu::always_inline]] inline bool InputSystem::Nobody(uint32_t user_index) const {
+  return user_index < kMaxGuestUsers && (nobody_.load(std::memory_order_relaxed) >> user_index & 1) != 0 && !LocalMultiplayerAsked() &&
+         rex::chrono::RawTicks() - last_refresh_.load(std::memory_order_relaxed) < kRefreshTicks;
+}
+
+void InputSystem::NoteNobody() {
+  static_assert(kMaxGuestUsers <= 32);
+  uint32_t nobody = 0;
+  if (assignment_ && !devices_.empty() && !LocalMultiplayerAsked()) {
+    for (uint32_t user = 0; user < kMaxGuestUsers; ++user) {
+      nobody |= uint32_t(assignment_->DevicesForUser(user, user_room_).empty()) << user;
+    }
+  }
+  nobody_.store(nobody, std::memory_order_relaxed);
+}
+
+// Port 1910 (host code round, 2026-12-28): 20 times a second every device was written into new lists, with its name and its id's text (heap
+// blocks), given its player and written back, to find that nothing had changed. The drivers say now whether they have something new; when
+// none has, and the last placing changed nothing, another one would change nothing either: all it reads (their lists, devices_) is the same.
+[[gnu::noinline]] void InputSystem::Enumerate() {
+  bool same = settled_;
+  for (auto& driver : drivers_) {
+    if (driver->LookForDevices()) same = false;
+  }
+  if (!same) [[unlikely]] PlaceDevicesAnew();
+  NoteNobody();  // port 1694
+  // Port 1570: here, 20 times a second, not in the calls themselves.
+  if (const int32_t strength = RumbleStrength(REXCVAR_GET(input_rumble), REXCVAR_GET(input_rumble_intensity)); rumble_test_.Due(strength))
+    ServeRumble(strength);
+}
+
+[[gnu::cold, gnu::noinline]] void InputSystem::PlaceDevicesAnew() {
+  // Port 1472: one list with what belongs to a device beside it (there were five: devices, drivers, two of flags, the order), the
+  // devices moved, not copied, from list to list.
+  std::vector<SeenDevice> seen;
   std::vector<DeviceInfo> enumerated;
   for (auto& driver : drivers_) {
     enumerated.clear();
     driver->EnumerateDevices(enumerated);
     for (auto& info : enumerated) {
-      seen.push_back(info);
-      owners.push_back(driver.get());
+      seen.push_back({std::move(info), driver.get()});
     }
   }
-
-  // Carry forward ordinals already handed out, so a device keeps its guest user
-  // when another pad is unplugged.
-  bool changed = seen.size() != devices_.size();
-  std::vector<bool> fresh(seen.size(), false);
-  for (size_t i = 0; i < seen.size(); i++) {
-    auto existing = std::find_if(devices_.begin(), devices_.end(),
-                                 [&](const DeviceInfo& d) { return d.id == seen[i].id; });
-    if (existing != devices_.end()) {
-      seen[i].ordinal = existing->ordinal;
-      continue;
-    }
-    fresh[i] = true;
-    changed = true;
-  }
-
-  // ilomilo-nx (2026-11-25, the user's console: in ilomilo's multiplayer player 1's controller was "not signed in"
-  // and could not join, player 2's controller could start it): a device with a player number of its own (the Switch's,
-  // the number its lights show) is that player whenever it connected, not the next free one. By connection order a
-  // controller that connected or woke after another one was a later player than its number says, and only player 1
-  // (guest user 0) has the profile. Contested (the handheld and No1 are both player 1): the one that holds it keeps it,
-  // else the first listed. With nobody on player 1, the lowest-numbered device is player 1 (a lone No2 still plays as
-  // the profile). Any other device that holds a number one of these now takes is given the lowest free one below.
-  // renut-ultimate (port 290's hardening): only the numbers of the four guest users are placed. Ordinal N feeds guest
-  // user N for N < 4 only (device_assignment.h), so a controller the Switch numbers No5-No8 is placed as before (the
-  // lowest free ordinal), not at an ordinal no user reads while players 2-4 are free.
-  {
-    constexpr uint32_t kPlacedPlayers = 4;  // XUSER_MAX_COUNT
-    std::vector<bool> placed(seen.size(), false);
-    bool any_number = false;
-    for (size_t i = 0; i < seen.size(); i++) {
-      const uint32_t want = seen[i].player_number;
-      if (seen[i].synthetic || want == DeviceInfo::kNoPlayerNumber || want >= kPlacedPlayers) continue;
-      any_number = true;
-      bool loses = false;
-      for (size_t j = 0; j < seen.size() && !loses; j++) {
-        if (j == i || seen[j].synthetic || seen[j].player_number != want) continue;
-        const bool i_holds = !fresh[i] && seen[i].ordinal == want;
-        const bool j_holds = !fresh[j] && seen[j].ordinal == want;
-        loses = j_holds || (!i_holds && j < i);
-      }
-      if (loses) continue;
-      seen[i].ordinal = want;
-      fresh[i] = false;
-      placed[i] = true;
-    }
-    if (any_number) {
-      size_t first = seen.size();
-      bool one_taken = false;
-      for (size_t i = 0; i < seen.size(); i++) {
-        if (!placed[i]) continue;
-        one_taken = one_taken || seen[i].ordinal == 0;
-        if (first == seen.size() || seen[i].player_number < seen[first].player_number) first = i;
-      }
-      if (!one_taken && first != seen.size()) seen[first].ordinal = 0;
-      for (size_t i = 0; i < seen.size(); i++) {
-        if (placed[i] || fresh[i] || seen[i].synthetic) continue;
-        for (size_t j = 0; j < seen.size(); j++) {
-          if (placed[j] && seen[j].ordinal == seen[i].ordinal) {
-            fresh[i] = true;  // given the lowest free ordinal below
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  // Runs after the carry-forward pass so a new device cannot take an ordinal a
-  // live one is still holding. Lowest free rather than a growing counter,
-  // because a reconnected pad arrives as a new device and would otherwise walk
-  // off the end of the guest users.
-  for (size_t i = 0; i < seen.size(); i++) {
-    if (!fresh[i]) {
-      continue;
-    }
-    // Only physical devices consume an ordinal, so the first pad to connect is
-    // guest user 0 however many synthetic devices enumerated ahead of it.
-    if (seen[i].synthetic) {
-      seen[i].ordinal = kSyntheticOrdinal;
-      fresh[i] = false;
-      continue;
-    }
-    auto taken = [&](uint32_t candidate) {
-      for (size_t j = 0; j < seen.size(); j++) {
-        if (!fresh[j] && !seen[j].synthetic && seen[j].ordinal == candidate) {
-          return true;
-        }
-      }
-      return false;
-    };
-    uint32_t ordinal = 0;
-    while (taken(ordinal)) {
-      ordinal++;
-    }
-    seen[i].ordinal = ordinal;
-    fresh[i] = false;
-  }
-
-  // ilomilo-nx: a device whose player changed (the player numbers above) is a change too; compared at the end, so a
-  // device that only passes through another number on the way is not.
-  for (const auto& device : seen) {
-    auto existing = std::find_if(devices_.begin(), devices_.end(),
-                                 [&](const DeviceInfo& d) { return d.id == device.id; });
-    if (existing != devices_.end() && existing->ordinal != device.ordinal) changed = true;
-  }
+  bool changed = PlaceDevices(seen, devices_);
 
   for (const auto& old : devices_) {
-    if (std::none_of(seen.begin(), seen.end(),
-                     [&](const DeviceInfo& d) { return d.id == old.id; })) {
+    bool gone = true;
+    for (const SeenDevice& s : seen) gone = gone && s.info.id != old.id;
+    if (gone) {
       active_devices_.Forget(old.id);
       changed = true;
     }
   }
 
-  std::vector<size_t> order(seen.size());
-  for (size_t i = 0; i < order.size(); i++) {
-    order[i] = i;
-  }
-  // Stable: synthetic devices share one ordinal, and their relative order
-  // decides which answers GetCapabilities when no pad is attached.
-  std::stable_sort(order.begin(), order.end(),
-                   [&](size_t a, size_t b) { return seen[a].ordinal < seen[b].ordinal; });
-
   devices_.clear();
   device_owners_.clear();
-  for (size_t i : order) {
-    devices_.push_back(seen[i]);
-    device_owners_.push_back(owners[i]);
-  }
+  TakeByOrdinal(seen, [this](SeenDevice& s) {
+    devices_.push_back(std::move(s.info));
+    device_owners_.push_back(s.owner);
+  });
 
   if (changed && assignment_) {
     assignment_->OnDevicesChanged(devices_);
@@ -442,26 +375,19 @@ void InputSystem::RefreshDevices() {
       driver->OnDevicesAssigned(devices_);
     }
   }
+  settled_ = !changed;
 }
 
-InputDriver* InputSystem::DriverForDevice(DeviceId id) {
-  std::lock_guard<std::recursive_mutex> devices_lock(devices_mutex_);  // sasrt-nx (2026-11-08): devices_mutex_
-  for (size_t i = 0; i < devices_.size(); i++) {
-    if (devices_[i].id == id) {
-      return device_owners_[i];
-    }
-  }
-  return nullptr;
+// (Port 1472: the callers hold devices_mutex_.)
+inline size_t InputSystem::IndexOf(DeviceId id) const {
+  size_t i = 0;
+  while (i < devices_.size() && devices_[i].id != id) i++;
+  return i;
 }
 
-const DeviceInfo* InputSystem::DeviceInfoFor(DeviceId id) const {
-  std::lock_guard<std::recursive_mutex> devices_lock(devices_mutex_);  // sasrt-nx (2026-11-08): devices_mutex_
-  for (const auto& device : devices_) {
-    if (device.id == id) {
-      return &device;
-    }
-  }
-  return nullptr;
+InputDriver* InputSystem::DriverForDevice(DeviceId id) const {
+  const size_t i = IndexOf(id);
+  return i < devices_.size() ? device_owners_[i] : nullptr;
 }
 
 namespace {
@@ -542,7 +468,8 @@ std::vector<ScriptedPress> ParseInputScript(const std::string& text) {
       static const std::pair<const char*, uint16_t> kButtons[] = {
           {"UP", 0x0001},    {"DOWN", 0x0002}, {"LEFT", 0x0004}, {"RIGHT", 0x0008}, {"START", 0x0010},
           {"BACK", 0x0020},  {"LB", 0x0100},   {"RB", 0x0200},   {"A", 0x1000},     {"B", 0x2000},
-          {"X", 0x4000},     {"Y", 0x8000}};
+          {"X", 0x4000},     {"Y", 0x8000},
+          {"LS", 0x0040},    {"RS", 0x0080}};  // port 1024 (smwos-nx, 2026-12-26): the sticks pressed in
       for (const auto& [button, bits] : kButtons)
         if (name == button) {
           ScriptedPress press{seconds, bits, hold};
@@ -686,11 +613,10 @@ bool ScriptedStickPushes(X_INPUT_GAMEPAD& pad, const std::vector<ScriptedPress>&
   }
   return any;
 }
-}  // namespace
 
-X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
-                                      X_INPUT_CAPABILITIES* out_caps) {
-  SCOPE_profile_cpu_f("hid");
+// Port 1472: the scripts' answers to the calls below, each in a function of its own (they were inside the calls the game makes every
+// frame). true: the script answered (result); false: this user has none.
+[[gnu::cold, gnu::noinline]] bool ScriptedCapabilities(uint32_t user_index, X_INPUT_CAPABILITIES* out_caps) {
   if (out_caps && ((user_index == 0 && !InputScript().empty()) ||
                    ScriptOtherConnected(user_index))) {  // input_script (_p2, _p3): a standard pad
     std::memset(out_caps, 0, sizeof(*out_caps));
@@ -699,16 +625,103 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
     out_caps->gamepad.buttons = 0xF3FF;
     out_caps->gamepad.left_trigger = 0xFF;
     out_caps->gamepad.right_trigger = 0xFF;
+    return true;
+  }
+  return false;
+}
+
+[[gnu::cold, gnu::noinline]] bool ScriptedState(uint32_t user_index, X_INPUT_STATE* out_state, X_RESULT& result) {
+  if (user_index == 0 && !InputScript().empty()) {  // input_script: only the scripted presses
+    const uint16_t buttons = ScriptedButtons(InputScript(), true);
+    static uint32_t packet = 1;
+    static uint16_t last = 0;
+    if (buttons != last) {
+      last = buttons;
+      ++packet;
+    }
+    if (out_state) {
+      std::memset(out_state, 0, sizeof(*out_state));
+      out_state->packet_number = packet;
+      out_state->gamepad.buttons = buttons;
+      ScriptedSticks(out_state->gamepad);  // banjo-nx (2026-10-23)
+      static bool was_pushed = false;
+      const bool pushed = ScriptedStickPushes(out_state->gamepad);
+      if (REXCVAR_GET(input_script_sticks) > 0 || pushed || was_pushed)
+        out_state->packet_number = ++packet;  // the sticks change at every read (and once more on release)
+      was_pushed = pushed;
+    }
+    return result = X_ERROR_SUCCESS, true;
+  }
+  if (user_index >= 1 && user_index <= 3 && !InputScriptOther(user_index).empty()) {  // culdcept-nx: _p2-_p4
+    if (!ScriptOtherConnected(user_index)) return result = X_ERROR_DEVICE_NOT_CONNECTED, true;
+    const uint16_t buttons = ScriptedButtons(InputScriptOther(user_index), true);
+    static uint32_t packets[4] = {1, 1, 1, 1};
+    static uint16_t lasts[4] = {};
+    if (buttons != lasts[user_index]) {
+      lasts[user_index] = buttons;
+      ++packets[user_index];
+    }
+    if (out_state) {
+      std::memset(out_state, 0, sizeof(*out_state));
+      out_state->packet_number = packets[user_index];
+      out_state->gamepad.buttons = buttons;
+      static bool was_pushed[4] = {};
+      const bool pushed = ScriptedStickPushes(out_state->gamepad, InputScriptOther(user_index));
+      if (pushed || was_pushed[user_index]) out_state->packet_number = ++packets[user_index];
+      was_pushed[user_index] = pushed;
+    }
+    return result = X_ERROR_SUCCESS, true;
+  }
+  return false;
+}
+
+[[gnu::cold, gnu::noinline]] bool ScriptedKeystroke(uint32_t user_index, X_INPUT_KEYSTROKE* out_keystroke, X_RESULT& result) {
+  // kanelynch-nx (2026-12-06): input_script_p2 (_p3, _p4) give key events too, for their user (Kane & Lynch's co-op:
+  // "press START on a 2nd controller" reads key events from any controller).
+  const bool scripted_other = user_index >= 1 && user_index <= 3 && !InputScriptOther(user_index).empty();
+  if (((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) || scripted_other) {
+    // input_script: menus read key events; one down / up event per change of the scripted buttons.
+    static uint16_t reported_by_user[4] = {};
+    uint16_t& reported = reported_by_user[scripted_other ? user_index : 0];
+    if (scripted_other && !ScriptOtherConnected(user_index)) return result = X_ERROR_DEVICE_NOT_CONNECTED, true;
+    const uint16_t buttons = scripted_other ? ScriptedButtons(InputScriptOther(user_index)) : ScriptedButtons();
+    const uint16_t changed = uint16_t(buttons ^ reported);
+    if (!changed) return result = X_ERROR_EMPTY, true;
+    static const std::pair<uint16_t, uint16_t> kKeys[] = {
+        {0x1000, 0x5800}, {0x2000, 0x5801}, {0x4000, 0x5802}, {0x8000, 0x5803}, {0x0200, 0x5804},
+        {0x0100, 0x5805}, {0x0001, 0x5810}, {0x0002, 0x5811}, {0x0004, 0x5812}, {0x0008, 0x5813},
+        {0x0010, 0x5814}, {0x0020, 0x5815}, {0x0040, 0x5816}, {0x0080, 0x5817}};  // port 1024: LS, RS
+    for (const auto& [bit, virtual_key] : kKeys) {
+      if (!(changed & bit)) continue;
+      reported = uint16_t(reported ^ bit);
+      if (out_keystroke) {
+        std::memset(out_keystroke, 0, sizeof(*out_keystroke));
+        out_keystroke->virtual_key = virtual_key;
+        out_keystroke->flags = (buttons & bit) ? 0x0001 : 0x0002;  // XINPUT_KEYSTROKE_KEYDOWN / KEYUP
+        out_keystroke->user_index = static_cast<uint8_t>(scripted_other ? user_index : 0);
+      }
+      return result = X_ERROR_SUCCESS, true;
+    }
+    reported = buttons;
+    return result = X_ERROR_EMPTY, true;
+  }
+  return false;
+}
+}  // namespace
+
+X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+                                      X_INPUT_CAPABILITIES* out_caps) {
+  SCOPE_profile_cpu_f("hid");
+  if (Scripted(user_index) && ScriptedCapabilities(user_index, out_caps)) [[unlikely]] {
     return X_ERROR_SUCCESS;
   }
-  if (!out_caps || !assignment_) {
+  if (!out_caps || Nobody(user_index) || !assignment_) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
   std::lock_guard<std::recursive_mutex> devices_lock(devices_mutex_);  // sasrt-nx (2026-11-08): devices_mutex_
   RefreshDevices();
-  std::vector<DeviceId>& ids = UserDeviceScratch();  // blur-nx (2026-11-17, audit #27)
-  assignment_->DevicesForUser(user_index, ids);
+  const std::span<const DeviceId> ids = user_ids_ = assignment_->DevicesForUser(user_index, user_room_);
   if (ids.empty()) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
@@ -730,7 +743,7 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
 // hexic2-nx (2026-11-04; ilomilo-nx 2026-11-25 took it): has this user a controller now? No read of it, so the
 // input-latency probes in GetState stay on the game's reads (xam_guest_signin_on_connect, kernel/xam/xam_user.cpp).
 bool InputSystem::IsUserConnected(uint32_t user_index) {
-  if (user_index >= 1 && user_index <= 3 && !InputScriptOther(user_index).empty()) {
+  if (user_index != 0 && Scripted(user_index) && !InputScriptOther(user_index).empty()) [[unlikely]] {
     return ScriptOtherConnected(user_index);
   }
   if (!assignment_) {
@@ -738,8 +751,7 @@ bool InputSystem::IsUserConnected(uint32_t user_index) {
   }
   std::lock_guard<std::recursive_mutex> devices_lock(devices_mutex_);
   RefreshDevices();
-  std::vector<DeviceId>& ids = UserDeviceScratch();
-  assignment_->DevicesForUser(user_index, ids);
+  const std::span<const DeviceId> ids = user_ids_ = assignment_->DevicesForUser(user_index, user_room_);
   return !ids.empty();
 }
 
@@ -751,79 +763,35 @@ std::function<void(uint32_t, X_INPUT_STATE*)>& StateFilter() {
   static std::function<void(uint32_t, X_INPUT_STATE*)> filter;
   return filter;
 }
+constinit bool g_state_filter_set = false;  // port 1472: asked first, without the static's guard
 }  // namespace
 
 void SetStateFilter(std::function<void(uint32_t user_index, X_INPUT_STATE* state)> filter) {
   StateFilter() = std::move(filter);
+  g_state_filter_set = bool(StateFilter());
 }
 
-X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
-  const X_RESULT result = ReadState(user_index, out_state);
-  if (result == X_ERROR_SUCCESS && out_state && StateFilter())  // port 631
-    StateFilter()(user_index, out_state);
-  return result;
-}
-
-X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
+inline X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
   // banjo-nx (2026-10-19, input latency): the late input delay (first read after a Swap) and the latency probe.
-  rex::latency::BeforeInputRead();
-  rex::latency::NoteInputRead();
-  if (user_index == 0 && !InputScript().empty()) {  // input_script: only the scripted presses
-    const uint16_t buttons = ScriptedButtons(InputScript(), true);
-    static uint32_t packet = 1;
-    static uint16_t last = 0;
-    if (buttons != last) {
-      last = buttons;
-      ++packet;
-    }
-    if (out_state) {
-      std::memset(out_state, 0, sizeof(*out_state));
-      out_state->packet_number = packet;
-      out_state->gamepad.buttons = buttons;
-      ScriptedSticks(out_state->gamepad);  // banjo-nx (2026-10-23)
-      static bool was_pushed = false;
-      const bool pushed = ScriptedStickPushes(out_state->gamepad);
-      if (REXCVAR_GET(input_script_sticks) > 0 || pushed || was_pushed)
-        out_state->packet_number = ++packet;  // the sticks change at every read (and once more on release)
-      was_pushed = pushed;
-    }
-    return X_ERROR_SUCCESS;
+  rex::latency::InputRead();
+  if (X_RESULT scripted; Scripted(user_index) && ScriptedState(user_index, out_state, scripted)) [[unlikely]] {
+    return scripted;
   }
-  if (user_index >= 1 && user_index <= 3 && !InputScriptOther(user_index).empty()) {  // culdcept-nx: _p2-_p4
-    if (!ScriptOtherConnected(user_index)) return X_ERROR_DEVICE_NOT_CONNECTED;
-    const uint16_t buttons = ScriptedButtons(InputScriptOther(user_index), true);
-    static uint32_t packets[4] = {1, 1, 1, 1};
-    static uint16_t lasts[4] = {};
-    if (buttons != lasts[user_index]) {
-      lasts[user_index] = buttons;
-      ++packets[user_index];
-    }
-    if (out_state) {
-      std::memset(out_state, 0, sizeof(*out_state));
-      out_state->packet_number = packets[user_index];
-      out_state->gamepad.buttons = buttons;
-      static bool was_pushed[4] = {};
-      const bool pushed = ScriptedStickPushes(out_state->gamepad, InputScriptOther(user_index));
-      if (pushed || was_pushed[user_index]) out_state->packet_number = ++packets[user_index];
-      was_pushed[user_index] = pushed;
-    }
-    return X_ERROR_SUCCESS;
-  }
-  if (!assignment_) {
+  if (Nobody(user_index) || !assignment_) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
   std::lock_guard<std::recursive_mutex> devices_lock(devices_mutex_);  // sasrt-nx (2026-11-08): devices_mutex_
   RefreshDevices();
-  std::vector<DeviceId>& ids = UserDeviceScratch();  // blur-nx (2026-11-17, audit #27)
-  assignment_->DevicesForUser(user_index, ids);
+  const std::span<const DeviceId> ids = user_ids_ = assignment_->DevicesForUser(user_index, user_room_);
 
+  const DeviceId hand_before = active_devices_.Active(user_index);  // port 1022
   X_INPUT_STATE merged = {};
   bool any = false;
   for (DeviceId id : ids) {
     auto* driver = DriverForDevice(id);
-    if (!driver) {
+    if (!driver || (any && driver->always_idle())) {  // port 1472: nothing to merge (InputDriver::always_idle)
       continue;
     }
     X_INPUT_STATE state = {};
@@ -838,6 +806,13 @@ X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
       MergeInto(merged, state);
     }
   }
+  // Port 1022: another controller in hand while the game's last rumble goes on: it moves over (the one put down stops).
+  if (user_index < last_vibration_.size() && ids.size() > 1 && active_devices_.Active(user_index) != hand_before &&
+      REXCVAR_GET(input_rumble_active_pad_only)) {
+    if (X_INPUT_VIBRATION last = last_vibration_[user_index]; last.left_motor_speed != 0 || last.right_motor_speed != 0) {
+      SetState(user_index, &last);  // (ids may be gone from here on)
+    }
+  }
 
   if (!any) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
@@ -848,6 +823,84 @@ X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
   return X_ERROR_SUCCESS;
 }
 
+X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  const X_RESULT result = ReadState(user_index, out_state);
+  if (g_state_filter_set && result == X_ERROR_SUCCESS && out_state) [[unlikely]]  // port 631
+    StateFilter()(user_index, out_state);
+  return result;
+}
+
+// Port 1570: with input_rumble_shaped the Switch driver's shaper applies the strength (RumbleTuningFromCvars), so SetState does not.
+static bool StrengthInShaper() {
+#if REX_PLATFORM_SWITCH
+  return REXCVAR_GET(input_rumble_shaped);
+#else
+  return false;
+#endif
+}
+
+// Port 1570 (rumble_test_rule.h): from Enumerate, before the call that enumerated asks for its user's devices (user_ids_ is free).
+[[gnu::cold, gnu::noinline]] void InputSystem::ServeRumble(int32_t strength) {
+  if (serving_rumble_ || !assignment_ || devices_.empty()) return;  // (SetState below enumerates again when this took long)
+  serving_rumble_ = true;
+  // The menu takes the buttons of every controller: the one pressed last is the one that changes the strength.
+  for (uint32_t user = 0; rumble_test_.menu_open() && user < kMaxGuestUsers; ++user) {
+    user_ids_ = assignment_->DevicesForUser(user, user_room_);
+    for (DeviceId id : user_ids_) {
+      InputDriver* const driver = DriverForDevice(id);
+      if (driver && !IsNeutral(driver->DeviceInput(id))) menu_pad_ = id, menu_user_ = user;
+    }
+  }
+  const bool gone = menu_pad_ != DeviceId::kInvalid && IndexOf(menu_pad_) == devices_.size();
+  if (gone) menu_pad_ = DeviceId::kInvalid;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  const bool was_running = rumble_test_.Running();
+  const RumbleTest::Step step = rumble_test_.Advance(now, strength, gone ? RumbleTest::kNobody : menu_user_);
+  if (gone) menu_user_ = 0;
+  // Each user's own last values once more, through SetState: it gives them the new strength, or puts the test in their place, or ends it.
+  for (uint32_t user = 0; user < last_vibration_.size(); ++user) {
+    X_INPUT_VIBRATION last = last_vibration_[user];
+    const bool rumbles = last.left_motor_speed != 0 || last.right_motor_speed != 0;
+    if (rumble_test_.On(user) || step.ended == user || (step.strength_changed && rumbles)) SetState(user, &last);
+  }
+  if (step.began != RumbleTest::kNobody) {
+    REXLOG_INFO("input: rumble test for the menu at {} % (player {})", strength, step.began + 1);
+  } else if (was_running && !rumble_test_.Running()) {
+    REXLOG_INFO("input: rumble test over");
+  }
+  serving_rumble_ = false;
+}
+
+[[gnu::cold, gnu::noinline]] X_RESULT InputSystem::BuzzForMenu(uint32_t user_index) {
+  const int32_t strength = RumbleStrength(REXCVAR_GET(input_rumble), REXCVAR_GET(input_rumble_intensity));
+  const int32_t scale = strength > 0 && StrengthInShaper() ? 100 : strength;
+  X_INPUT_VIBRATION still{}, buzz{};
+  buzz.left_motor_speed = ScaleMotor(RumbleTest::kHeavy, scale);
+  buzz.right_motor_speed = ScaleMotor(RumbleTest::kLight, scale);
+  const uint32_t ms = rumble_test_.LeftMs(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch()).count());
+  // Only the controller in the menu's use; none known (the PC's keyboard works the menu): as SetState chooses.
+  const auto mine = [this](DeviceId id) { return std::find(user_ids_.begin(), user_ids_.end(), id) != user_ids_.end(); };
+  const DeviceId hand = mine(menu_pad_) ? menu_pad_ : active_devices_.Active(user_index);
+  const bool hand_known = mine(hand);
+  bool any_pad = false, any_synthetic = false;
+  X_RESULT result = X_ERROR_DEVICE_NOT_CONNECTED;
+  for (DeviceId id : user_ids_) {
+    const size_t i = IndexOf(id);
+    if (i == devices_.size()) continue;
+    if (devices_[i].synthetic) {  // (it has no motors; the game is answered as by SetState)
+      any_synthetic = true;
+      continue;
+    }
+    const X_RESULT sent = !hand_known || id == hand ? device_owners_[i]->TestDeviceVibration(id, &buzz, ms)
+                                                    : device_owners_[i]->SetDeviceVibration(id, &still);
+    if (!any_pad || result != X_ERROR_SUCCESS) result = sent;
+    any_pad = true;
+  }
+  return !any_pad && any_synthetic ? X_ERROR_SUCCESS : result;
+}
+
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
   SCOPE_profile_cpu_f("hid");
   if (!assignment_) {
@@ -856,10 +909,9 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
 
   std::lock_guard<std::recursive_mutex> devices_lock(devices_mutex_);  // sasrt-nx (2026-11-08): devices_mutex_
   RefreshDevices();
-  std::vector<DeviceId>& ids = UserDeviceScratch();  // blur-nx (2026-11-17, audit #27)
-  assignment_->DevicesForUser(user_index, ids);
+  const std::span<const DeviceId> ids = user_ids_ = assignment_->DevicesForUser(user_index, user_room_);
 
-  // Every pad on this user belongs to the same player, so all of them buzz.
+  // Every pad on this user belongs to the same player: the one in hand buzzes (port 1022; all of them before).
   // Only pads decide the result: synthetic devices accept any vibration and
   // would otherwise report success for a pad that never rumbled.
   bool any_pad = false;
@@ -872,14 +924,35 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
   if (!REXCVAR_GET(input_rumble) || !REXCVAR_GET(input_vibracion)) {  // nfsmw-nx: both must be on
     vibration = &no_rumble;
   }
+  // Port 1022: the game's own values kept for a change of hands; the strength; which controller is in hand.
+  if (vibration && user_index < last_vibration_.size()) last_vibration_[user_index] = *vibration;
+  if (rumble_test_.On(user_index)) [[unlikely]] return BuzzForMenu(user_index);  // port 1570: the game's value waits until it is over
+  X_INPUT_VIBRATION scaled{};
+  if (const int32_t percent = REXCVAR_GET(input_rumble_intensity); vibration && percent < 100 && !StrengthInShaper()) {
+    scaled.left_motor_speed = ScaleMotor(vibration->left_motor_speed, percent);
+    scaled.right_motor_speed = ScaleMotor(vibration->right_motor_speed, percent);
+    vibration = &scaled;
+  }
+  const bool active_only = REXCVAR_GET(input_rumble_active_pad_only);
+  const DeviceId hand = active_devices_.Active(user_index);
+  size_t real_pads = 0;
+  bool hand_known = false;
   for (DeviceId id : ids) {
-    auto* driver = DriverForDevice(id);
-    const DeviceInfo* info = DeviceInfoFor(id);
-    if (!driver || !info) {
+    const size_t i = IndexOf(id);
+    if (i == devices_.size() || devices_[i].synthetic) continue;
+    ++real_pads;
+    hand_known |= id == hand;
+  }
+  for (DeviceId id : ids) {
+    const size_t i = IndexOf(id);
+    if (i == devices_.size()) {
       continue;
     }
-    X_RESULT result = driver->SetDeviceVibration(id, vibration);
-    if (info->synthetic) {
+    InputDriver* const driver = device_owners_[i];
+    const bool synthetic = devices_[i].synthetic;
+    const bool rumbles = synthetic || PadRumbles(active_only, real_pads, hand_known, id == hand);
+    X_RESULT result = driver->SetDeviceVibration(id, rumbles ? vibration : &no_rumble);
+    if (synthetic) {
       any_synthetic = true;
       continue;
     }
@@ -899,43 +972,17 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
 X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
   SCOPE_profile_cpu_f("hid");
-  // kanelynch-nx (2026-12-06): input_script_p2 (_p3, _p4) give key events too, for their user (Kane & Lynch's co-op:
-  // "press START on a 2nd controller" reads key events from any controller).
-  const bool scripted_other = user_index >= 1 && user_index <= 3 && !InputScriptOther(user_index).empty();
-  if (((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) || scripted_other) {
-    // input_script: menus read key events; one down / up event per change of the scripted buttons.
-    static uint16_t reported_by_user[4] = {};
-    uint16_t& reported = reported_by_user[scripted_other ? user_index : 0];
-    if (scripted_other && !ScriptOtherConnected(user_index)) return X_ERROR_DEVICE_NOT_CONNECTED;
-    const uint16_t buttons = scripted_other ? ScriptedButtons(InputScriptOther(user_index)) : ScriptedButtons();
-    const uint16_t changed = uint16_t(buttons ^ reported);
-    if (!changed) return X_ERROR_EMPTY;
-    static const std::pair<uint16_t, uint16_t> kKeys[] = {
-        {0x1000, 0x5800}, {0x2000, 0x5801}, {0x4000, 0x5802}, {0x8000, 0x5803}, {0x0200, 0x5804},
-        {0x0100, 0x5805}, {0x0001, 0x5810}, {0x0002, 0x5811}, {0x0004, 0x5812}, {0x0008, 0x5813},
-        {0x0010, 0x5814}, {0x0020, 0x5815}};
-    for (const auto& [bit, virtual_key] : kKeys) {
-      if (!(changed & bit)) continue;
-      reported = uint16_t(reported ^ bit);
-      if (out_keystroke) {
-        std::memset(out_keystroke, 0, sizeof(*out_keystroke));
-        out_keystroke->virtual_key = virtual_key;
-        out_keystroke->flags = (buttons & bit) ? 0x0001 : 0x0002;  // XINPUT_KEYSTROKE_KEYDOWN / KEYUP
-        out_keystroke->user_index = static_cast<uint8_t>(scripted_other ? user_index : 0);
-      }
-      return X_ERROR_SUCCESS;
-    }
-    reported = buttons;
-    return X_ERROR_EMPTY;
+  if (X_RESULT scripted; Scripted(user_index == 0xFF ? 0 : user_index) &&
+                         ScriptedKeystroke(user_index, out_keystroke, scripted)) [[unlikely]] {
+    return scripted;
   }
-  if (!assignment_) {
+  if (Nobody(user_index) || !assignment_) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
   std::lock_guard<std::recursive_mutex> devices_lock(devices_mutex_);  // sasrt-nx (2026-11-08): devices_mutex_
   RefreshDevices();
-  std::vector<DeviceId>& ids = UserDeviceScratch();  // blur-nx (2026-11-17, audit #27)
-  assignment_->DevicesForUser(user_index, ids);
+  const std::span<const DeviceId> ids = user_ids_ = assignment_->DevicesForUser(user_index, user_room_);
 
   bool any_connected = false;
   for (DeviceId id : ids) {
@@ -999,8 +1046,18 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
   if (single_player) {
     REXLOG_INFO("[input] input_single_player: every controller is player 1 (guest user 0); users 1-3 report none");
   }
+  // Port 1025 (nfsmw-nx): split per controller while the app says so (SetLocalMultiplayerQuery); the assignment is the input
+  // system's own, so the pointer outlives it.
+  InputSystem* const system = input.get();
   input->SetDeviceAssignment(MakeDeviceAssignment(
-      single_player, [system = input.get()] { return system->ActiveDevice(0); }));
+      single_player, [system] { return system->DeviceInHand(0); },
+      [](bool split, uint32_t first) {
+        if (split) {
+          REXLOG_INFO("[input] local multiplayer: one player per controller; controller {} is player 1", first + 1);
+        } else {
+          REXLOG_INFO("[input] single player again: every controller is player 1");
+        }
+      }));
   return input;
 }
 

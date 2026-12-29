@@ -130,10 +130,10 @@ extern "C" void RexCardWindowStore(unsigned ea) noexcept;
   if (page >= 0x7F000u) {
 #endif
     u8* const card = (u8*)(base + page);
-    if (__builtin_expect(*(volatile const u8*)card != 0, 0)) {
+    if (__builtin_expect_with_probability(*(volatile const u8*)card != 0, 0, 0.999)) {
 #if defined(__SWITCH__)
 #if defined(REX_QUIET_CARDS)  // game-code idea 245: RexQuietCardMark (sdk/src/core/quiet_calls_switch.cpp)
-      __asm__ volatile("adr x17, 1f\n\tb RexQuietCardMark_%w0\n1:" : : "r"(ea), "m"(*(const unsigned char(*)[])base) : "x16", "x17");
+      __asm__ volatile("bl RexCardMarkBl_%w0" : : "r"(ea), "m"(*(const unsigned char(*)[])base) : "x16", "x30");  // x16: a far branch's veneer (port 1541)
 #else
       *(volatile u8*)card = 0;
       __asm__ volatile("dmb ishst\n\tstrb wzr, [%0, %1]" : : "r"(rex_card_groups), "r"((uintptr_t)(ea >> 18)));
@@ -146,11 +146,62 @@ extern "C" void RexCardWindowStore(unsigned ea) noexcept;
 }
 #define REX_CARD_RUN_DECL [[maybe_unused]] u32 rex_card_run = REX_CARD_NO_RUN;
 #define REX_CARD(ea) rex_card_direct_(base, (u32)(ea))
+#if defined(REX_CARD_ASM1)  // Batch 9, idea 842 (generated/renut_pch.h, codegen_batch9.py's i842i): a card's look as one asm statement, the rare mark behind the
+#undef REX_CARD             // function's end. The same look and the same mark; without that rule's macro (RENUT_CODEGEN_BATCH9_OFF=i842i) the lines above.
+#define REX_CARD(ea) ({ REX_CARD_ASM1(ea); (void)0; })
+#endif
 #define REX_CARD_FLUSH() ((void)0)
-#if defined(REX_CARD_BIT_TEST)  // game-code idea 247: a compare-and-swap's card by the same short test (it had both ranges' tests)
-#define REX_GUEST_CAS_C(ea, p, e, d) (rex_card_direct_(base, (u32)(ea)), REX_GUEST_CAS(p, e, d))
+// Port 1291, idea 3504 (2026-12-27): an interlocked add and its card: one branch for both seldom ways, the card looked at behind the
+// store as every plain store does it (port 1286). REX_INTERLOCKED_CARD_APART: the two questions one after the other.
+// The acquire forms say "memory" (port 1036): the compiler, too, must not lift an access that stands behind the loop.
+#if defined(REX_INTERLOCKED) && defined(__SWITCH__) && defined(REX_CARD_STRAIGHT) && defined(REX_QUIET_CARDS) && !defined(REX_INTERLOCKED_SUM_AGAIN) && !defined(REX_INTERLOCKED_CARD_APART)
+#define REX_ILC_MEMORY_ , "memory"
+#define REX_ILC_ASM_(LOAD, OP, ...)                                                                                     \
+  __asm__ __volatile__("prfm pstl1keep, %4\n1:\t" LOAD " %w0, %4\n\trev %w0, %w0\n\t" OP " %x1, %x0, %x5\n\trev %w2, %w1\n\t" \
+                       "stxr %w3, %w2, %4\n\tlsr %w2, %w6, #12\n\tldrb %w2, [%x7, %x2]\n\torr %w3, %w3, %w2, lsl #1\n\tcbnz %w3, 8f\n9:\n" \
+                       ".subsection 1\n8:\ttbz %w3, #0, 6f\n\tb 1b\n6:\tbl RexCardMarkBl_%w6\n\tb 9b\n\t.previous"                                            \
+                       : "=&r"(out.before), "=&r"(out.sum), "=&r"(stored), "=&r"(failed), "+Q"(*p)                       \
+                       : "rI"(k), "r"(ea), "r"(base), "m"(*(const unsigned char(*)[])base) : "x16", "x30" __VA_ARGS__)
+template <bool kAcquire, bool kSub>
+[[gnu::always_inline]] inline rex::ppc::InterlockedPair RexInterlockedAddCard(uint8_t* base, uint32_t ea, uint32_t* p, uint64_t k) {
+  rex::ppc::InterlockedPair out;
+  uint32_t stored, failed;
+  if constexpr (kAcquire && kSub) REX_ILC_ASM_("ldaxr", "sub", REX_ILC_MEMORY_);
+  else if constexpr (kAcquire) REX_ILC_ASM_("ldaxr", "add", REX_ILC_MEMORY_);
+  else if constexpr (kSub) REX_ILC_ASM_("ldxr", "sub");
+  else REX_ILC_ASM_("ldxr", "add");
+  return out;
+}
+#undef REX_ILC_ASM_
+#undef REX_ILC_MEMORY_
+#undef REX_INTERLOCKED_ADD
+#define REX_INTERLOCKED_ADD(T, S, RES, EA, K, CARD)                                                                     \
+  do {                                                                                                                  \
+    const uint32_t rex_il_ea_ = (EA);                                                                                   \
+    const int64_t rex_il_k_ = (int64_t)(K);                                                                             \
+    uint32_t* const rex_il_p_ = reinterpret_cast<uint32_t*>(REX_RAW_ADDR(rex_il_ea_));                                  \
+    const rex::ppc::InterlockedPair rex_il_o_ =                                                                         \
+        __builtin_constant_p(rex_il_k_) && rex_il_k_ < 0                                                                \
+            ? RexInterlockedAddCard<REX_INTERLOCKED_ACQUIRE_, true>(base, rex_il_ea_, rex_il_p_, (uint64_t)-rex_il_k_)  \
+            : RexInterlockedAddCard<REX_INTERLOCKED_ACQUIRE_, false>(base, rex_il_ea_, rex_il_p_, (uint64_t)rex_il_k_); \
+    (RES).u32 = __builtin_bswap32((uint32_t)rex_il_o_.before);                                                          \
+    (T).u64 = rex_il_o_.before;                                                                                         \
+    (S).u64 = rex_il_o_.sum;                                                                                            \
+    (void)(RES);                                                                                                        \
+  } while (0)
+#endif
+// Port 1286 (2026-12-27): a store first, then its page's card (tools/card_order.py says why). RENUT_CARD_BEFORE_CAS: the old order.
+#ifndef REX_CAS_AND_CARD
+#if defined(RENUT_CARD_BEFORE_CAS)
+#define REX_CAS_AND_CARD(card, cas) ((card), (cas))
 #else
-#define REX_GUEST_CAS_C(ea, p, e, d) (rex_card_mark_(base, ((u32)(ea)) >> 12), REX_GUEST_CAS(p, e, d))
+#define REX_CAS_AND_CARD(card, cas) ({ const bool rex_cas_ok_ = (cas); (void)(card); rex_cas_ok_; })
+#endif
+#endif
+#if defined(REX_CARD_BIT_TEST)  // game-code idea 247: a compare-and-swap's card by the same short test (it had both ranges' tests)
+#define REX_GUEST_CAS_C(ea, p, e, d) REX_CAS_AND_CARD(rex_card_direct_(base, (u32)(ea)), REX_GUEST_CAS(p, e, d))
+#else
+#define REX_GUEST_CAS_C(ea, p, e, d) REX_CAS_AND_CARD(rex_card_mark_(base, ((u32)(ea)) >> 12), REX_GUEST_CAS(p, e, d))
 #endif
 #else
 #define REX_CARD_RUN_DECL [[maybe_unused]] u32 rex_card_run = REX_CARD_NO_RUN;
@@ -212,4 +263,16 @@ extern "C" void RexCardWindowStore(unsigned ea) noexcept;
 #define REX_GUEST_CAS_C(ea, p, e, d) \
   (REX_CARD_FLUSH(), (void)(*(u8*)(base + (((u32)(ea)) >> 12)) = 0), REX_GUEST_CAS(p, e, d))
 #endif
+#endif
+// Batch 10, idea 5477 (2026-12-27; tools/card_pairs.py): the cards of two bytes of one pointer, or of a store group's first and last byte (n < 4096 behind it: the same page or the next), which lie side by side: one halfword is looked at.
+// Is either set (the next page's may be, though both bytes lie in front of it), the two looks are made one after the other, as they stood.
+#if defined(REX_CARD_ASM1)
+#define REX_CARD_PAIR(ea, n) __asm__ __volatile__(".subsection 1\n8:\tlsr w16, %w0, #12\n\tldrb w16, [%x1, x16]\n\tcbz w16, 7f\n\tadr x17, 7f\n\tb RexQuietCardMark_%w0\n" \
+  "7:\tadd %x0, %x0, %2\n\tlsr w16, %w0, #12\n\tldrb w16, [%x1, x16]\n\tcbz w16, 6f\n\tadr x17, 6f\n\tb RexQuietCardMark_%w0\n6:\tsub %x0, %x0, %2\n\tb 9f\n\t.previous\n" \
+  "\tlsr w16, %w0, #12\n\tldrh w16, [%x1, x16]\n\tcbnz w16, 8b\n9:" : : "r"((u32)(ea)), "r"(base), "I"(n), "m"(*(const unsigned char(*)[])base) : "x16", "x17")
+#elif defined(REX_CARD_STRAIGHT) && defined(__SWITCH__) && defined(__aarch64__)
+typedef uint16_t __attribute__((aligned(1), may_alias)) rex_card_two_;
+#define REX_CARD_PAIR(ea, n) do { const u32 rex_cp_ = (u32)(ea); if (__builtin_expect_with_probability(*(volatile const rex_card_two_*)(base + (uint64_t(rex_cp_) >> 12)) != 0, 0, 0.999)) { REX_CARD(rex_cp_); REX_CARD(rex_cp_ + (n)); } } while (0)
+#else
+#define REX_CARD_PAIR(ea, n) do { REX_CARD(ea); REX_CARD((u32)(ea) + (n)); } while (0)
 #endif

@@ -1,0 +1,100 @@
+// Port 2060 (CMAA2): the shapes among the edges, for cmaa2_shapes_ps and for the compute passes (port 2065).
+const uint CELL = 0x0F0F0F0Fu;
+const int MOST = 23;  // blocks an arm is followed through: 86 pixels (Intel's c_maxLineLength) from a block's last pixel on
+// 4 x 4 bits to four rows, a byte each
+uint rows(uint x) { x = (x | x << 8) & 0x00FF00FFu; return (x | x << 4) & CELL; }
+// (four rows of eight from row n on, of the eight in a and b)
+#define FROM(a, b, n) (a >> (8 * (n)) | b << (32 - 8 * (n)))
+// how many of the edges go on from p; 'way' is 1 to the right or down, -1 to the left or up; 'down': the edges between columns, along a column
+int run(ivec2 p, int way, bool down, int most_steps)
+{
+    int far = 0;
+    for (int n = 0; n < most_steps; n++)
+    {
+        uint word = texelFetch(t_edges, (p >> 2) + 1, 0).x, four;
+        int at;
+        if (down) { four = ((word >> uint(p.x & 3)) & 0x1111u) * 0x1248u >> 12 & 15u; at = p.y & 3; }
+        else { four = word >> uint(16 + (p.y & 3) * 4) & 15u; at = p.x & 3; }
+        int here, all;
+        if (way > 0) { here = findLSB(~(four >> uint(at))); all = 4 - at; }
+        else { here = 31 - findMSB(~(four << uint(31 - at))); all = at + 1; }
+        far += here;
+        if (here != all)
+            break;
+        if (down) p.y += way * all; else p.x += way * all;
+    }
+    return far;
+}
+// eight rows of eight pixels, the edges at their right (v) and below them (h); the cell is rows and columns 2 to 5
+void window(uvec4 g, out uint vt, out uint vb, out uint ht, out uint hb)
+{
+    vt = rows(g.w & 0xFFFFu) | rows(g.z & 0xFFFFu) << 4; vb = rows(g.x & 0xFFFFu) | rows(g.y & 0xFFFFu) << 4;
+    ht = rows(g.w >> 16) | rows(g.z >> 16) << 4; hb = rows(g.x >> 16) | rows(g.y >> 16) << 4;
+}
+// the cell's pixels with a corner of edges (Intel's candidates), and those at the middle of a Z: lying (its left arm above, its right below; and the other
+// way round) and standing
+uint corners_of(uint vt, uint vb, uint ht, uint hb, out uint z)
+{
+    uint v0 = FROM(vt, vb, 2), v1 = FROM(vt, vb, 1), h0 = FROM(ht, hb, 2), h1 = FROM(ht, hb, 1);  // the cell's own rows, and those above
+    uint corners = (v0 | v0 << 1) & (h0 | h1) & CELL << 2;
+    z = ((v0 & h0 & h1 >> 1) | (v0 & h1 & h0 >> 1) | (h1 & v0 & v1 << 1) | (h1 & v0 << 1 & v1)) & corners;
+    return corners;
+}
+// the Z whose middle is the cell's pixel k: followed, and noted if it is long enough
+void follow(ivec2 cell, int k, uint vt, uint vb, uint ht, uint hb)
+{
+    uint v0 = FROM(vt, vb, 2), h0 = FROM(ht, hb, 2), h1 = FROM(ht, hb, 1);
+    int row = k >> 3, col = k & 7;  // (of the pixel, less 2: the row; as it is: the column)
+    // what Intel's score asks: the four pixels in line, from the one before to two past it, four bits a kind
+    uint across = (h0 >> uint(k - 1) & 15u) | (h1 >> uint(k - 1) & 15u) << 4 | (v0 >> uint(k - 1) & 7u) << 8;
+    // the rows from two above to one below
+    uint v = row == 0 ? vt : FROM(vt, vb, row), h = row == 0 ? ht : FROM(ht, hb, row);
+    v >>= uint(col - 1); h >>= uint(col);
+    float best = 0.0;
+    bool lying = true, turned = false;
+    // the Z's own edges, those that speak for it, those against it, and those a little against it
+#define SCORE(w, own, plus, minus, less) ((w & own) == own ? 2.0 + float(bitCount(w & plus)) - float(bitCount(w & minus)) - 0.7 * float(bitCount(w & less)) : 0.0)
+    float turned_score = SCORE(across, 0x242u, 0x081u, 0x024u, 0x518u), plain_score = SCORE(across, 0x224u, 0x018u, 0x042u, 0x581u);
+    best = max(turned_score, plain_score);
+    turned = best > 0.0 && turned_score > plain_score;
+    // standing: v has the pixel's own column at bit 1 of a byte, the one to its left at bit 0; h the pixel's at bit 0; rows: 0 two above, 2 its own, 3 below
+    uint w = (v & 0x03030303u) | (h & 0x01010101u) << 2;
+    turned_score = SCORE(w, 0x00020500u, 0x02000001u, 0x00010200u, 0x01040006u);
+    plain_score = SCORE(w, 0x00010600u, 0x01000002u, 0x00020100u, 0x02040005u);
+    float standing = max(turned_score, plain_score);
+    if (standing > best)
+    {
+        best = standing;
+        lying = false;
+        turned = turned_score > plain_score;
+    }
+    if (best <= 0.0)
+        return;
+    int doubt = int(clamp(4.0 - best, 0.0, 3.0));
+    ivec2 at = cell + ivec2(col - 2, row);
+    // the two arms: lying, the edges above to the left and those below to the right; turned, the other way round
+    int left, right;
+    if (lying)
+    {
+        left = run(at - ivec2(0, turned ? 0 : 1), -1, false, MOST);
+        right = run(at + ivec2(1, turned ? -1 : 0), 1, false, MOST);
+    }
+    else
+    {
+        left = run(at - ivec2(turned ? 0 : 1, 0), 1, true, MOST);
+        right = run(at + ivec2(turned ? -1 : 0, -1), -1, true, MOST);
+    }
+    // Intel's search takes a step on both sides a turn and ends once the longer is a quarter ahead of the shorter
+    int least = min(left, right), limit = min(86, max(least + 1, (5 * least + 2) >> 2));
+    left = min(left, limit) - doubt;
+    right = min(right, limit) - doubt;
+    if (left + right < 5)
+        return;
+    uint n = atomicAdd(head[4], CMAA2_CORNERS) / CMAA2_CORNERS;
+    if (n < most.y)
+    {
+        n = n * 2u + most.z;
+        found[n] = uint(at.x) | uint(at.y) << 16;
+        found[n + 1u] = uint(left) | uint(right) << 8 | uint(doubt) << 16 | (lying ? 1u << 18 : 0u) | (turned ? 1u << 19 : 0u);
+    }
+}

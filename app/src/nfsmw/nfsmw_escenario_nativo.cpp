@@ -832,7 +832,7 @@ std::string Hex(const uint8_t* bytes, uint32_t n) {
                que, mala ? " en " : "", mala ? fmt::format("{} +{}", mala->nombre, byte) : std::string(),
                kNombresCamino[s.camino], mala ? Hex(mala->nativa + byte, n) : std::string("-"),
                mala ? Hex(Puntero(base, mala->direccion) + byte, n) : std::string("-"), r3n, ctx.r3.u64, f1n,
-               ctx.f1.u64, r12n, ctx.r12.u64, lrn, ctx.lr, csrn, ctx.fpscr.csr, entrada.r3.u32, entrada.r4.u32,
+               ctx.f1.u64, r12n, ctx.r12.u64, lrn, uint64_t(ctx.lr), csrn, ctx.fpscr.csr, entrada.r3.u32, entrada.r4.u32,
                entrada.r5.u32, entrada.r6.u64, entrada.r1.u32);
 }
 

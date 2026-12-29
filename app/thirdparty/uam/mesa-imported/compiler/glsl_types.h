@@ -934,9 +934,31 @@ public:
       return (bool) interface_row_major;
    }
 
-   ~glsl_type();
-
 private:
+
+   // Renut patch 33 (port 1495): the built-in types are constant data: no code at the program's start makes them (150 types,
+   // two blocks of the heap each) and none at its end. So the class has no destructor; what the other types hold is freed
+   // where they go (hash_free_type_function, FreeAtEnd).
+   struct builtin {};
+   constexpr glsl_type(builtin, GLenum gl_type, glsl_base_type base_type, unsigned vector_elements, unsigned matrix_columns,
+                       const char *name) :
+      gl_type(gl_type), base_type(base_type), sampled_type(GLSL_TYPE_VOID), sampler_dimensionality(0), sampler_shadow(0),
+      sampler_array(0), interface_packing(0), interface_row_major(0), vector_elements(vector_elements),
+      matrix_columns(matrix_columns), length(0), name(name), explicit_stride(0), fields(), mem_ctx(nullptr)
+   {
+   }
+   constexpr glsl_type(builtin, GLenum gl_type, glsl_base_type base_type, enum glsl_sampler_dim dim, bool shadow, bool array,
+                       glsl_base_type type, const char *name) :
+      gl_type(gl_type), base_type(base_type), sampled_type(type), sampler_dimensionality(dim), sampler_shadow(shadow),
+      sampler_array(array), interface_packing(0), interface_row_major(0), vector_elements(1), matrix_columns(1), length(0),
+      name(name), explicit_stride(0), fields(), mem_ctx(nullptr)
+   {
+   }
+   struct FreeAtEnd {
+      const glsl_type &type;
+      ~FreeAtEnd();
+   };
+   friend void glsl_type_free(struct glsl_type *type);
 
    static mtx_t hash_mutex;
 

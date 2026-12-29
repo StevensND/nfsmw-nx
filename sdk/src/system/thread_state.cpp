@@ -12,6 +12,7 @@
 #include <cstdlib>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/kernel.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
@@ -20,6 +21,12 @@
 #if REX_PLATFORM_SWITCH
 #include <switch.h>
 #endif
+
+// Port 1258 (tekken6-nx).
+REXCVAR_DEFINE_BOOL(kernel_initial_r2, true, "Kernel",
+                    "A guest thread starts with r2 = 0x20000000, the console's reserved register, as in Xenia; the compiler never "
+                    "uses it, a title's own start-up code may look at it. false: 0, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::runtime {
 
@@ -37,6 +44,7 @@ ThreadState::ThreadState(uint32_t thread_id, uint32_t stack_base, uint32_t pcr_a
 
   // Set initial registers
   context_->r1.u64 = stack_base;    // Stack pointer
+  if (REXCVAR_GET(kernel_initial_r2)) context_->r2.u64 = 0x20000000;  // port 1258
   context_->r13.u64 = pcr_address;  // PCR address
 
   // Note(tomc): the rexglue abi passes memory base via 'base' parameter to each function call,
@@ -51,6 +59,13 @@ ThreadState::~ThreadState() {
 
 void ThreadState::Bind(ThreadState* thread_state) {
   thread_state_ = thread_state;
+}
+
+ThreadState* ThreadState::Exchange(ThreadState* thread_state) {
+  ThreadState*& bound = thread_state_;
+  ThreadState* const before = bound;
+  bound = thread_state;
+  return before;
 }
 
 ThreadState* ThreadState::Get() {

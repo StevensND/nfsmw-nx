@@ -2,6 +2,8 @@
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/device_path_rule.h>  // port 2072
+#include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/xenos.h>
@@ -541,8 +543,7 @@ std::vector<std::string> splitPackList(const std::string& list)
 
 std::filesystem::path resolvePackPath(const std::string& entry)
 {
-	const std::filesystem::path path(entry);
-	return path.is_absolute() ? path : textureFolder(entry.c_str());
+	return rex::filesystem::PathFrom(rex::filesystem::GetExecutableFolder() / "textures", entry);
 }
 
 // Rebuilds the merged replacement table. Must be called with g_mutex held.
@@ -573,15 +574,16 @@ void scanReplacements(const std::string& packList)
 
 		size_t loaded = 0;
 		size_t overridden = 0;
-		for (const auto& file : std::filesystem::directory_iterator(dir, ec)) {
-			if (ec) break;
-			if (!file.is_regular_file()) continue;
+		// Port 2071 (tf2rotf-nx): a pack that cannot be read to its end gives what was read, instead of ending the game.
+		const bool whole = rex::filesystem::WalkFolder(dir, ec, [&](const std::filesystem::directory_entry& file) {
+			std::error_code ask;
+			if (!file.is_regular_file(ask)) return true;
 
 			const std::filesystem::path& path = file.path();
 			std::string ext = path.extension().string();
 			std::transform(ext.begin(), ext.end(), ext.begin(),
 				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			if (ext != ".dds") continue;
+			if (ext != ".dds") return true;
 
 			// The stem is the content hash the dumper named the original with.
 			const std::string stem = path.stem().string();
@@ -590,10 +592,14 @@ void scanReplacements(const std::string& packList)
 			if (stem.size() != 16 || end != stem.c_str() + stem.size()) {
 				RNUT_WARN("texture replace: skipping {}/{} (name is not a 16-digit texture hash)",
 					pack, path.filename().string());
-				continue;
+				return true;
 			}
 			if (!g_replacements.insert_or_assign(hash, path).second) ++overridden;
 			++loaded;
+			return true;
+		});
+		if (!whole) {
+			RNUT_WARN("texture replace: pack '{}' could not be read to the end ({})", pack, ec.message());
 		}
 
 		if (overridden) {

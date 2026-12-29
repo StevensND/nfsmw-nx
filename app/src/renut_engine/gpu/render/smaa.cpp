@@ -1,4 +1,4 @@
-// banjo-nx (2026-10-21, banjo_renut_smaa, the user's request): SMAA 1x on the frame's final composite.
+// banjo-nx (2026-10-21, banjo_renut_smaa, 's request): SMAA 1x on the frame's final composite.
 //
 // N&B draws its 3D image, then depth of field and bloom, then one full-screen composite into a 1280x720 8-bit target
 // (pixel shader 981A6A58F2ABFA42 in gameplay), then the HUD over it (minimap, icons, text: alpha-blended draws), and
@@ -26,6 +26,8 @@
 #include "renut_engine/gpu/render/smaa.h"
 #include "renut_engine/gpu/render/composite_rule.h"  // port 821
 #include "renut_engine/gpu/render/composite_after_rule.h"  // the user (2026-12-18, Katamari)
+#include "renut_engine/gpu/render/ui_scale.h"  // port 2081: UiScaleWillRunLocked
+#include "renut_engine/gpu/render/fsr3.h"  // port 2081: Fsr3Chosen
 
 #include <bit>
 #include <chrono>
@@ -47,11 +49,13 @@
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/log.h"
-#include "renut_engine/gpu/render/bound_textures.h"  // pgr4-nx (2026-12-11)
+#include "renut_engine/gpu/render/bound_textures.h"
+#include "renut_engine/gpu/render/compare_tga.h"  // pgr4-nx (2026-12-11)
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/packed_bytes.h"
 
-#include "../thirdparty/smaa/AreaTex.h"
+#include "../thirdparty/smaa/AreaTexPacked.h"  // port 1920: AreaTex.h's bytes (160 x 560, two a texel) as a zstd frame
 #include "../thirdparty/smaa/SearchTex.h"
 
 #include "host_shaders/smaa_blend_ps.spirv.h"
@@ -100,7 +104,7 @@ REXCVAR_DEFINE_BOOL(pgr3_gpu_smaa_quad_rows, true, "PGR3/GPU",
                     "own 2x2 quad from the fine derivative too. The same edges, copy and mask; banjo_renut_diag_smaa_compare_s "
                     "checks it")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// pgr4-nx (2026-12-05, the user's 24 h render-thread task; renut_smaa_target_framebuffers, A/B 254): the blend pass's
+// pgr4-nx (2026-12-05, 's 24 h render-thread task; renut_smaa_target_framebuffers, A/B 254): the blend pass's
 // framebuffer (the target with the mask) kept for the last four target surfaces, not the last one. PGR4 resolves its
 // frames into two surfaces in turn, so the one framebuffer was made again every frame and the old one destroyed; a
 // plume object destroyed on the render thread while the command stage still holds commands makes it drain the stage
@@ -259,7 +263,7 @@ bool MakeShaders(VideoState &s) {
     m.edge_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(smaa_edge_quad_verify_ps), "smaa_edge_quad_verify_ps");
   // Port 794: the rows' step is a dFdy, which deko3d gets right only with uam patch 17 (renut_deko3d_uam_dfdy_exact; on other back
   // ends the second word is never read).
-  else if (quad && REXCVAR_GET(pgr3_gpu_smaa_quad_rows) && ::banjo::renut_gpu::Deko3DUamFlags2() == 0)
+  else if (quad && REXCVAR_GET(pgr3_gpu_smaa_quad_rows) && !(::banjo::renut_gpu::Deko3DUamFlags2() & 1u))  // (port 1203: bit 1 alone)
     m.edge_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(smaa_edge_quad_rows_ps), "smaa_edge_quad_rows_ps");
   if (!verify && quad && !m.edge_ps)
     m.edge_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(smaa_edge_quad_ps), "smaa_edge_quad_ps");
@@ -332,8 +336,17 @@ std::unique_ptr<plume::RenderFramebuffer> MakeFramebuffer(VideoState &s, std::in
   return s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, count, depth));
 }
 
+constexpr uint32_t kAreaWidth = 160, kAreaHeight = 560;  // (AreaTex.h's)
+static_assert(areaTexPacked_size == kAreaWidth * kAreaHeight * 2);
 // SMAA's area (160 x 560, R8G8) and search (64 x 16, R8) textures, once. Rows padded to 256 bytes (D3D12's pitch).
-bool UploadLookups(VideoState &s) {
+[[gnu::cold]] bool UploadLookups(VideoState &s) {
+  const char *why = "";
+  const std::vector<uint8_t> area = UnpackBytes(areaTexPacked, sizeof(areaTexPacked), areaTexPacked_size, nullptr, &why);  // port 1920
+  if (area.empty()) {
+    RGPU_ERROR("[smaa] the area texture does not unpack ({}): SMAA stays off", why);
+    g_smaa.failed = true;
+    return false;
+  }
   plume::RenderCommandList *cmd = s.command_list;
   struct Lookup {
     PassTexture &t;
@@ -342,7 +355,7 @@ bool UploadLookups(VideoState &s) {
     plume::RenderFormat format;
   };
   const Lookup lookups[] = {
-      {g_smaa.area, areaTexBytes, AREATEX_WIDTH, AREATEX_HEIGHT, 2, plume::RenderFormat::R8G8_UNORM},
+      {g_smaa.area, area.data(), kAreaWidth, kAreaHeight, 2, plume::RenderFormat::R8G8_UNORM},
       {g_smaa.search, searchTexBytes, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, 1, plume::RenderFormat::R8_UNORM},
   };
   cmd->setFramebuffer(nullptr);
@@ -382,7 +395,7 @@ bool Prepare(VideoState &s, HostSurface *surface, uint32_t width, uint32_t heigh
   if (!m.vs && !MakeShaders(s))
     return Fail("its shaders or pipelines");
   if (!m.area.texture &&
-      (!MakeLookup(s, m.area, AREATEX_WIDTH, AREATEX_HEIGHT, plume::RenderFormat::R8G8_UNORM, "renut SMAA area") ||
+      (!MakeLookup(s, m.area, kAreaWidth, kAreaHeight, plume::RenderFormat::R8G8_UNORM, "renut SMAA area") ||
        !MakeLookup(s, m.search, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, plume::RenderFormat::R8_UNORM, "renut SMAA search")))
     return Fail("the lookup textures");
   if (!m.lookup_uploaded) {
@@ -495,11 +508,14 @@ bool Prepare(VideoState &s, HostSurface *surface, uint32_t width, uint32_t heigh
 // pgr4-nx (2026-12-11): 'bound', how many of the push's textures the pass reads (render/bound_textures.h: the deko3d
 // forms read them bound): the edges 1 (the source), the weights 3 (edges, area, search), the blend 2 (source, weights).
 void Draw(plume::RenderCommandList *cmd, plume::RenderFramebuffer *framebuffer, plume::RenderPipeline *pipeline,
-          const UtilityPush &push, uint32_t bound, uint32_t width, uint32_t height, float depth = -1.0f) {
+          const UtilityPush &push, uint32_t bound, uint32_t width, uint32_t height, float depth = -1.0f,
+          const int32_t *area = nullptr, int32_t more = 0) {
   cmd->setFramebuffer(framebuffer);
   cmd->setViewports(depth < 0.0f ? plume::RenderViewport(0.0f, 0.0f, float(width), float(height))
                                  : plume::RenderViewport(0.0f, 0.0f, float(width), float(height), depth, depth));
-  cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
+  cmd->setScissors(area ? plume::RenderRect(std::max(area[0] - more, 0), std::max(area[1] - more, 0),
+                                            std::min(area[2] + more, int32_t(width)), std::min(area[3] + more, int32_t(height)))
+                        : plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
   cmd->setPipeline(pipeline);
   BindUtilityTextures(cmd, push, bound);
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
@@ -609,26 +625,10 @@ void WriteCompare(uint64_t frame) {
       return;
     }
   }
-  std::vector<uint8_t> pixels(size_t(c.width) * c.height * 3);
   for (uint32_t which = 0; which < 2 && c.texel_bytes == 4; ++which) {
-    for (uint32_t y = 0; y < c.height; ++y) {
-      const uint8_t *row = data[which] + size_t(y) * c.row_texels * 4;
-      uint8_t *out = pixels.data() + size_t(y) * c.width * 3;
-      for (uint32_t x = 0; x < c.width; ++x) {
-        out[x * 3 + 0] = row[x * 4 + (rgba ? 2 : 0)];  // TGA: blue, green, red
-        out[x * 3 + 1] = row[x * 4 + 1];
-        out[x * 3 + 2] = row[x * 4 + (rgba ? 0 : 2)];
-      }
-    }
     char name[64];
     std::snprintf(name, sizeof(name), "smaa_%03u_%s.tga", c.written, which ? "on" : "off");
-    if (std::FILE *f = std::fopen((folder / name).string().c_str(), "wb")) {
-      const uint8_t header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, uint8_t(c.width), uint8_t(c.width >> 8),
-                                  uint8_t(c.height), uint8_t(c.height >> 8), 24, 0x20};
-      std::fwrite(header, 1, sizeof(header), f);
-      std::fwrite(pixels.data(), 1, pixels.size(), f);
-      std::fclose(f);
-    }
+    WriteTga(folder / name, data[which], c.row_texels, c.width, c.height, rgba);  // port 2062
   }
   // The masked passes against the full-screen ones: red, green and blue (the target keeps its alpha).
   uint64_t differ = 0, changed = 0;
@@ -652,7 +652,7 @@ void WriteCompare(uint64_t frame) {
 }  // namespace
 
 bool SmaaAfterPs(uint64_t ps_hash) {
-  return banjo::renut_gpu::SmaaOn() && !g_smaa.failed && (CompositePs(ps_hash) || SmaaOnlyCompositePs(ps_hash));
+  return (banjo::renut_gpu::SmaaOn() || banjo::renut_gpu::TaaSmaaElse()) && !g_smaa.failed && (CompositePs(ps_hash) || SmaaOnlyCompositePs(ps_hash));
 }
 
 namespace {
@@ -680,7 +680,7 @@ bool CompositePs(uint64_t ps_hash) {
   return false;
 }
 
-// The user (2026-12-18, Katamari): banjo_renut_composite_after_ps's pairs and the frame each earlier shader last drew in.
+// 2026-12-18, Katamari: banjo_renut_composite_after_ps's pairs and the frame each earlier shader last drew in.
 namespace {
 struct CompositeAfter {
   std::vector<banjo::renut_gpu::CompositeAfterPair> pairs;
@@ -721,6 +721,36 @@ bool CompositeAfterOkLocked(uint64_t ps_hash) {
   return c.pairs.empty() || banjo::renut_gpu::CompositeAfterOk(c.pairs, c.seen.data(), ps_hash, TextureFrameLocked());
 }
 
+// Port 2081 (2026-12-29).
+REXCVAR_DEFINE_BOOL(renut_aa_whole_picture, false, "Renut",
+                    "With banjo_renut_composite_after_ps: SMAA and CMAA2 follow the frame's last copy, not the scene's, so what the game draws over the "
+                    "scene is smoothed too (characters in a corner, a face that talks; the HUD with them), and frames without a scene (menus). Once a "
+                    "frame as before; with an upscale, CMAA2 before it and at the last copy. FXAA, TAA and FSR 3.1 as they were. false: the scene alone")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DECLARE(bool, renut_smaa_after_last_strip);
+banjo::renut_gpu::AaTurn AaTurnLocked(uint64_t ps_hash, bool scene, const HostSurface *target) {
+  using banjo::renut_gpu::AaTurn;
+  static const bool on = REXCVAR_GET(renut_aa_whole_picture) && !REXCVAR_GET(renut_smaa_after_last_strip);
+  if (!on)
+    return AaTurn::kAsBefore;
+  bool listed = false;
+  for (const auto &p : CompositeAfterState().pairs)
+    listed |= p.composite == ps_hash;
+  if (!listed || !SmaaAfterPs(ps_hash))  // (a composite without an earlier shader is the scene's alone; or no SMAA, no CMAA2)
+    return AaTurn::kAsBefore;
+  static banjo::renut_gpu::WholePicture picture;
+  const uint32_t lost = picture.lost;
+  const AaTurn turn = picture.Take(TextureFrameLocked(), scene, UiScaleWillRunLocked(target), banjo::renut_gpu::TaaOn() || Fsr3Chosen());
+  if (picture.lost != lost && lost < 8) [[unlikely]]
+    RGPU_INFO("[smaa] renut_aa_whole_picture: a frame's last copy did not come: 60 frames as without it");
+  static uint32_t said = 0;
+  if (const uint32_t bit = turn == AaTurn::kLast ? scene ? 1u : 2u : turn == AaTurn::kLastAgain ? 4u : 0u; bit & ~said) [[unlikely]] {
+    said |= bit;
+    RGPU_INFO("[smaa] renut_aa_whole_picture: smoothed at the last copy {}", bit == 1 ? "of a frame with a scene" : bit == 2 ? "of a frame without a scene" : "after the scale to the display");
+  }
+  return turn;
+}
+
 bool UiFollowPs(uint64_t ps_hash) {
   static const std::vector<uint64_t> list = [] {
     size_t bad = 0;
@@ -750,7 +780,7 @@ bool SmaaOnlyCompositePs(uint64_t ps_hash) {
   return false;
 }
 
-bool SmaaRunLocked(HostSurface *surface, bool fused, uint32_t *weights_slot) {
+bool SmaaRunLocked(HostSurface *surface, bool fused, uint32_t *weights_slot, const int32_t *area) {
   VideoState &s = State();
   Smaa &m = g_smaa;
   // blur-nx (2026-11-12): RGBA16F too. Blur composites into its 1280x720 float target (the 360's 2_10_10_10_FLOAT
@@ -780,7 +810,10 @@ bool SmaaRunLocked(HostSurface *surface, bool fused, uint32_t *weights_slot) {
   plume::RenderCommandList *cmd = s.command_list;
   const uint32_t quality = banjo::renut_gpu::SmaaQuality() >= 2 ? 1u : 0u;
   const uint32_t key = uint32_t(surface->format);
-  const bool compare = CompareWanted(s, width, height, surface->format);
+  const bool compare = !area && CompareWanted(s, width, height, surface->format);
+  // Port 1866: the edges are found further out than they are smoothed: the weights look along an edge for as far as the high preset does (16 steps
+  // of two pixels), and a pixel more.
+  constexpr int32_t kEdgesMore = 36, kWeightsMore = 2;
 
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
@@ -815,7 +848,7 @@ bool SmaaRunLocked(HostSurface *surface, bool fused, uint32_t *weights_slot) {
   }
   fused = fused && weights_slot && m.edge_only_pipeline && m.edge_only_framebuffer;
   Draw(cmd, fused ? m.edge_only_framebuffer.get() : m.edge_framebuffer.get(),
-       fused ? m.edge_only_pipeline.get() : m.edge_pipelines[key].get(), edge, 1, width, height);
+       fused ? m.edge_only_pipeline.get() : m.edge_pipelines[key].get(), edge, 1, width, height, -1.0f, area, kEdgesMore);
 
   // 2. Blending weights on the edge pixels (the rest stay as cleared: 0).
   gpu_profile::Mark(s, kWeightsLabel);
@@ -828,7 +861,7 @@ bool SmaaRunLocked(HostSurface *surface, bool fused, uint32_t *weights_slot) {
   weights.texture_index = m.edges.slot;
   weights.param0 = std::bit_cast<float>(m.area.slot);
   weights.param1 = std::bit_cast<float>(m.search.slot);
-  Draw(cmd, m.weights_framebuffer.get(), m.weights_pipeline[quality].get(), weights, 3, width, height, kWeightsDepth);
+  Draw(cmd, m.weights_framebuffer.get(), m.weights_pipeline[quality].get(), weights, 3, width, height, kWeightsDepth, area, kWeightsMore);
 
   if (fused) {  // pgr4-nx (2026-12-11): the blend is the upscale's
     b.Add(m.weights, plume::RenderTextureLayout::SHADER_READ);
@@ -846,7 +879,7 @@ bool SmaaRunLocked(HostSurface *surface, bool fused, uint32_t *weights_slot) {
   UtilityPush blend = base;
   blend.texture_index = m.src.slot;
   blend.param0 = std::bit_cast<float>(m.weights.slot);
-  Draw(cmd, m.target_framebuffer, m.blend_pipelines[key].get(), blend, 2, width, height, kBlendDepth);
+  Draw(cmd, m.target_framebuffer, m.blend_pipelines[key].get(), blend, 2, width, height, kBlendDepth, area);
 
   // banjo_renut_diag_smaa_compare_s: SMAA itself (its own edge detection, the full-screen weights and blending of src,
   // the image as the composite left it) into check; then src (before), the target (after) and check read back.

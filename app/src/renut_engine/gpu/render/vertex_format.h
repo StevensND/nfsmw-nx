@@ -119,12 +119,15 @@ u32 FetchDeclType(u32 format, bool is_signed, bool is_integer);
 // Converts 'vertex_count' vertices of one stream from guest bytes (big-endian,
 // guest stride) into the host layout. 'endian' is the Xenos swap mode from the
 // stream's vertex fetch constant (usually 2 = 8in32).
-void ConvertVertices(const HostVertexStream &stream, const u8 *guest, u32 guest_stride,
-                     u32 vertex_count, u32 endian, u8 *host);
-// banjo-nx (2026-10-23, batch 6): the same from the stream's elements and host stride (a queued fill keeps them in an
+// banjo-nx (2026-10-23, batch 6): from the stream's elements and host stride (a queued fill keeps them in an
 // arena instead of a copy of the stream's vector, a heap allocation per fill).
 void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 host_stride, const u8 *guest,
                      u32 guest_stride, u32 vertex_count, u32 endian, u8 *host);
+inline void ConvertVertices(const HostVertexStream &stream, const u8 *guest, u32 guest_stride,  // (port 1429: in line)
+                            u32 vertex_count, u32 endian, u8 *host) {
+  ConvertVertices(stream.elements.data(), u32(stream.elements.size()), stream.host_stride, guest, guest_stride,
+                  vertex_count, endian, host);
+}
 
 const char *UsageSemantic(u8 usage);
 bool VertexInputLocation(u8 usage, u8 usage_index, u32 &location);  // deadpool-nx

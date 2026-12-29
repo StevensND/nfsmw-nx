@@ -21,7 +21,10 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # renut-ultimate (port 291's hardening): REX_FUNC(sub_X) and BANJO_RENUT_YIELD_SHARED(sub_X) define sub_X too
 # (app/src/me).
-HOOK = re.compile(r'\b(?:REX_HOOK_RAW|REX_HOOK|REX_FUNC|BANJO_RENUT_HOOK(?:_RAW)?(?:_SHARED)?|BANJO_RENUT_YIELD_SHARED'
+# Port 2021 (juiced2-nx, EN07Z, 2026-12-28): and the hook list's own macros of one XDK function each (RENUT_D3DQUERY_GETDATA_HOOK(sub_X)
+# and the like, d3d/hooks): not seen here, the function was copied into its callers (tools/localize_native.py asks this list) and
+# the copies ran past the hook: Juiced 2's occlusion queries stayed unanswered.
+HOOK = re.compile(r'\b(?:REX_HOOK_RAW|REX_HOOK|REX_FUNC|BANJO_RENUT_HOOK(?:_RAW)?(?:_SHARED)?|BANJO_RENUT_YIELD_SHARED|RENUT_\w*HOOK\w*'
                   r'|BANJO_HOT_HOOK\w*)\s*\(\s*sub_([0-9A-Fa-f]{8})')
 
 

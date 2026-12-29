@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>  // port 1570
 #include <array>
 #include <filesystem>
 
@@ -16,12 +17,14 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/input/flags.h>
+#include <rex/input/keystroke_repeat_rule.h>  // port 1020
 #include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/logging.h>
 #include <rex/ui/virtual_key.h>
 
 REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
                       "Path to SDL gamecontroller mappings file");
+REXCVAR_DECLARE(bool, input_keystroke_repeat_held);  // input_system.cpp (port 1020)
 
 namespace rex::input::sdl {
 
@@ -225,6 +228,15 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
 }
 
 X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
+  // XInput vibration holds until the guest changes it, but SDL rumble expires,
+  // and a zero duration expires on the next SDL_UpdateJoysticks. Arm it for
+  // SDL's maximum instead; each call cancels the previous effect anyway.
+  return TestDeviceVibration(id, vibration, kRumbleDurationMs);
+}
+
+// Port 1570: the game menu's test ends by SDL's own clock, whatever the game does; the game's rumble (above) is the same call with SDL's
+// longest time.
+X_RESULT SDLInputDriver::TestDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration, uint32_t ms) {
   assert(sdl_events_initialized_ && SDL_Gamepad_initialized_);
 
   QueueControllerUpdate();
@@ -236,11 +248,8 @@ X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibr
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  // XInput vibration holds until the guest changes it, but SDL rumble expires,
-  // and a zero duration expires on the next SDL_UpdateJoysticks. Arm it for
-  // SDL's maximum instead; each call cancels the previous effect anyway.
   return SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed,
-                           vibration->right_motor_speed, kRumbleDurationMs)
+                           vibration->right_motor_speed, std::min(ms, kRumbleDurationMs))
              ? X_ERROR_SUCCESS
              : X_ERROR_FUNCTION_FAILED;
 }
@@ -319,6 +328,12 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
                    AnalogToKeyfield(controller->state.gamepad))
                 : uint64_t(0);
   KeystrokeState& last = controller->keystroke;
+
+  // Port 1020 (torchlight-nx): let go since the last call: no repeat; its KEYUP follows below.
+  if (last.repeat_state != RepeatState::Idle && REXCVAR_GET(input_keystroke_repeat_held) &&
+      !RepeatButtonHeld(curr_butts, last.repeat_butt_idx)) {
+    last.repeat_state = RepeatState::Idle;
+  }
 
   // Handle repeating
   auto guest_now = rex::chrono::Clock::QueryGuestUptimeMillis();

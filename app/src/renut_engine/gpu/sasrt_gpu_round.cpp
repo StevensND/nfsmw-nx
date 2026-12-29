@@ -181,6 +181,16 @@ REXCVAR_DEFINE_BOOL(sasrt_gpu_convert_memo_keep, true, "SASRT/GPU",
                     "a hit")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(renut_diag_opaque_blend_off, false, "Renut",
+                    "Port 1532, a measurement, NOT pixel-identical: draws that write depth and blend by their source's alpha are drawn "
+                    "without blending. How much GPU time leaving the blending out could save at most, where the alpha is proven to be 1. "
+                    "In-run A/B 632 (its off half: the game's blending). deko3d renderer. Never in a player's toml")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_depth_resolve_ms_float_ps, true, "Renut/Enhancements",
+                    "Port 1290, with sasrt_gpu_depth_resolve_float_ps (and its in-run A/B 109): the same for a multisampled depth "
+                    "target: sample 0's depth loaded and written, without the word's encode and output nothing reads. The same "
+                    "pixels. Console: 0.16 ms less GPU a frame")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(sasrt_gpu_depth_resolve_float_ps, true, "SASRT/GPU",
                     "Renut renderer (second GPU round, item 19, A/B 109; both back ends): a single-sampled depth resolve "
                     "whose words nothing reads (banjo_renut_depth_words_lazy: the race's shadow cascades and scene depth, "
@@ -663,6 +673,7 @@ REXCVAR_DEFINE_BOOL(sasrt_rt4_export_reads_fast, true, "SASRT/RenderThread",
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>
 
+#include "renut_engine/gpu/backend/stage_round.h"  // port 1660
 #include "renut_engine/gpu/banjo_renut_record.h"  // banjo-nx (2026-11-21): StageActive
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // sasrt-nx 1.0.1: RegionCpuReserveBytes
 #endif
@@ -673,7 +684,7 @@ Latched g_latched;
 std::atomic<bool> g_latched_ready{false};
 std::atomic<uint64_t> g_counts[kCount][2] = {};
 
-void LatchNow() {
+[[gnu::cold]] void LatchNow() {
   using banjo::EnhancementActive;
   using banjo::EnhancementGroup;
   Latched l;
@@ -687,7 +698,7 @@ void LatchNow() {
 
 // banjo-nx (2026-11-20): On's answers (see the header): the latched key, and not this item's A/B "off" half.
 uint8_t g_effective[kCount] = {};  // constant-initialised to 0: not latched
-void RefreshEffective() {
+[[gnu::cold]] void RefreshEffective() {
   const int ab = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
   for (int i = 0; i < kCount; ++i) {
     // sasrt-nx (2026-11-22, the base port of the render-thread rounds 2-4): each item's own target (AbTargetOf), and
@@ -716,7 +727,7 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_cached_commands_with_stage, true, "Banjo/Enhanc
                     "command stage plays the lists (banjo_deko3d_command_stage), its clean then off the render thread")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-void ApplyPlume() {
+[[gnu::cold]] void ApplyPlume() {
 #if defined(PLUME_DEKO3D)
   {
     static const bool cached = REXCVAR_GET(banjo_deko3d_cached_commands);
@@ -739,6 +750,19 @@ void ApplyPlume() {
   plume::g_deko3dOptions.trackedImageInvalidate = On(kTexDropTracked);
   plume::g_deko3dOptions.trackedTargetWait = On(kTargetWaitTracked);
   plume::g_deko3dOptions.trackedReadWait = On(kReadWaitTracked);
+  {
+    static const bool sunk_clears = banjo::renut_gpu::Deko3DSunkClearsOn();  // port 1289
+    plume::g_deko3dOptions.sunkClears = sunk_clears && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 664;
+    static const bool sunk_stencil = banjo::renut_gpu::Deko3DSunkStencilOn();  // port 1530
+    plume::g_deko3dOptions.sunkStencil = sunk_stencil && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 630;
+    static const bool covered_clears = banjo::renut_gpu::Deko3DCoveredClearsOn();  // port 1545
+    plume::g_deko3dOptions.coveredClears = covered_clears && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 670;
+    static const bool opaque_blend_off = REXCVAR_GET(renut_diag_opaque_blend_off);  // port 1532 (a measurement)
+    plume::g_deko3dOptions.diagOpaqueBlendOff = opaque_blend_off && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 632;
+    renut::gpu::stage_round::Apply();  // ports 1660 to 1669
+    static const uint32_t tiled_passes = plume::g_deko3dOptions.tiledPasses;  // port 1229 (renut_deko3d_tiled_passes): set just before the first call
+    plume::g_deko3dOptions.tiledPasses = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 665 ? tiled_passes : 0;
+  }
   // sasrt-nx (2026-11-11, port 82; its GPU list's row 2; UNTESTED): read as each pipeline is built.
   plume::g_deko3dOptions.preciseStencilWrite = REXCVAR_GET(sasrt_gpu_precise_stencil_write);
   plume::g_deko3dOptions.expSphStoreBits = uint32_t(REXCVAR_GET(sasrt_gpu_exp_sph_no_global_store));  // an experiment
@@ -753,7 +777,7 @@ void ApplyPlume() {
 #endif
 }
 
-const char *AbName(int target) {
+[[gnu::cold]] const char *AbName(int target) {
   static const char *const kNames[] = {
 #define SASRT_GPU_ROUND_NAME(name, key, what) what " (" #key ")",
       SASRT_GPU_ROUND_ITEMS(SASRT_GPU_ROUND_NAME)
@@ -802,7 +826,7 @@ const char *AbName(int target) {
   }
 }
 
-std::string Report() {
+[[gnu::cold]] std::string Report() {
   static const char *const kKeys[] = {
 #define SASRT_GPU_ROUND_KEY(name, key, what) #key,
       SASRT_GPU_ROUND_ITEMS(SASRT_GPU_ROUND_KEY)
@@ -816,7 +840,7 @@ std::string Report() {
   static uint64_t plume_last[64] = {};
   uint64_t plume_now[64] = {};
   for (int i = 0; i < 64; ++i)
-    plume_now[i] = plume::GetDeko3DStats().sasrtRound[i].load(std::memory_order_relaxed);
+    plume_now[i] = plume::Deko3DRoundCount(i);
 #endif
   for (int i = 0; i < kCount; ++i) {
     uint64_t a = g_counts[i][0].exchange(0, std::memory_order_relaxed);
@@ -845,7 +869,7 @@ bool SkipCullBothOn() {
 }
 std::atomic<uint64_t> g_census_stencil_noop{0}, g_census_cull_both{0}, g_census_cull_both_skipped{0};
 
-std::string UntestedReport() {
+[[gnu::cold]] std::string UntestedReport() {
   const auto off = [](bool on) { return on ? "" : " off"; };
 #if defined(PLUME_DEKO3D)
   const uint64_t marks = plume::g_deko3dPreciseStencilSaved.load(std::memory_order_relaxed);

@@ -14,6 +14,7 @@
 #include <rex/ui/windowed_app_context.h>
 
 #include "renut_engine/gpu/backend/native_window.h"
+#include "renut_engine/gpu/banjo_renut_select.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/overlay/overlay_drawer.h"
 #include "renut_engine/gpu/overlay/overlay_ui.h"
@@ -43,6 +44,7 @@ void RecordSdkMenus(rex::ui::ImGuiDrawer *drawer) {
 // Records the SDK's menus and drives Video::PresentOverlayOnly for the whole
 // session. Ticks come from their own thread: a UI-thread tick that re-queues
 // itself would starve the UI thread's event processing.
+// Port 1696 (host code round, 2026-12-27): or from the UI loop's own wait, where it has that (the Switch: SetTick).
 class OverlayPump {
 public:
   void Start(rex::ui::WindowedAppContext &app_context,
@@ -50,12 +52,19 @@ public:
     Stop();
     stop_.store(false, std::memory_order_release);
     pending_.store(false, std::memory_order_release);
-    thread_ = std::thread([this, &app_context, imgui_drawer = std::move(imgui_drawer)] {
+    // Port 1448 (host code round, 2026-12-27): kept here and named by 'this', so that a tick's function is two words and stays
+    // inside its std::function: a copy of the drawer's function in it was an allocation and a free every 16 ms.
+    imgui_drawer_ = std::move(imgui_drawer);
+    if (app_context.SetTick([this] {
+          if (!stop_.load(std::memory_order_relaxed))
+            Tick();
+        }, std::chrono::milliseconds(16)))
+      return;
+    thread_ = std::thread([this, &app_context] {
       while (!stop_.load(std::memory_order_acquire)) {
         if (!pending_.exchange(true, std::memory_order_acq_rel)) {
-          app_context.CallInUIThreadDeferred([this, imgui_drawer] {
-            RecordSdkMenus(imgui_drawer());
-            Video::PresentOverlayOnly();
+          app_context.CallInUIThreadDeferred([this] {
+            Tick();
             pending_.store(false, std::memory_order_release);
           });
         }
@@ -73,6 +82,12 @@ public:
   ~OverlayPump() { Stop(); }
 
 private:
+  void Tick() {
+    RecordSdkMenus(imgui_drawer_());
+    Video::PresentOverlayOnly();
+  }
+
+  std::function<rex::ui::ImGuiDrawer *()> imgui_drawer_;  // set by Start, before the thread
   std::thread thread_;
   std::atomic<bool> stop_{true};
   std::atomic<bool> pending_{false};
@@ -83,6 +98,9 @@ OverlayPump g_pump;
 } // namespace
 
 void ConfigureRuntime(rex::RuntimeConfig &config) {
+#if BANJO_SWITCH_NO_VULKAN
+  banjo::renut_gpu::detail::LatchActive();  // port 1491: Active() is a constant here; the line about another choice
+#endif
   config.graphics = nullptr;
   config.gpu_plugin.clear();
 }

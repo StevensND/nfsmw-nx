@@ -19,12 +19,28 @@ namespace banjo::renut_gpu {
 // after the first call (every Direct3D hook asks).
 namespace detail {
 extern int8_t g_active;  // 1 renut, -1 not, 0 not read yet
-bool LatchActive();
+[[gnu::cold]] bool LatchActive();
 }  // namespace detail
+#if BANJO_SWITCH_NO_VULKAN
+// Port 1491 (host code round, 2026-12-27): a Switch build without the Vulkan driver has no other renderer (LatchActive
+// answers true whatever banjo_renderer says), so the answer is a constant: no load and test in any hook, no way back to
+// the game's own Direct3D in them, and the native Vulkan renderer (app/src/me) is not linked. ConfigureRuntime
+// (app_integration.cpp, from the app's OnPreSetup) still says it when banjo_renderer asks for another.
+constexpr bool Active() { return true; }
+constexpr bool ActiveNow() { return true; }
+#else
+// Port 1400 (host code round, 2026-12-27): the usual answer (chosen, read before) is one test, the first read out of the way.
 inline bool Active() {
   const int8_t a = detail::g_active;
-  return a ? a > 0 : detail::LatchActive();
+  if (a > 0) [[likely]]
+    return true;
+  return a == 0 && detail::LatchActive();
 }
+// The same without the first read: a hook's own test (what it runs when this says no reads the choice, RunInactiveHook).
+[[gnu::always_inline]] inline bool ActiveNow() {
+  return detail::g_active > 0;
+}
+#endif
 
 // fable2-nx (2026-11-25, the emulated GPU's refresh rate of 0 and the game stopping after the intro): with Renut's
 // renderer not chosen a hook calls the game's original (__imp__sub_X). The generated originals of hooked functions do
@@ -62,6 +78,20 @@ static_assert(offsetof(PPCContext, f31) - offsetof(PPCContext, f14) == 17 * size
 bool HookEnabled(const char *name);
 #endif
 
+// Port 1400 (host code round, 2026-12-27): what a hook does when it does not run Renut's function, one function for all of
+// them (each of 370 hooks had its own copy of PreservedNonVolatiles' 36 copied registers and the first read's call: 550 bytes
+// and a frame of 368 bytes at every entry). The first call of the session: the choice is read, and the hook starts again if
+// it is Renut's renderer; else the game's own function, with the registers its caller keeps kept.
+[[gnu::cold]] void RunInactiveHook(PPCContext& ctx, uint8_t* base, PPCFunc* hook, PPCFunc* original);
+
+// Port 1400: a hook's short way, for the calls that are nearly all of them (gpu/d3d/hooks/state.cpp). Run says whether it did
+// the call; it is asked before anything else, so its own test has to stand for ActiveNow() too. No short way: nothing.
+template <auto Function>
+struct QuickHook {
+  static constexpr bool kHas = false;
+  static bool Run(PPCContext&, uint8_t*) { return false; }
+};
+
 }  // namespace banjo::renut_gpu
 
 // katamari-nx (2026-10-30): Renut's hooks are written at N&B's addresses. Until each is moved to Beautiful Katamari's
@@ -92,20 +122,25 @@ bool HookEnabled(const char *name);
   ([] {                                                                                \
     static const bool on = ::banjo::renut_gpu::HookEnabled(#subroutine);               \
     return on;                                                                         \
-  }() && ::banjo::renut_gpu::Active())
+  }() && ::banjo::renut_gpu::ActiveNow())
+#define BANJO_RENUT_HOOK_QUICK(function)
 #else
-#define BANJO_RENUT_HOOK_RUNS(subroutine) (::banjo::renut_gpu::Active())
+#define BANJO_RENUT_HOOK_RUNS(subroutine) (::banjo::renut_gpu::ActiveNow())
+#define BANJO_RENUT_HOOK_QUICK(function)                                               \
+  if (::banjo::renut_gpu::QuickHook<function>::kHas &&                                 \
+      ::banjo::renut_gpu::QuickHook<function>::Run(ctx, base)) [[likely]]              \
+    return;
 #endif
 // Renut's hook at an address banjo-nx does not hook.
 #define BANJO_RENUT_HOOK(subroutine, function)                                         \
   REX_EXTERN(__imp__##subroutine);                                                     \
   extern "C" REX_FUNC(subroutine) {                                                    \
+    BANJO_RENUT_HOOK_QUICK(function)                                                   \
     if (BANJO_RENUT_HOOK_RUNS(subroutine)) {                                           \
       ::rex::ppc::HostToGuestFunction<function>(ctx, base);                            \
       return;                                                                          \
     }                                                                                  \
-    ::banjo::renut_gpu::PreservedNonVolatiles banjo_keep_(ctx);                        \
-    __imp__##subroutine(ctx, base);                                                    \
+    ::banjo::renut_gpu::RunInactiveHook(ctx, base, &subroutine, &__imp__##subroutine); \
   }
 
 // Renut's hook at an address banjo-nx hooks too: its side only, for banjo-nx's hook to call.
@@ -123,8 +158,7 @@ bool HookEnabled(const char *name);
       banjo_renut_raw_##subroutine(ctx, base);                                         \
       return;                                                                          \
     }                                                                                  \
-    ::banjo::renut_gpu::PreservedNonVolatiles banjo_keep_(ctx);                        \
-    __imp__##subroutine(ctx, base);                                                    \
+    ::banjo::renut_gpu::RunInactiveHook(ctx, base, &subroutine, &__imp__##subroutine); \
   }                                                                                    \
   static void banjo_renut_raw_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
 #endif  // KATAMARI_RENUT_HOOKS

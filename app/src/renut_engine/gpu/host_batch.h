@@ -11,6 +11,7 @@
 #include <string>
 
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "renut_engine/gpu/latched_key.h"
 
 namespace renut::gpu::host_batch {
 
@@ -34,24 +35,18 @@ enum Item : uint32_t {
 };
 constexpr int kAbBase = 230;
 
-struct Switches {
-  bool on[kItemCount] = {};
+[[gnu::cold, gnu::noinline]] void LatchSwitches();
+struct Switches {  // port 1441: a byte a switch that says itself whether it was latched (latched_key.h)
+  LatchedKey<&LatchSwitches> on[kItemCount];
+  LatchedKey<&LatchSwitches, false> verify;
 };
 extern Switches g_switches;
-extern std::atomic<bool> g_ready;
-[[gnu::cold, gnu::noinline]] void LatchSwitches();
 
 [[gnu::always_inline]] inline bool On(Item i) {
-  if (!g_ready.load(std::memory_order_relaxed)) [[unlikely]]
-    LatchSwitches();
   return g_switches.on[i] && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != kAbBase + int(i);
 }
 // The key alone (for what is decided once, or read where the A/B half cannot change it).
-[[gnu::always_inline]] inline bool KeyOn(Item i) {
-  if (!g_ready.load(std::memory_order_relaxed)) [[unlikely]]
-    LatchSwitches();
-  return g_switches.on[i];
-}
+[[gnu::always_inline]] inline bool KeyOn(Item i) { return g_switches.on[i]; }
 
 // #11: blur_renut_ring_cleaner_priority's value (0: the background priority).
 int CleanerPriority();
@@ -105,7 +100,7 @@ constexpr bool CensusOn() { return false; }
 bool CensusOn();
 #endif
 // blur_renut_host_batch_verify (off): #3, #13 and #32 checked against the old way, differences logged.
-bool VerifyOn();
+[[gnu::always_inline]] inline bool VerifyOn() { return g_switches.verify; }  // (port 1441)
 void VerifyDiffer(const char *what);
 // One recording thread a count, or a lost increment between two (a census): a load and a store, no read-modify-write
 // loop (the A57 has no LSE atomics).

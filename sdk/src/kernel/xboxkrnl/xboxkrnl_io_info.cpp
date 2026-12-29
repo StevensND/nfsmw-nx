@@ -12,7 +12,10 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <atomic>  // port 2001
+
 #include <rex/cvar.h>
+#include <rex/latched_switch.h>  // port 1178
 #include <rex/filesystem/device.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/kernel/xboxkrnl/private.h>
@@ -161,9 +164,12 @@ u32 NtQueryInformationFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> i
       break;
     }
     case XFileXctdCompressionInformation: {
-      REXKRNL_ERROR(
-          "NtQueryInformationFile(XFileXctdCompressionInformation) "
-          "unimplemented");
+      // Port 2001 (splatterhouse-nx): said once. The C runtime asks it of every file it opens there: 5,502 lines a play.
+      if (static std::atomic<bool> said{false}; !said.exchange(true, std::memory_order_relaxed)) {
+        REXKRNL_WARN(
+            "NtQueryInformationFile(XFileXctdCompressionInformation) unimplemented: answered as a file that is not compressed "
+            "(said once)");
+      }
       // Files that are XCTD compressed begin with the magic 0x0FF512ED but we
       // shouldn't detect this that way. There's probably a flag somewhere
       // (attributes?) that defines if it's compressed or not.
@@ -275,7 +281,9 @@ u32 NtSetInformationFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_
       // it is given, and the directory bit on a file is refused; the times are set as before. The base set the entry's
       // attributes from the padding word (a 64-bit read), clearing a directory's bit, and failed the whole call on a
       // read-only device.
-      static const bool basic_exact = REXCVAR_GET(file_basic_info_exact);
+      static std::atomic<int8_t> basic_exact_slot{0};  // port 1178
+      const bool basic_exact =
+          ::rex::LatchedFlag(basic_exact_slot, [] { return bool(REXCVAR_GET(file_basic_info_exact)); });
       if (basic_exact && (uint32_t(info->attributes) & rex::filesystem::kFileAttributeDirectory) &&
           !(file->entry()->attributes() & rex::filesystem::kFileAttributeDirectory)) {
         result = X_STATUS_INVALID_PARAMETER;
@@ -334,7 +342,10 @@ u32 NtSetInformationFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_
         return X_STATUS_INVALID_PARAMETER;
       }
 
-      result = file->Rename(target_file_path);
+      // Port 1015: ReplaceIfExists is one byte (the XDK's MoveFileA stores it with stb and leaves the other three of the
+      // word as they were on its stack), so the word 'replace_existing' cannot be tested whole.
+      const bool replace_existing = *info_ptr.as<const uint8_t*>() != 0;
+      result = file->Rename(target_file_path, replace_existing);
       out_length = sizeof(*info);
       break;
     }

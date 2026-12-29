@@ -177,6 +177,8 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
             hasBool("non_argument_as_local"), "non_argument_as_local");
   MergeBool(cfg.nonVolatileRegistersAsLocalVariables, toml["non_volatile_as_local"].value_or(false),
             hasBool("non_volatile_as_local"), "non_volatile_as_local");
+  MergeBool(cfg.shareRegistersOwnSaves, toml["share_registers_own_saves"].value_or(true),
+            hasBool("share_registers_own_saves"), "share_registers_own_saves");  // port 1047
   MergeBool(cfg.generateExceptionHandlers, toml["generate_exception_handlers"].value_or(false),
             hasBool("generate_exception_handlers"), "generate_exception_handlers");
   MergeBool(cfg.argsInRegisters, toml["args_in_registers"].value_or(false), hasBool("args_in_registers"),

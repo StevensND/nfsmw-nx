@@ -28,6 +28,7 @@
 #include <rex/types.h>
 
 #include "renut_engine/gpu/d3d/d3d.h"
+#include "renut_engine/gpu/render/content_check_rule.h"  // port 1434: PairsFromHeader
 #include "renut_engine/gpu/render/format.h"
 
 namespace renut::gpu {
@@ -101,7 +102,17 @@ struct TextureFetch {
   }
   // The constant D3DDevice_SetTexture builds from a texture header: its CPU
   // base and mip addresses become GPU addresses.
-  static TextureFetch FromHeader(const d3d::TextureFetchConstant &header);
+  // Port 1430 (host code round, 2026-12-27): inline, without the tests for an address of 0 (it stays 0) and the masks
+  // around the conversion (it adds a multiple of 4 KB to the low 29 bits, so the word's low 12 bits go through it as they
+  // are): tools/tests/content_check_rule_test.cpp.
+  static constexpr u32 HeaderAddressWord(u32 word) { return d3d::CpuToGpuAddress(word); }
+  static TextureFetch FromHeader(const d3d::TextureFetchConstant &header) {
+    // Port 1434: made in registers, two words in each, and stored once: with the four words stored together and the
+    // address word over them, the next load of the pair waits until both stores have reached the cache.
+    TextureFetch fetch;
+    PairsFromHeader(&header, HeaderAddressWord).Store(fetch.dword);
+    return fetch;
+  }
 
   u32 Type() const { return dword[0] & 3; }
   bool IsTexture() const { return Type() == 2; }

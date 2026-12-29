@@ -13,6 +13,7 @@ uam_files += files(
 	'nv50_ir_lowering_nv50.cpp',
 	'nv50_ir_lowering_nvc0.cpp',
 	'nv50_ir_peephole.cpp',
+	'nv50_ir_pool.cpp',
 	'nv50_ir_print.cpp',
 	'nv50_ir_ra.cpp',
 	'nv50_ir_ssa.cpp',

@@ -6,9 +6,8 @@
 
 namespace renut::frame_stats {
 
-struct Snapshot {
-    static constexpr int kHistory = 180;
-
+// Port 1691 (host code round, 2026-12-27): the numbers alone, for who asks in every frame (the frame lengths behind them are 720 bytes).
+struct Numbers {
     double fps = 0.0;        // game frames per second over the last second
     double frame_ms = 0.0;   // their average length
     double worst_ms = 0.0;   // the longest of them
@@ -26,6 +25,9 @@ struct Snapshot {
     bool render_thread_known = false;
     double update_ms = 0.0;  // appMainTickPreDraw, last frame
     double render_ms = 0.0;  // appMainDraw, last frame (CPU time issuing the frame)
+};
+struct Snapshot : Numbers {
+    static constexpr int kHistory = 180;
     float history[kHistory] = {};  // frame lengths in ms, oldest first
     int history_count = 0;
 };
@@ -78,6 +80,7 @@ struct PacingSnapshot {
 };
 
 Snapshot Get();
+Numbers GetNumbers();  // port 1691
 PacingSnapshot GetPacingSnapshot();
 
 } // namespace renut::frame_stats

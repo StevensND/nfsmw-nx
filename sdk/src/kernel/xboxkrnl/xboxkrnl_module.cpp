@@ -26,6 +26,7 @@
 #include <rex/kernel/xboxkrnl/debug_monitor.h>
 #include <rex/kernel/xboxkrnl/module.h>
 #include <rex/kernel/xboxkrnl/private.h>
+#include "../export_rows.h"  // port 1467
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -199,13 +200,15 @@ XboxkrnlModule::XboxkrnlModule(Runtime* emulator, KernelState* kernel_state)
   memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 16,
                                    chrono::Clock::QueryGuestUptimeMillis());
   memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 20, 0);
-  timestamp_timer_ = rex::thread::HighResolutionTimer::CreateRepeating(
-      std::chrono::milliseconds(std::clamp(REXCVAR_GET(kernel_timestamp_interval_ms), 1, 50)),
-      [lpKeTimeStampBundle]() {
-        REX_SYS_COUNT(rex::syscount::kTimestampTick, 1);
-        memory::store_and_swap<uint32_t>(lpKeTimeStampBundle + 16,
-                                         chrono::Clock::QueryGuestUptimeMillis());
-      });
+  // Port 1673: on a small thread of its own (rex/thread/timer_queue.h); where there is none, a timer as before.
+  const auto tick = [](void* bundle) {
+    REX_SYS_COUNT(rex::syscount::kTimestampTick, 1);
+    memory::store_and_swap<uint32_t>(static_cast<uint8_t*>(bundle) + 16, chrono::Clock::QueryGuestUptimeMillis());
+  };
+  const auto every = std::chrono::milliseconds(std::clamp(REXCVAR_GET(kernel_timestamp_interval_ms), 1, 50));
+  timestamp_thread_ = rex::thread::IntervalThread::Start(every, tick, lpKeTimeStampBundle);
+  if (!timestamp_thread_)
+    timestamp_timer_ = rex::thread::HighResolutionTimer::CreateRepeating(every, [=]() { tick(lpKeTimeStampBundle); });
 
   // Wire kernel object type variables to KernelGuestGlobals.
   // KernelGuestGlobals is allocated in KernelState ctor, which runs before this.
@@ -247,23 +250,24 @@ rex::runtime::Export* RegisterExport_xboxkrnl(rex::runtime::Export* export_entry
   return export_entry;
 }
 
+// Port 1467 (host code round, 2026-12-27; idea 6650): export_table.inc as constants (export_rows.h, port 1470).
+namespace {
+constexpr rex::kernel::ExportRow kXboxkrnlRows[] = {
+#define XE_EXPORT(module, ordinal, name, type) {ordinal, rex::runtime::Export::Type::type, #name}
+#include "export_table.inc"
+#undef XE_EXPORT
+};
+constexpr auto kXboxkrnlExports = rex::kernel::PackExports<kXboxkrnlRows>();
+}  // namespace
+
 void XboxkrnlModule::RegisterExportTable(rex::runtime::ExportResolver* export_resolver) {
   assert_not_null(export_resolver);
 
-// Build the export table used for resolution.
-#include "../export_table_pre.inc"
-  static rex::runtime::Export xboxkrnl_export_table[] = {
-#include "export_table.inc"
-  };
-#include "../export_table_post.inc"
+  // Build the export table used for resolution, once.
   auto& xboxkrnl_exports = get_xboxkrnl_exports();
-  for (size_t i = 0; i < rex::countof(xboxkrnl_export_table); ++i) {
-    auto& export_entry = xboxkrnl_export_table[i];
-    assert_true(export_entry.ordinal < xboxkrnl_exports.size());
-    if (!xboxkrnl_exports[export_entry.ordinal]) {
-      xboxkrnl_exports[export_entry.ordinal] = &export_entry;
-    }
-  }
+  static bool built = false;
+  if (!built) rex::kernel::AddExports(kXboxkrnlExports, xboxkrnl_exports);
+  built = true;
   export_resolver->RegisterTable("xboxkrnl.exe", &xboxkrnl_exports);
 }
 

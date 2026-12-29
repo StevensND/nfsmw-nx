@@ -48,7 +48,7 @@ NORETURN = ['82BB59B0', '822B27A0', '822B8648', '82BAEAB8', '82BB1130', '82BB4AE
 def instructions(lines):
     out = []
     for line in lds.resolve_stubs(lines):
-        m = lds.COMMENT.match(line)
+        m = lds.COMMENT.match(line) if line.startswith('\t// ') else None
         if m:
             out.append((m.group(1), m.group(2).strip()))
     return out
@@ -167,8 +167,9 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--indirect-preserve', action='store_true')
     ap.add_argument('--near-exact', action='store_true')
+    ap.add_argument('--out-indirect', help='also the --indirect-preserve proof, into this folder: one reading of the tree for both '
+                                           '(port 1045); --near-exact is then for this one only')
     a = ap.parse_args()
-    os.makedirs(a.out, exist_ok=True)
     lds.load_mid_asm_hooks(a.gen)
     named = dcd.named_functions(a.gen)
     hooked_named = dcd.hooked_names(set(named))
@@ -180,6 +181,14 @@ def main():
         chunks = dcd.chunks_of(lines)
         dcd.fix_named_calls(nodes, chunks, named, hooked_named)
         parsed[addr] = (nodes, instructions(lines), chunks, any('ppc_setjmp' in l or 'longjmp' in l for l in lines))
+    solve(parsed, named, names, a.out, a.indirect_preserve, a.near_exact and not a.out_indirect)
+    if a.out_indirect:
+        solve(parsed, named, names, a.out_indirect, True, a.near_exact)
+
+
+def solve(parsed, named, names, out_dir, indirect_preserve, near_exact):
+    """One proof, written to out_dir/r1_preserve.json (port 1045: apart from the reading, which it does not change)."""
+    os.makedirs(out_dir, exist_ok=True)
     noret = set(int(x, 16) for x in NORETURN if re.fullmatch(r'[0-9A-F]{8}', x)) |         set(named[x] for x in NORETURN if x in named)
     delta = {addr: ('noreturn' if addr in noret else 0) for addr in parsed}
     reason = {}
@@ -189,12 +198,12 @@ def main():
             if nd.call:
                 callers[nd.call[0]].add(addr)
     intrinsic = set()
-    if a.near_exact:
+    if near_exact:
         # The functions whose own body fails with every callee preserving (no-return ones as they are).
         for addr, (nodes, ins, chunks, sj) in parsed.items():
             if addr in noret:
                 continue
-            dl, _ = flow(nodes, ins, chunks, lambda x: 'noreturn' if x in noret else 0, a.indirect_preserve)
+            dl, _ = flow(nodes, ins, chunks, lambda x: 'noreturn' if x in noret else 0, indirect_preserve)
             if sj or dl != 0:
                 intrinsic.add(addr)
     work = set(parsed)
@@ -206,11 +215,11 @@ def main():
         if addr in noret:
             continue
         nodes, ins, chunks, sj = parsed[addr]
-        if a.near_exact:
+        if near_exact:
             of = lambda x: delta.get(x) if (x in intrinsic or x in noret or x not in delta) else 0
         else:
             of = lambda x: delta.get(x)
-        dl, why = flow(nodes, ins, chunks, of, a.indirect_preserve)
+        dl, why = flow(nodes, ins, chunks, of, indirect_preserve)
         if sj:
             dl, why = None, 'setjmp / longjmp'
         if flips[addr] > 6:
@@ -229,11 +238,11 @@ def main():
            'not': {names.get(x, 'sub_%08X' % x): r for x, r in sorted(reason.items()) if delta[x] is None}}
     reason = {x: r for x, r in reason.items() if delta[x] is None}
     reason.update({x: 'delta %s' % delta[x] for x in delta if isinstance(delta[x], int) and delta[x] != 0})
-    json.dump(out, open(os.path.join(a.out, 'r1_preserve.json'), 'w'), indent=0)
+    json.dump(out, open(os.path.join(out_dir, 'r1_preserve.json'), 'w'), indent=0)
     kinds = collections.Counter(r.split(' at ')[0] for r in reason.values())
     print('r1_preserve: %d functions, %d preserve r1 (%d rounds); not: %d %s%s' % (
         len(parsed), len(preserving), rounds, len(reason), dict(kinds),
-        '; near-exact: %d unproven in their own body' % len(intrinsic) if a.near_exact else ''))
+        '; near-exact: %d unproven in their own body' % len(intrinsic) if near_exact else ''))
 
 
 if __name__ == '__main__':

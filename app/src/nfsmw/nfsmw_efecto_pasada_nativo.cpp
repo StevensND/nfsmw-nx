@@ -501,8 +501,10 @@ constexpr uint32_t kMaxLlamadas = 40;  // 3 direct + the state and sampler entri
 constexpr uint32_t kMaxZonas = 10;
 constexpr uint32_t kMaxBytesZonas = 4096;
 
-static_assert(offsetof(PPCContext, r13) == offsetof(PPCContext, r3) + 13 * sizeof(PPCRegister),
-              "r3, r0, r1, r2, r4..r13 seguidos");
+// The volatile registers by name: the order of PPCContext changes with the base (i1424: r0, lr, r1, r3, r4...).
+constexpr PPCRegister PPCContext::* kVolatiles[14] = {
+    &PPCContext::r3, &PPCContext::r0, &PPCContext::r1, &PPCContext::r2,  &PPCContext::r4,  &PPCContext::r5,  &PPCContext::r6,
+    &PPCContext::r7, &PPCContext::r8, &PPCContext::r9, &PPCContext::r10, &PPCContext::r11, &PPCContext::r12, &PPCContext::r13};
 static_assert(offsetof(PPCContext, f13) == offsetof(PPCContext, f0) + 13 * sizeof(PPCRegister), "f0..f13 seguidos");
 static_assert(offsetof(PPCContext, v13) == offsetof(PPCContext, v0) + 13 * sizeof(PPCVRegister), "v0..v13 seguidos");
 
@@ -511,7 +513,7 @@ struct Foto {
   uint32_t que;
   uint32_t destino;
   uint64_t memoria;  // checksum of the areas at that moment: order of the writes relative to the calls
-  uint64_t r[14];  // r3, r0, r1, r2, r4 ... r13 (the PPCContext order)
+  uint64_t r[14];            // r3, r0, r1, r2, r4 ... r13 (kVolatiles)
   uint64_t lr;
   uint64_t f[14];            // f0 ... f13
   uint8_t v[14 * 16];        // v0 ... v13
@@ -523,7 +525,9 @@ constexpr const char* kNombresR[14] = {"r3", "r0", "r1", "r2", "r4", "r5", "r6",
                                        "r13"};
 
 void Fotografiar(const PPCContext& c, Foto& f) {
-  std::memcpy(f.r, &c.r3, sizeof(f.r));
+  for (uint32_t i = 0; i < 14; ++i) {
+    f.r[i] = (c.*kVolatiles[i]).u64;
+  }
   f.lr = c.lr;
   std::memcpy(f.f, &c.f0, sizeof(f.f));
   std::memcpy(f.v, &c.v0, sizeof(f.v));
@@ -534,10 +538,9 @@ void Fotografiar(const PPCContext& c, Foto& f) {
 // As a called function would: the volatiles change (with a value that depends on the call).
 void Ensuciar(PPCContext& c, uint32_t k) {
   const uint64_t marca = 0xC0DE000000000000ull | (uint64_t(k) << 24);
-  PPCRegister* const r = &c.r3;  // r3, r0, r1, r2, r4 ... r13
   for (uint32_t i = 0; i < 14; ++i) {
     if (i != 2 && i != 3 && i != 13) {  // r1, r2 and r13 are not touched by anyone
-      r[i].u64 = marca | (0x10u + i);
+      (c.*kVolatiles[i]).u64 = marca | (0x10u + i);
     }
   }
   c.lr = marca | 0xFF;

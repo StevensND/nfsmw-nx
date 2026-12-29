@@ -39,9 +39,11 @@ extern "C" __attribute__((visibility("hidden"))) unsigned char g_rex_site_cache_
 namespace rex::memory {
 extern "C" __attribute__((visibility("hidden"))) u8 rex_card_groups[0x4000];
 }
+#if !defined(SSASR_NO_AB)  // port 2027
 namespace banjo::renut_gpu {
 extern __attribute__((visibility("hidden"))) std::atomic<int> g_ab_off;
 }
+#endif
 namespace banjo::hand {
 extern __attribute__((visibility("hidden"))) uint8_t g_state[];
 }
@@ -151,9 +153,9 @@ struct WriteLog {
   if (page >= 0x80000u) {
 #endif
     uint8_t* const card = base + page;
-    if (__builtin_expect(*(volatile const uint8_t*)card != 0, 0)) {
+    if (__builtin_expect_with_probability(*(volatile const uint8_t*)card != 0, 0, 0.999)) {
 #if defined(__SWITCH__) && defined(REX_QUIET_CARDS)
-      __asm__ volatile("adr x17, 1f\n\tb RexQuietCardMark_%w0\n1:" : : "r"(page << 12), "m"(*(const unsigned char(*)[])base) : "x16", "x17");
+      __asm__ volatile("bl RexCardMarkBl_%w0" : : "r"(page << 12), "m"(*(const unsigned char(*)[])base) : "x16", "x30");  // x16: a far branch's veneer (port 1541)
 #else
       *(volatile uint8_t*)card = 0;
 #if defined(__SWITCH__)
@@ -186,20 +188,40 @@ struct WriteLog {
     }
   }
 }
-[[gnu::always_inline]] inline void Card(uint8_t* base, uint32_t addr, uint32_t len) {
-  if (!len) return;
+// Port 1291, idea 3817: a range on one page has one card; the rest (two pages, many, the wrap) in one place.
+[[gnu::noinline, gnu::cold]] static void CardPages(uint8_t* base, uint32_t addr, uint32_t len) {
   const uint64_t end = uint64_t(addr) + len - 1;
   const uint32_t first = addr >> 12;
   const uint32_t last = end > 0xFFFFFFFFull ? 0xFFFFFu : uint32_t(end >> 12);
-  // Game-code idea 265 (2026-12-14): which way is the usual one is said here: GCC guessed even odds and put the first page's
-  // card at the function's far end in places (0.7 % of the game threads' samples on the Switch stood at the first instruction
-  // there). At most 4,096 bytes are on two pages at most: nothing to ask where the length is a constant.
-  if ((__builtin_constant_p(len) && len <= 4096) || __builtin_expect(last - first <= 1, 1)) {
+  // Game-code idea 265 (2026-12-14): which way is the usual one is said here: GCC guessed even odds and put the first page's card at the
+  // function's far end in places (0.7 % of the game threads' samples on the Switch stood at the first instruction there).
+  if (__builtin_expect_with_probability(last - first <= 1, 1, 0.999)) {
     CardPage(base, first);
-    if (__builtin_expect(last != first, 0)) CardPage(base, last);
+    if (__builtin_expect_with_probability(last != first, 0, 0.98)) CardPage(base, last);
     return;
   }
+#if defined(__SWITCH__) && defined(REX_QUIET_CARDS)  // port 1291, idea 3507: quiet_calls_switch.cpp keeps every register
+  register uint8_t* rex_r0_ __asm__("x0") = base;
+  register uint32_t rex_r1_ __asm__("w1") = first;
+  register uint32_t rex_r2_ __asm__("w2") = last;
+  __asm__ volatile("bl RexQuietCardRange" : : "r"(rex_r0_), "r"(rex_r1_), "r"(rex_r2_), "m"(*(const unsigned char(*)[])base) : "x16", "x17", "x30", "cc");
+#else
   rex::memory::MarkStoreCardsAt(base, addr, len);
+#endif
+}
+[[gnu::always_inline]] inline void Card(uint8_t* base, uint32_t addr, uint32_t len) {
+  if (!len) return;
+  if (!__builtin_constant_p(len) || len > 4096) {
+    if (__builtin_expect((addr & 0xFFFu) + uint64_t(len) <= 0x1000u, 1)) CardPage(base, addr >> 12);
+    else CardPages(base, addr, len);
+    return;
+  }
+  // A constant of at most 4,096 bytes: two pages at most, the second one seldom.
+  const uint64_t end = uint64_t(addr) + len - 1;
+  const uint32_t first = addr >> 12;
+  const uint32_t last = end > 0xFFFFFFFFull ? 0xFFFFFu : uint32_t(end >> 12);
+  CardPage(base, first);
+  if (__builtin_expect_with_probability(last != first, 0, 0.98)) CardPage(base, last);
 }
 #else
 [[gnu::always_inline]] inline void Card(uint8_t* base, uint32_t addr, uint32_t len) {
@@ -293,33 +315,36 @@ void MemoRegister(MemoSite* site, uint32_t addr);
 #define BANJO_HOT_STORE_U16_C(x, y) (s.Note((u32)(x), 2) ? (void)(REX_STORE_U16(x, y), REX_CARD(x)) : (void)0)
 #define BANJO_HOT_STORE_U32_C(x, y) (s.Note((u32)(x), 4) ? (void)(REX_STORE_U32(x, y), REX_CARD(x)) : (void)0)
 #define BANJO_HOT_STORE_U64_C(x, y) (s.Note((u32)(x), 8) ? (void)(REX_STORE_U64(x, y), REX_CARD(x)) : (void)0)
+#ifndef REX_CARD_D0  // Batch 9, idea 842 (generated/renut_pch.h, codegen_batch9.py's i842i): a store up to 240 bytes above its register looks at the
+#define REX_CARD_D0(d) (u32)(d)  // register's own page (a mark speaks for the 256 bytes behind it too, cpu/reset_guard.h kSpill). Without that rule: its own first byte.
+#endif
 #define BANJO_HOT_STORE_D_U8_C(r, d, y) \
-  (s.Note((u32)(r) + (u32)(d), 1) ? (void)(REX_STORE_D_U8(r, d, y), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+  (s.Note((u32)(r) + (u32)(d), 1) ? (void)(REX_STORE_D_U8(r, d, y), REX_CARD((u32)(r) + REX_CARD_D0(d))) : (void)0)
 #define BANJO_HOT_STORE_D_U16_C(r, d, y) \
-  (s.Note((u32)(r) + (u32)(d), 2) ? (void)(REX_STORE_D_U16(r, d, y), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+  (s.Note((u32)(r) + (u32)(d), 2) ? (void)(REX_STORE_D_U16(r, d, y), REX_CARD((u32)(r) + REX_CARD_D0(d))) : (void)0)
 #define BANJO_HOT_STORE_D_U32_C(r, d, y) \
-  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_U32(r, d, y), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_U32(r, d, y), REX_CARD((u32)(r) + REX_CARD_D0(d))) : (void)0)
 #define BANJO_HOT_STORE_D_U64_C(r, d, y) \
-  (s.Note((u32)(r) + (u32)(d), 8) ? (void)(REX_STORE_D_U64(r, d, y), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+  (s.Note((u32)(r) + (u32)(d), 8) ? (void)(REX_STORE_D_U64(r, d, y), REX_CARD((u32)(r) + REX_CARD_D0(d))) : (void)0)
 // blur-nx (2026-11-13, M-23): tools/float_loads.py's single stores from the vector unit, as the 32-bit ones.
 #define BANJO_HOT_STORE_F32ANY(x, v) (s.Note((u32)(x), 4) ? (void)(REX_STORE_F32ANY(x, v)) : (void)0)
 #define BANJO_HOT_STORE_D_F32ANY(r, d, v) \
   (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32ANY(r, d, v)) : (void)0)
 #define BANJO_HOT_STORE_F32ANY_C(x, v) (s.Note((u32)(x), 4) ? (void)(REX_STORE_F32ANY(x, v), REX_CARD(x)) : (void)0)
 #define BANJO_HOT_STORE_D_F32ANY_C(r, d, v) \
-  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32ANY(r, d, v), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32ANY(r, d, v), REX_CARD((u32)(r) + REX_CARD_D0(d))) : (void)0)
 // renut-ultimate (2026-12-09, game-code idea 86; tools/double_stores.py): a double stored from the vector unit, as the
 // 64-bit ones.
 #define BANJO_HOT_STORE_D_F64BE(r, d, f) (s.Note((u32)(r) + (u32)(d), 8) ? (void)(REX_STORE_D_F64BE(r, d, f)) : (void)0)
 #define BANJO_HOT_STORE_D_F64BE_C(r, d, f) \
-  (s.Note((u32)(r) + (u32)(d), 8) ? (void)(REX_STORE_D_F64BE(r, d, f), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+  (s.Note((u32)(r) + (u32)(d), 8) ? (void)(REX_STORE_D_F64BE(r, d, f), REX_CARD((u32)(r) + REX_CARD_D0(d))) : (void)0)
 // renut-ultimate (2026-12-09, game-code idea 88; tools/single_stores.py): a plain conversion's single stored from the
 // vector unit, as the 32-bit ones.
 #define BANJO_HOT_STORE_F32BE(x, f) (s.Note((u32)(x), 4) ? (void)(REX_STORE_F32BE(x, f)) : (void)0)
 #define BANJO_HOT_STORE_F32BE_C(x, f) (s.Note((u32)(x), 4) ? (void)(REX_STORE_F32BE(x, f), REX_CARD(x)) : (void)0)
 #define BANJO_HOT_STORE_D_F32BE(r, d, f) (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32BE(r, d, f)) : (void)0)
 #define BANJO_HOT_STORE_D_F32BE_C(r, d, f) \
-  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32BE(r, d, f), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32BE(r, d, f), REX_CARD((u32)(r) + REX_CARD_D0(d))) : (void)0)
 // sasrt-nx (2026-11-11, port 74; its idea 52): a prefetch of the guest node a pointer-chasing loop just loaded
 // (tools/localize_native.py, PREFETCH). A hint: it cannot fault. CMake SASRT_HOT_PREFETCH=OFF: nothing.
 // ssasr-nx (2026-11-26, the non-exact batch row 3; tools/ssasr_copy_rewrites.py): a stack word's load back across stores
@@ -336,7 +361,11 @@ void MemoRegister(MemoSite* site, uint32_t addr);
 #if defined(SASRT_HOT_PREFETCH_OFF)
 #define REX_PREFETCH_GUEST(a) ((void)0)
 #else
+#if defined(__SWITCH__)  // port 1291, idea 850: the host pointer the accesses of the same register use right behind it
+#define REX_PREFETCH_GUEST(a) __builtin_prefetch(REX_ADDR_D((u32)(a), 0))
+#else
 #define REX_PREFETCH_GUEST(a) __builtin_prefetch(REX_RAW_ADDR((u32)(a)))
+#endif
 #endif
 #endif
 // sasrt-nx (2026-11-11, port 74; its idea 39): tools/localize_native.py's store-card runs; nothing unless

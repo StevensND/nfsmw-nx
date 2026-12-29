@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>  // port 1696
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -116,6 +117,13 @@ class WindowedAppContext {
   // matter if has quit already or not, as that's the intention anyway.
   void RequestDeferredQuit() {
     CallInUIThreadDeferred([this] { QuitFromUIThread(); });
+  }
+
+  // Port 1696 (host code round, 2026-12-27): asks the UI loop itself to call `tick` every `period`, between its other work (UI thread only; an
+  // empty function ends it). False: this platform's loop has no such thing, and the caller posts functions from a thread of its own.
+  virtual bool SetTick(std::function<void()> tick, std::chrono::milliseconds period) {
+    (void)tick, (void)period;
+    return false;
   }
 
  protected:

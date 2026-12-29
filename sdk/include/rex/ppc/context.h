@@ -85,7 +85,36 @@ struct XERRegister {
   uint8_t so;
   uint8_t ov;
   uint8_t ca;
+#if !defined(REX_XER_THREE_BYTES)
+  // i1425: a fourth byte nobody names, so a copy of the struct is one 32-bit load and store, not a halfword and a byte. In the
+  // context it lies in the padding before `reserved`: no other field moves. REX_XER_THREE_BYTES: the old struct.
+  uint8_t unused;
+#endif
 };
+
+//=============================================================================
+// Link Register
+//=============================================================================
+
+#if !defined(REX_LR_HOST_ORDER)
+/**
+ * i1424: the link register as the guest's memory holds it (big-endian). The guest's code only moves it between here and its stack
+ * frame (mflr r12; stw r12,-8(r1) ... lwz r12,-8(r1); mtlr r12), so the two byte swaps of each move cancel. Every use by name keeps
+ * its meaning: reading gives the address, assigning takes one. Only the low 32 bits are held: a guest address has no more.
+ * An aggregate without constructors: PPCContext stays trivially copyable. REX_LR_HOST_ORDER: a plain uint64_t again.
+ */
+struct LinkRegister {
+  uint64_t raw;
+  operator uint64_t() const noexcept { return __builtin_bswap32(static_cast<uint32_t>(raw)); }
+  LinkRegister& operator=(uint64_t address) noexcept {
+    raw = __builtin_bswap32(static_cast<uint32_t>(address));
+    return *this;
+  }
+};
+static_assert(sizeof(LinkRegister) == 8);
+#else
+using LinkRegister = uint64_t;
+#endif
 
 //=============================================================================
 // Condition Register (CR) Field
@@ -388,10 +417,19 @@ using PPCFPSCRRegister = rex::ppc::FPSCRRegister;
 //=============================================================================
 
 struct alignas(0x40) PPCContext {
+#if !defined(REX_CTX_OLD_ORDER)
+  // i1424: lr, r1, r3, r4 .. in a row: what a prologue reads and an exit writes together shares an ldp / stp. r2, which no
+  // compiler-made code uses, takes lr's old place, so every field from r4 on stays where it was. REX_CTX_OLD_ORDER: as before.
+  PPCRegister r0;
+  rex::ppc::LinkRegister lr;
+  PPCRegister r1;
+  PPCRegister r3;
+#else
   PPCRegister r3;
   PPCRegister r0;
   PPCRegister r1;
   PPCRegister r2;
+#endif
   PPCRegister r4;
   PPCRegister r5;
   PPCRegister r6;
@@ -421,7 +459,11 @@ struct alignas(0x40) PPCContext {
   PPCRegister r30;
   PPCRegister r31;
 
-  uint64_t lr;
+#if !defined(REX_CTX_OLD_ORDER)
+  PPCRegister r2;
+#else
+  rex::ppc::LinkRegister lr;
+#endif
   PPCRegister ctr;
   PPCXERRegister xer;
   PPCRegister reserved;

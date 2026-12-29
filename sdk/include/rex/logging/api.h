@@ -15,6 +15,9 @@
 
 #include <filesystem>
 #include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
 
 #include <rex/cvar.h>
 
@@ -123,6 +126,110 @@ std::span<const LogCategoryEntry> GetAllCategories();
  * @return          Raw pointer to the spdlog logger (not owning).
  */
 spdlog::logger* GetLoggerRaw(LogCategoryId category);
+
+/* =========================================================================
+   A log statement's test and its call (port 1492, host code round, 2026-12-27; the macros of macros.h)
+   =========================================================================
+   A statement was, where it stands: the category's first-use static, a call for the logger, its null and level tests,
+   the source location built on the stack, and a call into a template of about 800 bytes for each list of argument types.
+   Thousands of them stand in a port, many in functions that run every frame.
+
+   Now: one byte a category holds the lowest level its logger writes (LogWanted: a load and a compare; nothing is called,
+   so no register is given up for it), and the rest is out of line: LogOut takes the arguments, small ones by value, and
+   only lists them; LogWrite (logging.cpp) does the work once for the whole program. What spdlog's own templates did
+   there still stands there: the level asked again, the text, the sinks, its catch of a formatter's exception.
+
+   logging.cpp keeps the byte at every place that makes a logger or sets a level (SetCategoryLevel, SetAllLevels,
+   SetRootLevel, InitLogging). A level set on the spdlog logger itself is not seen by the statements.
+   ========================================================================= */
+#ifndef REX_LOG_OUT_OF_LINE
+#if defined(__SWITCH__)
+#define REX_LOG_OUT_OF_LINE 1
+#else
+#define REX_LOG_OUT_OF_LINE 0  // (the bytes would have to cross a DLL's border)
+#endif
+#endif
+
+#if REX_LOG_OUT_OF_LINE
+/** Categories with a byte; a later one always asks its logger. */
+inline constexpr size_t kLogGates = 32;
+/** The lowest level each category's logger writes: 0 while there is no logger yet (LogWrite makes them). */
+extern __attribute__((visibility("hidden"))) uint8_t g_log_gate[kLogGates];
+
+inline bool LogWanted(LogCategoryId category, spdlog::level::level_enum level) {
+  // (one byte, volatile: the plain load a relaxed atomic one is, which GCC gives an instruction more for its address)
+  return category.id >= kLogGates || unsigned(level) >= *static_cast<const volatile uint8_t*>(&g_log_gate[category.id]);
+}
+
+/** What a statement knows of itself: constant data, two instructions to name (its text and its arguments do not fit). */
+struct LogSite {
+  const char* file;
+  const char* function;
+  uint32_t line;
+  spdlog::level::level_enum level;
+};
+
+[[gnu::cold]] void LogWrite(const LogSite& site, LogCategoryId category, fmt::string_view format,
+                            fmt::format_args args) noexcept;
+[[gnu::cold]] void LogText(const LogSite& site, LogCategoryId category, fmt::string_view text) noexcept;
+
+namespace detail {
+template <typename T>
+inline constexpr bool kLogByValue = std::is_trivially_copy_constructible_v<T> && std::is_trivially_destructible_v<T> &&
+                                    !std::is_array_v<T> && !std::is_function_v<T> && !std::is_abstract_v<T> &&
+                                    sizeof(T) <= 16;
+template <typename T, typename... U>
+inline constexpr bool kLogOneOf = (std::is_same_v<T, U> || ...);
+template <typename T>  // (not bool or a character: fmt writes those another way)
+inline constexpr bool kLogNumber = kLogOneOf<T, signed char, unsigned char, short, unsigned short, int, unsigned,
+                                             long, unsigned long, long long, unsigned long long>;
+
+/** What LogOut takes for an argument A: what fmt itself makes of it where that is a value (one LogOut for many lists). */
+template <typename A>
+struct LogPass {
+  using T = std::remove_cvref_t<A>;
+  static auto Of() {
+    if constexpr (kLogNumber<T>) {  // the four integers fmt knows
+      if constexpr (sizeof(T) < 8)
+        return std::type_identity<std::conditional_t<std::is_signed_v<T>, int, unsigned>>{};
+      else
+        return std::type_identity<std::conditional_t<std::is_signed_v<T>, long long, unsigned long long>>{};
+    } else if constexpr (std::is_same_v<std::decay_t<T>, char*> || std::is_same_v<std::decay_t<T>, const char*>) {
+      return std::type_identity<const char*>{};  // (an array of char too: fmt reads it to its 0)
+    } else if constexpr (std::is_same_v<T, std::string>) {
+      return std::type_identity<std::string_view>{};
+    } else if constexpr (kLogByValue<T>) {
+      return std::type_identity<T>{};
+    } else {
+      return std::type_identity<std::remove_reference_t<A>&>{};
+    }
+  }
+  using type = typename decltype(Of())::type;
+};
+
+template <typename... P>
+[[gnu::cold, gnu::noinline]] void LogOut(const LogSite& site, LogCategoryId category, const char* format,
+                                         size_t format_size, P... args) noexcept {
+  LogWrite(site, category, fmt::string_view(format, format_size), fmt::make_format_args(args...));
+}
+}  // namespace detail
+
+/** The overloads of spdlog::logger::log: a format string with its arguments, a text as it is, any other value. */
+template <typename... A>
+[[gnu::always_inline]] inline void LogAt(const LogSite& site, LogCategoryId category,
+                                          fmt::format_string<A...> format, A&&... args) {
+  const fmt::string_view text = format;
+  detail::LogOut<typename detail::LogPass<A>::type...>(site, category, text.data(), text.size(), args...);
+}
+[[gnu::always_inline]] inline void LogAt(const LogSite& site, LogCategoryId category, fmt::string_view text) {
+  LogText(site, category, text);
+}
+template <typename T>
+  requires(!spdlog::is_convertible_to_any_format_string<const T&>::value)
+[[gnu::always_inline]] inline void LogAt(const LogSite& site, LogCategoryId category, const T& value) {
+  LogAt(site, category, "{}", value);
+}
+#endif  // REX_LOG_OUT_OF_LINE
 
 /**
  * Get the shared logger pointer for a category.

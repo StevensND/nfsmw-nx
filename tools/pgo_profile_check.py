@@ -7,7 +7,8 @@ drops most of the rest, and the build says nothing (-Wno-missing-profile and -Wn
 functions are normal). PGR4's first BOLT-layout build was made that way: 8.81 us a draw on its render thread against 5.2.
 
 This compiles a few of the build's sources again with those warnings on, each into a folder of its own (nothing in the
-build changes), and counts what they say. A function changed since the training run is counted too.
+build changes), and counts what they say. A function changed since the training run is counted too. One that only stands at
+another line ("source locations ... have changed") keeps its counts, GCC uses them: it is shown and is no loss (port 2082).
 
     python tools/pgo_profile_check.py BUILD_DIR [source.cpp ...]      (default: three of the renderer's)
 Exit 1 when a source lost a tenth of its functions or more.
@@ -41,11 +42,13 @@ def checked(command, work):
 
 
 def count(text):
-    """(functions the profile does not have, functions whose place or shape changed, the profile file itself missing)."""
+    """(functions the profile does not have, functions whose shape changed, the profile file itself missing, functions that
+    only moved)."""
     missing = set(re.findall(r"profile for function '([^\n]*?)' not found in profile data", text))
-    changed = set(re.findall(r"(?:source locations|control flow|number of counters|profile data)[^\n]*?for function "
+    changed = set(re.findall(r"(?:control flow|number of counters|profile data)[^\n]*?for function "
                              r"'([^\n]*?)'", text)) - missing
-    return len(missing), len(changed), 'profile count data file not found' in text
+    moved = set(re.findall(r"source locations[^\n]*?for function '([^\n]*?)'", text)) - missing - changed
+    return len(missing), len(changed), 'profile count data file not found' in text, len(moved)
 
 
 def main():
@@ -76,11 +79,11 @@ def main():
                 nm = subprocess.run(['C:/devkitPro/devkitA64/bin/aarch64-none-elf-gcc-nm', '--defined-only',
                                      os.path.join(work, obj[0])], capture_output=True, text=True).stdout
                 functions = len(re.findall(r' [TtWw] ', nm))
-        missing, changed, no_file = count(r.stdout + r.stderr)
+        missing, changed, no_file, moved = count(r.stdout + r.stderr)
         lost = no_file or not made or (missing + changed) * 10 >= max(functions, 1)
         bad |= lost
-        print('%-22s %4d functions, %3d not in the profile, %3d changed since%s%s' % (
-            source, functions, missing, changed, ', NO PROFILE FILE' if no_file else '', '   LOST' if lost else ''))
+        print('%-22s %4d functions, %3d not in the profile, %3d changed since, %3d only moved%s%s' % (
+            source, functions, missing, changed, moved, ', NO PROFILE FILE' if no_file else '', '   LOST' if lost else ''))
         if not made:
             print((r.stdout + r.stderr)[-600:])
     if bad:

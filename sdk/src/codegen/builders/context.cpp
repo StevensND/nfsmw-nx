@@ -111,6 +111,29 @@ bool BuilderContext::keepsNonArgumentsInCtx(const FunctionNode& function) const 
          name.rfind("__rest", 0) == 0;
 }
 
+// Port 1047 (Street12-NX, sims3-nx, 2026-12-26). share_registers says that a function reads registers its caller holds. Two kinds of
+// function do: a piece split off its owner, which works on the owner's frame (the owner's __save* call was not emitted either, so nothing
+// may restore from there), and a whole function, one of the shader compiler's or an SEH funclet, that reads a register before it writes
+// it. The second kind saves and restores the registers it uses, and its helpers' calls were dropped as well: it returned with its own
+// values in ctx, and a caller took them back into its registers (36 calls in Katamari; The Sims 3's shader compiler crashed).
+// Such a function starts with the call of its save helper: there the calls stay, on its own frame, as in the guest's code.
+bool BuilderContext::sharesButSavesItself() const {
+  if (!config().shareRegistersOwnSaves || !fn.sharesRegisters())
+    return false;
+  for (uint32_t at = 0; at < 16 * 4 && at < fn.size(); at += 4) {
+    const uint8_t* p = emitCtx.binary.translate(fn.base() + at);
+    if (!p)
+      return false;
+    const uint32_t word = uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+    const uint32_t op = word >> 26;
+    if (op != 16 && op != 18 && op != 19)
+      continue;
+    const auto* target = op == 18 && (word & 1) ? findCallTarget(fn.base() + at) : nullptr;
+    return target && target->isFunction() && target->asFunction()->name().rfind("__save", 0) == 0;
+  }
+  return false;
+}
+
 std::string BuilderContext::r(size_t index) {
   if ((localizeNonArguments() && (index == 0 || index == 2 || index == 11 || index == 12)) ||
       (localizeNonVolatiles() && index >= 14 && !config().nonVolatileKept('r', index))) {
@@ -237,6 +260,38 @@ const CallTarget* BuilderContext::findCallTarget(uint32_t site) const {
   return nullptr;
 }
 
+std::string BuilderContext::calleeName(const CallTarget& target) const {
+  if (target.isFunction())
+    return target.asFunction()->name();
+  if (!target.isImport())
+    return {};
+  const auto& importTarget = std::get<CallTarget::ToImport>(target.value);
+  std::string func_name;
+
+  // Try to resolve ordinal to actual function name
+  auto at_pos = importTarget.name.find('@');
+  if (at_pos != std::string::npos && emitCtx.resolver) {
+    auto lib_name = importTarget.name.substr(0, at_pos);
+    auto ordinal_str = importTarget.name.substr(at_pos + 1);
+    uint16_t ordinal = static_cast<uint16_t>(std::stoul(ordinal_str));
+
+    auto* exp = emitCtx.resolver->GetExportByOrdinal(lib_name + ".xex", ordinal);
+    if (!exp)
+      exp = emitCtx.resolver->GetExportByOrdinal(lib_name, ordinal);
+
+    if (exp) {
+      func_name = "__imp__" + std::string(exp->name);
+    }
+  }
+
+  if (func_name.empty()) {
+    func_name = "__imp__" + importTarget.name;
+    std::replace(func_name.begin(), func_name.end(), '@', '_');
+    std::replace(func_name.begin(), func_name.end(), '.', '_');
+  }
+  return func_name;
+}
+
 void BuilderContext::emit_function_call(uint32_t address) {
   const auto& cfg = config();
 
@@ -270,9 +325,10 @@ void BuilderContext::emit_function_call(uint32_t address) {
 
       // Handle save/restore helpers. Gated on the global setting, not this
       // function's localization: a share_registers function still elides them
-      // (it works on its owner's frame). Only a non_volatile_as_local_exclude
-      // function calls them; the helper bodies keep ctx for it.
-      if (cfg.nonVolatileRegistersAsLocalVariables && !keepsNonVolatilesInCtx() &&
+      // (it works on its owner's frame), unless it has a frame of its own (port
+      // 1047, sharesButSavesItself). A non_volatile_as_local_exclude function
+      // calls them too; the helper bodies keep ctx for both.
+      if (cfg.nonVolatileRegistersAsLocalVariables && !keepsNonVolatilesInCtx() && !sharesButSavesItself() &&
           (name.find("__rest") == 0 || name.find("__save") == 0) && !helperCoversKeptRegister(name)) {
         // print nothing - these are handled by local variable tracking
         return;
@@ -313,31 +369,7 @@ void BuilderContext::emit_function_call(uint32_t address) {
     }
 
     if (target->isImport()) {
-      const auto& importTarget = std::get<CallTarget::ToImport>(target->value);
-      std::string func_name;
-
-      // Try to resolve ordinal to actual function name
-      auto at_pos = importTarget.name.find('@');
-      if (at_pos != std::string::npos && emitCtx.resolver) {
-        auto lib_name = importTarget.name.substr(0, at_pos);
-        auto ordinal_str = importTarget.name.substr(at_pos + 1);
-        uint16_t ordinal = static_cast<uint16_t>(std::stoul(ordinal_str));
-
-        auto* exp = emitCtx.resolver->GetExportByOrdinal(lib_name + ".xex", ordinal);
-        if (!exp)
-          exp = emitCtx.resolver->GetExportByOrdinal(lib_name, ordinal);
-
-        if (exp) {
-          func_name = "__imp__" + std::string(exp->name);
-        }
-      }
-
-      if (func_name.empty()) {
-        func_name = "__imp__" + importTarget.name;
-        std::replace(func_name.begin(), func_name.end(), '@', '_');
-        std::replace(func_name.begin(), func_name.end(), '.', '_');
-      }
-
+      const std::string func_name = calleeName(*target);
       emitCtx.reference(func_name);
       println("\t{}(ctx, base);", func_name);
       return;

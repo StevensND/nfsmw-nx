@@ -100,7 +100,7 @@ class XFile : public XObject {
                  uint32_t* out_bytes_written, uint32_t apc_context);
 
   X_STATUS SetLength(size_t length);
-  X_STATUS Rename(const std::filesystem::path& file_path);
+  X_STATUS Rename(const std::filesystem::path& file_path, bool replace_existing);
 
   // What NtFlushBuffersFile asks for. It does not touch the file position or state.
   X_STATUS Flush() { return file_->Flush(); }
@@ -112,7 +112,7 @@ class XFile : public XObject {
   // file signalled), for a caller that writes the I/O status block first, as NT does (xboxkrnl_io.cpp NtReadFile).
   void CompleteIo(uint32_t apc_context, uint32_t num_bytes, X_STATUS status);
 
-  bool Save(stream::ByteStream* stream) override;
+  bool Save(stream::ByteStream* stream);
   static object_ref<XFile> Restore(KernelState* kernel_state, stream::ByteStream* stream);
 
   bool is_synchronous() const { return is_synchronous_; }

@@ -788,7 +788,7 @@ PrintPass::visit(Function *fn)
 
    if (!fn->outs.empty())
       PRINT_IR("out");
-   for (std::deque<ValueRef>::iterator it = fn->outs.begin();
+   for (ValueRefDeque::iterator it = fn->outs.begin();
         it != fn->outs.end();
         ++it) {
       it->get()->print(str, sizeof(str), typeOfSize(it->get()->reg.size));
@@ -797,7 +797,7 @@ PrintPass::visit(Function *fn)
 
    if (!fn->ins.empty())
       PRINT_IR("%s%sin", colour[TXT_DEFAULT], fn->outs.empty() ? "" : ", ");
-   for (std::deque<ValueDef>::iterator it = fn->ins.begin();
+   for (ValueDefDeque::iterator it = fn->ins.begin();
         it != fn->ins.end();
         ++it) {
       it->get()->print(str, sizeof(str), typeOfSize(it->get()->reg.size));

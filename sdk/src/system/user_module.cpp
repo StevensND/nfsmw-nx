@@ -410,17 +410,6 @@ X_STATUS UserModule::GetOptHeader(const memory::Memory* memory, const xex2_heade
   return X_STATUS_SUCCESS;
 }
 
-bool UserModule::Save(stream::ByteStream* stream) {
-  if (!XModule::Save(stream)) {
-    return false;
-  }
-
-  // A lot of the information stored on this class can be reconstructed at
-  // runtime.
-
-  return true;
-}
-
 object_ref<UserModule> UserModule::Restore(KernelState* kernel_state, stream::ByteStream* stream,
                                            const std::string_view path) {
   auto module = new UserModule(kernel_state);

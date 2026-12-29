@@ -19,8 +19,8 @@
 #include <rex/filesystem/device.h>
 #include <rex/filesystem/entry.h>
 #include <rex/filesystem/file.h>
+#include <rex/filesystem/fs_lock.h>  // port 1013
 #include <rex/cvar.h>
-#include <rex/thread/mutex.h>
 
 REXCVAR_DECLARE(bool, allow_game_relative_writes);
 
@@ -49,7 +49,7 @@ class VirtualFileSystem {
                     FileAction* out_action);
 
  private:
-  rex::thread::global_critical_region global_critical_region_;
+  fs_critical_region fs_region_;  // port 1013: the file system's own lock
   std::vector<std::unique_ptr<Device>> devices_;
   std::unordered_map<std::string, std::string> symlinks_;
 

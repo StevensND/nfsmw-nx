@@ -21,6 +21,7 @@
 #include "../me/me_verify.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -28,10 +29,12 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
 
+#include <rex/cold_sort.h>  // port 1499
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
@@ -143,7 +146,7 @@ void StaleReadersReport() {
       rows.push_back({pc, g_stale_reader_n[i].load(std::memory_order_relaxed)});
   if (rows.empty())
     return;
-  std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.n > b.n; });
+  rex::ColdSort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.n > b.n; });
   std::string top;
   for (size_t i = 0; i < rows.size() && i < 40; ++i)
     top += fmt::format(" {:#x} x{};", rows[i].pc, rows[i].n);
@@ -246,11 +249,14 @@ std::atomic<uint64_t> g_lr_write_mismatches{0};
 std::atomic<uint64_t> g_stack_fwd_mismatches{0};  // port 121
 std::atomic<uint64_t> g_call_fwd_mismatches{0};   // ssasr-nx (loads batch, idea 4)
 
-// One call site: (function address << 32) | ordinal. Up to four targets are told apart; the rest is "other".
+// One call site: (function address << 32) | ordinal. Up to 64 targets are told apart; the rest is "other". (Codegen batch
+// 9, idea 5814: it was the first four a site met from the boot on. In a level 81 % of the calls through the shared words
+// were "other", so the list of promotions could not name the target a busy site had there.)
+constexpr int kSiteTargets = 64;
 struct Site {
   uint64_t total = 0;
-  uint32_t target[4] = {};
-  uint64_t count[4] = {};
+  uint32_t target[kSiteTargets] = {};  // a target moves up when it passes the one in front of it
+  uint64_t count[kSiteTargets] = {};
   uint64_t other = 0;
 };
 constexpr size_t kStripes = 64;
@@ -360,21 +366,30 @@ extern "C" void RexPromotedMismatch(unsigned target) noexcept {
 extern "C" void RexIndirectCensus(unsigned function, unsigned site, unsigned target) noexcept {
   // culdcept-nx (2026-11-19): a call through a pointer outside the image (a null vtable entry, a callback never set)
   // names its guest function and site before the dispatcher's "unregistered function" stop, which names only the target.
-  if (target < 0x82000000u || target >= 0x84000000u) [[unlikely]]
-    REXLOG_ERROR("[census] indirect call to {:08X} from sub_{:08X} (site {:08X})", target, function, site);
+  // Port 1157 (spongebob-nx, 2026-12-26): each such target once at a site (it was every call): a game with a module loaded at
+  // 0x88000000 filled the log with its ordinary calls.
+  const auto outside = [&] {
+    if (target < 0x82000000u || target >= 0x84000000u) [[unlikely]]
+      REXLOG_ERROR("[census] indirect call to {:08X} from sub_{:08X} (site {:08X})", target, function, site);
+  };
   const uint64_t key = (uint64_t(function) << 32) | site;
   Stripe& stripe = g_stripes[(key * 0x9E3779B97F4A7C15ull) >> 58];
   std::lock_guard<std::mutex> lock(stripe.mutex);
   Site& s = stripe.sites[key];
   ++s.total;
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < kSiteTargets; ++i) {
     if (s.target[i] == target || s.count[i] == 0) {
       s.target[i] = target;
-      ++s.count[i];
+      if (s.count[i]++ == 0) {
+        outside();
+      } else if (i != 0 && s.count[i] > s.count[i - 1]) {
+        std::swap(s.target[i], s.target[i - 1]);
+        std::swap(s.count[i], s.count[i - 1]);
+      }
       return;
     }
   }
-  ++s.other;
+  if (s.other++ < 16) outside();
 }
 
 namespace {
@@ -629,13 +644,13 @@ void CodegenChecksReport(int seconds) {
     std::lock_guard<std::mutex> lock(stripe.mutex);
     for (const auto& [key, site] : stripe.sites) rows.push_back({key, site});
   }
-  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+  rex::ColdSort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
     return a.site.total != b.site.total ? a.site.total > b.site.total : a.key < b.key;
   });
   uint64_t calls = 0, single = 0, single_calls = 0, top_calls = 0;
   for (const Row& r : rows) {
     calls += r.site.total;
-    const uint64_t top = *std::max_element(r.site.count, r.site.count + 4);
+    const uint64_t top = *std::max_element(r.site.count, r.site.count + kSiteTargets);
     top_calls += top;
     if (top == r.site.total) {
       ++single;
@@ -656,7 +671,7 @@ void CodegenChecksReport(int seconds) {
     for (const Row& r : rows) {
       std::fprintf(f, "%08X %u %llu", unsigned(r.key >> 32), unsigned(r.key & 0xFFFFFFFFu),
                    static_cast<unsigned long long>(r.site.total));
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < kSiteTargets; ++i) {
         if (r.site.count[i]) {
           std::fprintf(f, " %08X:%llu", r.site.target[i], static_cast<unsigned long long>(r.site.count[i]));
         }
@@ -730,3 +745,28 @@ void CodegenChecksReport(int) {
 }  // namespace banjo
 
 #endif
+
+// Batch 10, idea 3603x (tools/trusted_calls.py; CMake RENUT_TRUSTED_CALLS_VERIFY): a virtual call that the unverified build would have sent to
+// its one known target wanted another. The call goes right (the caller takes its slow way); each (site, function wanted) is named once.
+extern "C" __attribute__((cold, noinline)) bool RexTrustedMiss(unsigned function, unsigned site, unsigned target, unsigned went_to) noexcept {
+  static std::mutex mutex;
+  static std::vector<std::array<unsigned, 3>> seen;
+  static std::atomic<uint64_t> misses{0};
+  const uint64_t n = misses.fetch_add(1, std::memory_order_relaxed) + 1;
+  bool first = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    const std::array<unsigned, 3> key{function, site, went_to};
+    if (seen.size() < 1024 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+      seen.push_back(key);
+      first = true;
+    }
+  }
+  if (first) {
+    ::me::native::VerifyDifference();
+    REXLOG_ERROR("[enhancements] DIFFERENCE: trusted call: sub_{:08X} site {} wanted {:08X}, the list says {:08X} always (miss {} of the run): "
+                 "leave this site out, or this game without RENUT_TRUSTED_CALLS",
+                 function, site, went_to, target, n);
+  }
+  return false;
+}

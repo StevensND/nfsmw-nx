@@ -1,0 +1,10 @@
+# Port 1182 (mf2_nx, MasaGratoR, 2026-12-26; tools/deko3d_glsl_opt.py pass maskgate): pixel shaders whose work is multiplied away by
+# a 0 / 1 mask (an edge AA's neighbourhood, a masked blur, a light's back side), put into a branch on the mask.
+#
+#   HASH [level0] [the mask's text, or part of it, as the pass's input has it: float(g_UboPixel.v[70u].x > _30.w)]
+#
+# Without the text the comparison that hides the most work is taken. level0: the shader's textures have one level, so fetches
+# that take their level from the pixels around them may move into the branch as well.
+# It acts with banjo_deko3d_light_branch = true (constant 911; in-run A/B 15). List a shader only when the console's GPU
+# profile shows that it is faster: where the mask is seldom 0 the branch costs (mf2_nx: an edge AA 2.15 -> 1.87 ms, four of six
+# lights slower). Empty in the base.

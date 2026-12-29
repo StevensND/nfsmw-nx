@@ -31,14 +31,17 @@ breaks the game visibly. REX_LEAF_DEAD_KEEP (BANJO_GEN_LEAF_DEAD=OFF) writes the
 """
 import argparse
 import collections
+import functools
 import glob
 import os
 import re
 import struct
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guest_image  # noqa: E402  (port 1043)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENTRY_POINT = 0x826F46F0  # banjo-nx: the image's PE header (AddressOfEntryPoint 0x6F46F0 + base 0x82000000; title update 3, the base's 0x82718798)
 
 
 def R(n):
@@ -75,6 +78,11 @@ fmul fmuls fnabs fneg fnmadd fnmadds fnmsub fnmsubs frsp fsel fsqrt fsqrts fsub 
 mfctr mfxer mulhw mulhwu mulhd mulhdu mulld mulli mullw neg nor not or orc ori oris rldicl rldicr rldic rldcl rotldi
 rotlw rotlwi rlwinm rlwnm sld slw srad sradi sraw srawi srd srw subf subfc subfe subfic subfme subfze xor xori xoris
 mr li lis extlwi extrwi slwi srwi sldi srdi clrrwi clrrdi'''.split())
+# Port 1039 (clos2-nx f2409c32b and burnout-nx, 2026-12-25): three the table lacked, so each read every register: the estimates fres
+# and frsqrte, and nand. RENUT_LIVENESS_MORE_FORMS=0: as before (tools/reg_liveness.py reads the same switch).
+MORE_FORMS = os.environ.get('RENUT_LIVENESS_MORE_FORMS', '1') != '0'
+if MORE_FORMS:
+    WRITE_FIRST |= {'fres', 'frsqrte', 'nand'}
 ADDI_FORMS = {'addi', 'addis', 'la'}                    # rA = r0 is the literal 0
 READ_DEST = {'rlwimi', 'rldimi', 'insrwi', 'inslwi', 'insrdi'}
 LOADS = set('''lbz lbzu lbzux lbzx ld ldarx ldbrx ldu ldux ldx lfd lfdu lfdux lfdx lfs lfsu lfsux lfsx lha lhau lhaux
@@ -98,6 +106,7 @@ def address_operand(op):
     return 0 if reg in ('r0', '0') else regs(reg)
 
 
+@functools.lru_cache(maxsize=None)  # port 1045: a tree repeats the same instructions; the answer depends on the text only
 def defuse(mn, operands):
     """(written, read) register masks of one guest instruction; unknown forms read everything and write nothing."""
     base = mn.rstrip('.').rstrip('+-')
@@ -170,6 +179,8 @@ def resolve_stubs(lines):
     instruction comments: the nodes and the statements stay aligned."""
     target = {}
     for i, line in enumerate(lines):
+        if not line.startswith('loc_'):  # port 1045 (STUB_LABEL's own first characters)
+            continue
         m = STUB_LABEL.match(line)
         if not m:
             continue
@@ -267,11 +278,12 @@ def parse_function(lines):
     pending_labels = []
     cur = None
     for line in lines:
-        m = LABEL.match(line)
+        # (Port 1045: LABEL's and COMMENT's own first characters are looked at before the expressions: a third of the time.)
+        m = LABEL.match(line) if line.startswith('loc_') else None
         if m:
             pending_labels.append(m.group(1))
             continue
-        m = COMMENT.match(line)
+        m = COMMENT.match(line) if line.startswith('\t// ') else None
         if m:
             d, u = defuse(m.group(1), m.group(2))
             cur = len(nodes)
@@ -290,6 +302,14 @@ def parse_function(lines):
         falls = True
         targets = []
         text = ' '.join(chunk)
+        if not MID_ASM_HOOKS and not ('(ctx, base)' in text or 'goto loc_' in text or 'return;' in text or 'ppc_' in text or
+                                      'REX_CALL_INDIRECT' in text or 'REX_PROMOTED' in text or 'switch (' in text):
+            # Port 1045 (gracemeria-nx): nothing the loop below looks for, as in most instructions: on to the next one.
+            if i + 1 < end:
+                node.succ = [i + 1]
+            else:
+                node.exit = True
+            continue
         if 'switch (' in text:
             targets += GOTO.findall(text)
             falls = False
@@ -394,10 +414,18 @@ def sections(img):
 
 COPY_LISTS = {os.path.normcase(os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', n))
               for n in ('localized.txt', 'localized_bulk.txt')}
+# Port 1267 (after MPayne3-nx, maafeu, 2026-12-26): the files whose lines are rules about loads and stores, not calls (address_taken).
+# prefetch_ab.txt (port 798) and prefetch_rules.txt (blur-nx's M-19) were missing: the first alone made five of Beautiful
+# Katamari's hottest functions "taken" (822470D0, 822683D0, 822772C0, 8227A280, 82288400: every register live at their returns).
+RULE_FILES = ('prefetch_ahead.txt', 'silent_stores.txt', 'prefetch_ab.txt', 'prefetch_rules.txt', 'skip_rules.txt')
 NON_HOOK_LIST = os.path.normcase(os.path.join(ROOT, 'app', 'indirect_promotions.txt'))  # blur-nx (2026-11-12): below
 # renut-ultimate (2026-12-09, game-code idea 72): the polymorphic sites' list names call sites' functions too, hooking
 # nothing (its functions read as named by a source made their LiveOut everything).
 NON_HOOK_LIST_NO_CACHE = os.path.normcase(os.path.join(ROOT, 'app', 'indirect_no_cache.txt'))
+# Port 1833 (2026-12-28): three more lists of the generator's own that hook and call nothing: the busy calls by name (its callers
+# and callees: 45 functions more "taken", 37 of Beautiful Katamari's 129 hand natives with every register live at their end), the
+# busy indirect sites and the polling loops. tools/tests/generator_lists_test.py asks that every app/*.txt is named here.
+GENERATOR_LISTS = tuple(os.path.normcase(os.path.join(ROOT, 'app', n)) for n in ('busy_calls.txt', 'indirect_busy.txt', 'spin_waits.txt'))
 # ssasr-nx (2026-11-27, loads batch M3): mentions that name a function without calling it, left out of address_taken's
 # scan: the natives' lists (hand.txt, ssasr_natives.txt: a native runs for the same direct callers, like a copy's hook;
 # but hand.txt's calls= names stay: a hand-written native calls those from C++, which may read anything after them),
@@ -460,31 +488,20 @@ def calling_text(path, text):
         return s
     if not path.endswith(('.cpp', '.h', '.hpp', '.inc', '.c')):
         return text
-    out = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if text.startswith('//', i):
-            j = text.find('\n', i)
-            j = n if j < 0 else j
-        elif text.startswith('/*', i):
-            j = text.find('*/', i + 2)
-            j = n if j < 0 else j + 2
-        elif c in '"\'' and not (c == '\'' and i > 0 and text[i - 1].isalnum()):  # (not a digit separator: 0x8200'0000)
-            j = i + 1
-            while j < n and text[j] != c and text[j] != '\n':
-                j += 2 if text[j] == '\\' else 1
-            j = min(n, j + 1)
-        else:
-            out.append(c)
-            i += 1
-            continue
-        out.append(re.sub(r'[^\n]', ' ', text[i:j]))
-        i = j
-    return re.sub(r'\bkNative_[0-9A-Fa-f]{8}\b', lambda m: ' ' * len(m.group(0)), ''.join(out))
+    text = NOT_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), text)
+    return re.sub(r'\bkNative_[0-9A-Fa-f]{8}\b', lambda m: ' ' * len(m.group(0)), text)
+
+
+# Port 1045 (gracemeria-nx, 2026-12-26): a comment, a string or a character literal (not a digit separator: 0x8200'0000; a
+# literal ends at the line's end at the latest). calling_text() went over the sources one character at a time, half of every
+# analysis' time; tools/tests/post_codegen_speed_test.py holds that loop and compares the two.
+NOT_CODE = re.compile(r'//[^\n]*|/\*(?:[\s\S]*?\*/|[\s\S]*)|'
+                      r'"(?:\\[\s\S]|[^"\\\n])*\\?["\n]?|(?<![^\W_])\'(?:\\[\s\S]|[^\'\\\n])*\\?[\'\n]?')
+
+
 # sasrt-nx (2026-11-11, port 74; its idea 37): every function's LiveOut, for tools/localize_native.py (a copy writes back
 # at a return only the volatile registers a caller can read).
-LIVE_OUT_JSON = os.path.join(ROOT, 'out', 'leaf_live_out.json')
+LIVE_OUT_JSON = os.path.join(ROOT, 'out', 'leaf_live_out.json')  # (--live-out: another file)
 
 
 def address_taken(gen, image, starts, bodies):
@@ -521,7 +538,14 @@ def address_taken(gen, image, starts, bodies):
                     a = ((hi16 << 16) | (lo16 & 0xFFFF)) if m.group(1) == 'ori' else ((hi16 << 16) + lo16) & 0xFFFFFFFF
                     if a in starts and a not in resolved:
                         taken[a].add('lis pair')
-    taken[ENTRY_POINT].add('entry point')
+    # Port 1043 (sims3-nx F3): the entry point of this image (it was a constant, Banjo-Kazooie's; the host calls it and, for a DLL, reads
+    # its result), and the functions the XEX exports by ordinal: other modules call them, and nothing in the image names their addresses.
+    entry = guest_image.entry_point(img, image_base)
+    if entry in starts:
+        taken[entry].add('entry point')
+    for a in guest_image.xex_exports(img, image_base):
+        if a in starts:
+            taken[a].add('XEX export')
     # blur-nx (2026-11-12, from sasrt-nx's guard finding): a promoted indirect call with several targets is one line
     # (`if (REX_PROMOTED_IS(...)) { ... sub_A(ctx, base); } else if (REX_PROMOTED_IS(...)) { ... sub_B(ctx, base); }`),
     # and the parse below records its first target only as the node's call: B's LiveOut would miss what this caller
@@ -565,16 +589,22 @@ def address_taken(gen, image, starts, bodies):
             # them in the console race (32.5 ms a frame of CPU, sub_822BEDD0 the first), so their copies wrote back
             # every volatile register at a return. BLUR_LIVE_OUT_LISTS_NAMED=1: counted again.
             if os.environ.get('BLUR_LIVE_OUT_LISTS_NAMED', '0') != '1' and (
-                    os.path.normcase(os.path.abspath(path)) in (NON_HOOK_LIST, NON_HOOK_LIST_NO_CACHE) or path.endswith('.draft.txt')):
+                    os.path.normcase(os.path.abspath(path)) in (NON_HOOK_LIST, NON_HOOK_LIST_NO_CACHE) + GENERATOR_LISTS or path.endswith('.draft.txt')):
                 continue
             # renut-ultimate (2026-12-14, port 779): the memory predictor's rules name loads, not calls; a function whose first
             # instruction is such a load, or that a rule's comment names, is not called from here (162 of them with the trail's
             # rules, 18 before). RENUT_RULE_FILES_NAMED=1: counted again.
-            if os.environ.get('RENUT_RULE_FILES_NAMED', '0') != '1' and os.path.basename(path) in ('prefetch_ahead.txt', 'silent_stores.txt'):
+            if os.environ.get('RENUT_RULE_FILES_NAMED', '0') != '1' and os.path.basename(path) in RULE_FILES:
                 continue
             # Port 800's fix (2026-12-17): the hot roots' compiler options (banjo_hot_opt.inc) declare functions, they take no
             # address and call nothing (read, they made 267 functions "taken": LiveOut everything). RENUT_HOT_OPT_NAMED=1: read.
             if os.environ.get('RENUT_HOT_OPT_NAMED', '0') != '1' and os.path.basename(path) == 'banjo_hot_opt.inc':
+                continue
+            # Batch 9, idea 602 (2026-12-27): app/CMakeLists.txt lies among app/*.txt, and what it says of a function is a comment or a
+            # compiler option: it takes no address and calls nothing. One comment on -O2 (`n_82277E70::Registers 40 % dearer`) made
+            # Beautiful Katamari's busiest function "taken" by a source: every register live at its return, and so at the return of
+            # what it calls (132 of the 371 hottest copies wrote back f7-f11, v5-v7, cr5, cr7 for nobody). RENUT_CMAKE_NAMED=1: read.
+            if os.environ.get('RENUT_CMAKE_NAMED', '0') != '1' and os.path.basename(path) == 'CMakeLists.txt':
                 continue
             if not NAMES_ALL and os.path.normcase(os.path.abspath(path)) in NATIVE_LISTS:  # ssasr-nx (loads batch M3)
                 continue
@@ -582,9 +612,11 @@ def address_taken(gen, image, starts, bodies):
                 text = open(path, encoding='utf-8', errors='ignore').read()
             except OSError:
                 continue
+            if not any(int(h, 16) in starts for h in re.findall(guest_image.ANY_CODE, text)):
+                continue  # port 1045: names none at all (blanking a part of it only takes names away)
             if not NAMES_ALL:
                 text = calling_text(path, text)  # ssasr-nx (loads batch M3)
-            for h in re.findall(r'(?<![0-9A-Fa-f])(8[23][0-9A-Fa-f]{6})(?![0-9A-Fa-f])', text):
+            for h in re.findall(guest_image.ANY_CODE, text):  # (port 1043: it was 82 and 83 only)
                 a = int(h, 16)
                 if a in starts:
                     taken[a].add('named in ' + os.path.relpath(path, ROOT).replace(os.sep, '/'))
@@ -648,6 +680,7 @@ def main():
     ap.add_argument('--gen', required=True)
     ap.add_argument('--image', default=os.path.join(ROOT, 'out', 'renut_image.bin'))
     ap.add_argument('--check', action='store_true', help='count only, write nothing')
+    ap.add_argument('--live-out', default=LIVE_OUT_JSON, help='where the LiveOut of every function goes (a module run: a file of its own)')
     ap.add_argument('--list', help='write the dead write-backs per function to this file')
     a = ap.parse_args()
 
@@ -832,10 +865,10 @@ def main():
     # belongs to (localize_native.py uses it only for that tree; not written by --check runs).
     if not a.check:
         import json
-        with open(LIVE_OUT_JSON + '.tmp', 'w') as f:
+        with open(a.live_out + '.tmp', 'w') as f:
             json.dump({'gen': os.path.abspath(a.gen),
                        'live_out': {'%08X' % addr: live_out[addr] for addr in sorted(live_out)}}, f)
-        os.replace(LIVE_OUT_JSON + '.tmp', LIVE_OUT_JSON)
+        os.replace(a.live_out + '.tmp', a.live_out)
 
     # 4. The leaf write-backs.
     stores = dead = funcs_with = 0

@@ -61,7 +61,10 @@ bool ParseHeader(const uint8_t* h, Header* out) {
   return out->block_count == (out->size + bs - 1) / bs;
 }
 
-bool ReadExactly(FileHandle& f, uint64_t offset, void* to, size_t length) {
+// Port 1478 (host code round, 2026-12-27): not inlined, nor this file's handle's Read and destructor. GCC guesses that the FileHandle behind a
+// virtual call is the one class of it that it sees here and puts a copy of its function at every call: its two block decoders, a
+// timed read and the lock, though the file below an .lz4b is never an .lz4b.
+[[gnu::noinline]] bool ReadExactly(FileHandle& f, uint64_t offset, void* to, size_t length) {
   size_t got = 0;
   return f.Read(size_t(offset), to, length, &got) && got == length;
 }
@@ -143,7 +146,7 @@ LoadLog& GetLoadLog() {
   return log;
 }
 
-void LogBad(const std::filesystem::path& path, const char* why) {
+[[gnu::cold, gnu::noinline]] void LogBad(const std::filesystem::path& path, const char* why) {
   static std::atomic<uint32_t> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
     REXLOG_ERROR("[lz4b] {}: {}", rex::path_to_utf8(path), why);
@@ -159,11 +162,11 @@ class Lz4BlocksHandle final : public FileHandle {
         block_size_(header.block_size),
         block_count_(header.block_count),
         offsets_(std::move(offsets)) {}
-  ~Lz4BlocksHandle() override {
+  [[gnu::noinline]] ~Lz4BlocksHandle() override {
     if (zxc_) zxc_free_dctx(zxc_);
   }
 
-  bool Read(size_t file_offset, void* buffer, size_t buffer_length, size_t* out_bytes_read) override {
+  [[gnu::noinline]] bool Read(size_t file_offset, void* buffer, size_t buffer_length, size_t* out_bytes_read) override {
     std::lock_guard<std::mutex> lock(mutex_);
     *out_bytes_read = 0;
     if (file_offset >= size_) return true;
@@ -237,7 +240,7 @@ class Lz4BlocksHandle final : public FileHandle {
     return b + 1 < block_count_ ? block_size_ : uint32_t(size_ - uint64_t(b) * block_size_);
   }
 
-  bool TimedRead(uint64_t offset, void* to, size_t length) {
+  [[gnu::noinline]] bool TimedRead(uint64_t offset, void* to, size_t length) {
     const int64_t t0 = NowNs();
     const bool ok = ReadExactly(*packed_, offset, to, length);
     r_read_ns_ += NowNs() - t0;
@@ -248,7 +251,7 @@ class Lz4BlocksHandle final : public FileHandle {
   // `room`: the bytes `to` may be written, at least the block's length. ZXC's decoder writes past a block's end on its
   // fast path (zxc_decompress_block_bound: 2,084 bytes past it); with less room it goes through its own buffer and a
   // copy (the last block of a run decoded into the caller's buffer). LZ4's writes nothing past it.
-  bool Decode(uint32_t b, const uint8_t* stored, uint8_t* to, size_t room) {
+  [[gnu::noinline]] bool Decode(uint32_t b, const uint8_t* stored, uint8_t* to, size_t room) {
     const size_t stored_size = size_t(offsets_[b + 1] - offsets_[b]);
     const uint32_t length = BlockLength(b);
     const int64_t t0 = NowNs();

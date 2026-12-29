@@ -167,8 +167,8 @@ template <class S>
   if (!s.Note(dst, n)) [[unlikely]] return true;
   ::banjo::hot::Card(base, dst, n);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
-  if (dst != src) std::memcpy(d, ::banjo::hot::Raw(base, src), k);
-  if (k < n) std::memset(d + k, 0, n - k);
+  if (dst != src) ::RexCopyUp(d, ::banjo::hot::Raw(base, src), k);
+  if (k < n) ::RexFillUp(d + k, 0, n - k);
   return true;
 }
 }  // namespace n_827E81A0
@@ -195,8 +195,8 @@ template <class S>
   if (!s.Note(dst, nb)) [[unlikely]] return true;
   ::banjo::hot::Card(base, dst, nb);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
-  if (dst != src) std::memcpy(d, ::banjo::hot::Raw(base, src), kb);
-  if (k < n) std::memset(d + kb, 0, nb - kb);
+  if (dst != src) ::RexCopyUp(d, ::banjo::hot::Raw(base, src), kb);
+  if (k < n) ::RexFillUp(d + kb, 0, nb - kb);
   return true;
 }
 }  // namespace n_827E8200
@@ -221,7 +221,7 @@ template <class S>
   if (!s.Note(e, w)) [[unlikely]] return true;
   ::banjo::hot::Card(base, e, w);
   uint8_t* d = ::banjo::hot::Raw(base, e);
-  if (t) std::memcpy(d, ::banjo::hot::Raw(base, src), t);
+  if (t) ::RexCopyUp(d, ::banjo::hot::Raw(base, src), t);
   d[t] = 0;
   return true;
 }

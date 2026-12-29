@@ -12,18 +12,24 @@
 #include <atomic>
 #include <chrono>
 #include "renut_engine/gpu/sasrt_gpu_round.h"  // sasrt-nx (2026-11-08): the GPU round
+#include <bit>
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>  // S4ep2-XBLA-nx: the frame captures' scan-out
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>  // port 443
 
 #include <plume_render_interface.h>
 
 #include <rex/cvar.h>
+#include <rex/made_at_start.h>  // port 1928
+#include <rex/sys_counters.h>  // port 1696: ReportIsWritten
+#include <rex/system/wait_trace.h>  // port 1185
 
 #include "renut_engine/gpu/backend/backend.h"
+#include "renut_engine/gpu/backend/latched_switch.h"  // port 1445
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/backend/native_window.h"  // port 717: the window the keyboard pause quiesces
 #include "renut_engine/gpu/render/draw.h"
@@ -38,10 +44,13 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/rcas_rule.h"  // port 952
+#include "renut_engine/gpu/backend/scanout_rules.h"  // ports 1064, 1065
 #include "renut_engine/display_sync.h"  // port 957
+#include "renut_engine/gpu/ultimate.h"  // port 1546
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/banjo_renut_capture.h"
+#include "renut_engine/wake_boost.h"  // port 2045
 #if defined(RENUT_LSFG)
 #include "renut_engine/gpu/backend/lsfg_present.h"  // pgr4-nx (2026-12-11): frame generation (blacklight_reswitch's)
 #endif
@@ -82,9 +91,15 @@ REXCVAR_DEFINE_BOOL(banjo_renut_game_gamma, false,
 // ssasr-nx (2026-11-28; sasrt-nx's sasrt_display_gamma, as steps): the menu's Brightness row.
 REXCVAR_DEFINE_INT32(ssasr_brightness, 0, "SSASR",
                      "Display: the picture's midtones at scan-out, -5 (darker) to +3 (brighter); 0 is the game's own "
-                     "look. An exponent of 1 - 0.1 x this on the game's gamma ramp (banjo_renut_game_gamma), so black "
-                     "and white stay and it costs nothing a pixel. Applied at once (the game menu's Brightness row)")
+                     "look. An exponent of 1 - 0.1 x this on the game's gamma ramp (banjo_renut_game_gamma) or, without one, "
+                     "on a straight ramp (port 1064), so black and white stay. Applied at once (the game menu's Brightness row)")
     .range(-5, 3);
+// Port 1065 (clos2-nx, jetstrike94, 2026-12-26): scanout_rules.h FrameShownWide.
+REXCVAR_DEFINE_BOOL(renut_present_16_9, false, "Renut",
+                    "Port 1065: show the game's frame as a 16:9 picture whatever its size in pixels, as the 360's video scaler "
+                    "does (a 1024x720 frame fitted by its size loses 15 % of its height between side bars). Off: wrong for a game "
+                    "with a 4:3 frame (640x480). A port whose frame is 1024x720, 960x720 or 1152x720 turns it on; one of 16:9 "
+                    "looks the same either way. false: by its size, as before");
 
 REXCVAR_DEFINE_BOOL(renut_vsync, true, "Nuts&Bolts/Graphics",
                     "Show each frame at the display's refresh: no tearing, and the game runs at "
@@ -130,6 +145,7 @@ REXCVAR_DEFINE_BOOL(renut_keyboard_pause_present, true, "Renut",
                     "first. false: presents go on while the keyboard is up, as before (FNV-NX: a hard freeze)");
 #if defined(__SWITCH__) && defined(PLUME_DEKO3D)
 extern "C" void RexSwitchPerfPresentQuiesce(NWindow *nw);  // sdk/src/ui/switch_perf.cpp (port 145)
+extern "C" bool RexSwitchPerfPresentAhead(void);           // (port 1821)
 #endif
 
 #if defined(PLUME_DEKO3D)
@@ -146,20 +162,28 @@ namespace {
 
 // renut_vsync onto the swapchain (both backends start with it on). Vulkan
 // makes the change by recreating the swapchain, which needsResize asks for.
-void ApplyVsync(VideoState &s) {
-  static bool applied = true;
-  const bool vsync = REXCVAR_GET(renut_vsync);
-  if (vsync == applied)
-    return;
+[[gnu::cold, gnu::noinline]] void ChangeVsync(VideoState &s, bool vsync) {
   s.swap_chain->setVsyncEnabled(vsync);
-  applied = vsync;
   RGPU_INFO("Vsync {}", vsync ? "on" : "off");
 }
+inline void ApplyVsync(VideoState &s) {
+  static bool applied = true;
+  const bool vsync = REXCVAR_GET(renut_vsync);
+  if (vsync == applied) [[likely]]
+    return;
+  ChangeVsync(s, vsync);
+  applied = vsync;
+}
 
-void RebuildSwapChain(VideoState &s) {
+[[gnu::cold, gnu::noinline]] void RebuildSwapChain(VideoState &s) {
 #if defined(RENUT_LSFG)
+  // Port 1113 (2026-12-26, found on the way): the stage's hand-over of the last frame made first. One still waiting in its stream
+  // would have given the present thread a job after this Drain, on the swap chain that is destroyed below.
+  banjo::renut_gpu::record::Drain();
   lsfg_present::Drain();  // pgr4-nx (2026-12-11, blacklight's): the present thread done with this swap chain
 #endif
+  if (banjo::renut_gpu::DrawIntoSwapImageOn())  // port 1546
+    SwapImagesGoLocked();
   // Submit rather than abandon an open list: plume tracks layouts on record.
   if (s.list_open)
     detail::SubmitAndAdvance(s, nullptr, nullptr);
@@ -214,7 +238,7 @@ struct GameGamma {
   std::mutex mutex;
   // halo3-nx (2026-11-03): by the 10-bit value (NoteGameGamma expands either form the game loads): red, green, blue.
   std::array<uint16_t, 3 * 1024> ramp{};
-  uint32_t version = 0;
+  std::atomic<uint32_t> version{0};  // written under the mutex; port 1445: read alone by a frame that has the ramp already
   // Render thread.
   uint32_t uploaded = 0;
   uint32_t uploads = 0;  // kameo-nx (2026-11-03, banjo_renut_gamma_upload_once): copies of the ramp so far
@@ -238,7 +262,7 @@ struct GameGamma {
   // for present_lut_cs.hlsl; of the version lut_version names.
   uint32_t lut_words[256] = {};
 };
-GameGamma g_gamma;
+rex::MadeAtStart<GameGamma> g_gamma;  // (port 1928: 7 KB, not in the program's file)
 bool g_scanout_force_plain = false;  // vivapinata-nx (2026-11-12): vivapinata_present_lut_check's second drawing
 bool g_scanout_used_lut = false;     // the last RecordScanOut went through the table
 
@@ -305,19 +329,56 @@ void UploadGammaLutLocked(VideoState &s, const std::array<uint16_t, 3 * 1024> &r
   g_gamma.lut_version = version;
 }
 
+// Port 1445 (host code round, 2026-12-27): what the last whole pass through UpdateGameGammaLocked was made from, once nothing is
+// left to do for it (its ramp uploaded, the first 300 frames' uploads over, 'identity' worked out). While it is the same, a frame
+// only needs its list open and the ramp's slot: it copied the 6 KB ramp out under the lock (twice with a brightness step) and
+// found out the same. Render thread, under s.mutex.
+struct GammaDone {
+  bool valid = false, game_gamma = false;
+  int brightness = 0;
+  uint32_t version = 0;
+};
+constinit GammaDone g_gamma_done;
+void UpdateGameGammaLocked(VideoState &s, bool game_gamma, int brightness);
+
 // Before the frame's passes (a copy may not be recorded inside one). Caller holds s.mutex.
-void PrepareGameGammaLocked(VideoState &s) {
+inline void PrepareGameGammaLocked(VideoState &s) {
   g_gamma.param = 0.0f;
-  if (!REXCVAR_GET(banjo_renut_game_gamma))
+  const bool game_gamma = REXCVAR_GET(banjo_renut_game_gamma);
+  const int brightness = REXCVAR_GET(ssasr_brightness);
+  if (!game_gamma && brightness == 0)
     return;
+  const uint32_t version = g_gamma.version.load(std::memory_order_relaxed);
+  if (version == 0 && brightness == 0)  // no ramp yet, and none wanted (ScanOutRampFor's None)
+    return;
+  const GammaDone &d = g_gamma_done;
+  if (d.valid && d.game_gamma == game_gamma && d.brightness == brightness && d.version == version) [[likely]] {
+    if (Video::EnsureCommandListLocked())
+      g_gamma.param = std::bit_cast<float>(g_gamma.slot);
+    return;
+  }
+  UpdateGameGammaLocked(s, game_gamma, brightness);
+}
+
+[[gnu::cold, gnu::noinline]] void UpdateGameGammaLocked(VideoState &s, bool game_gamma, int brightness) {
+  g_gamma_done.valid = false;
   std::array<uint16_t, 3 * 1024> ramp;
   uint32_t version;
   {
     std::lock_guard lock(g_gamma.mutex);
     ramp = g_gamma.ramp;
-    version = g_gamma.version;
+    version = g_gamma.version.load(std::memory_order_relaxed);
   }
-  if (!version || !Video::EnsureCommandListLocked())
+  const uint32_t game_version = version;
+  const int step = std::clamp(brightness, -5, 3);
+  // Port 1064 (clos2-nx, tw2de_nx, 2026-12-26): the menu's Brightness row works without the game's ramp, on a straight one.
+  const ScanOutRamp source = ScanOutRampFor(game_gamma, version, step);
+  if (source == ScanOutRamp::Straight) {
+    for (uint32_t i = 0; i < ramp.size(); ++i)
+      ramp[i] = uint16_t(i % 1024);
+    version = kStraightRampVersion;
+  }
+  if (source == ScanOutRamp::None || !Video::EnsureCommandListLocked())
     return;
   // ssasr-nx (2026-11-28, ssasr_brightness): the step's exponent on the ramp's entries (worked out again only when the
   // ramp or the step changes), and the step in the version, so a new step is uploaded as a new ramp is.
@@ -325,12 +386,10 @@ void PrepareGameGammaLocked(VideoState &s) {
     static std::array<uint16_t, 3 * 1024> adjusted;
     static uint32_t adjusted_version = 0;
     static int adjusted_step = 0;
-    const int step = std::clamp(int(REXCVAR_GET(ssasr_brightness)), -5, 3);
     if (step != 0) {
       if (adjusted_version != version || adjusted_step != step) {
-        const double exponent = 1.0 - 0.1 * step;
         for (size_t i = 0; i < ramp.size(); ++i)
-          adjusted[i] = uint16_t(std::lround(1023.0 * std::pow(std::min(double(ramp[i]), 1023.0) / 1023.0, exponent)));
+          adjusted[i] = BrightnessEntry(ramp[i], step);
         adjusted_version = version;
         adjusted_step = step;
       }
@@ -390,8 +449,8 @@ void PrepareGameGammaLocked(VideoState &s) {
     if (REXCVAR_GET(vivapinata_present_lut))  // vivapinata-nx (2026-11-12): the table, with the ramp
       UploadGammaLutLocked(s, ramp, version);
     if (g_gamma.uploaded != version) {
-      REXLOG_INFO("[renut] game gamma ramp applied (banjo_renut_game_gamma): [0]={}/{}/{} [64]={}/{}/{} [128]={}/{}/{} "
-                  "[255]={}/{}/{} (of 1024)", ramp[0], ramp[1024], ramp[2048], ramp[256], ramp[1280], ramp[2304], ramp[512],
+      REXLOG_INFO("[renut] {} gamma ramp applied (banjo_renut_game_gamma, ssasr_brightness): [0]={}/{}/{} [64]={}/{}/{} "
+                  "[128]={}/{}/{} [255]={}/{}/{} (of 1024)", source == ScanOutRamp::Game ? "game" : "straight", ramp[0], ramp[1024], ramp[2048], ramp[256], ramp[1280], ramp[2304], ramp[512],
                   ramp[1536], ramp[2560], ramp[1023], ramp[2047], ramp[3071]);
     }
     g_gamma.uploaded = version;
@@ -406,6 +465,9 @@ void PrepareGameGammaLocked(VideoState &s) {
       identity = level(ramp[i]) == level(i % 1024);
     g_gamma.identity = identity;
   }
+  // (GammaUploadOnceOn is latched; with it off every frame uploads, so nothing is ever done.)
+  if (banjo::renut_gpu::GammaUploadOnceOn() && g_gamma.uploads >= 300)
+    g_gamma_done = {true, game_gamma, brightness, game_version};
 }
 
 // Port 952 (hydro-thunder-nx, 2026-12-15): see backend/rcas_rule.h. A sharper picture, not the game's own, so off.
@@ -426,13 +488,47 @@ struct ScanOutPlan {
   bool lut = false;  // through the gamma table (vivapinata_present_lut)
 };
 
+// Port 1445: PlanScanOut's log of a frame that is not 16:9 by its size, and its RCAS, out of its way.
+[[gnu::cold, gnu::noinline]] void LogFrameShape(const FrameFit &fit, uint32_t src_w, uint32_t src_h, uint32_t out_w,
+                                               uint32_t out_h, bool wide) {
+  static uint32_t logged = 0;
+  static uint64_t shown = 0;  // (each size once in a row, one thread presents)
+  if (logged >= 8)
+    return;
+  if (const uint64_t sizes = uint64_t(src_w & 0xFFFFu) << 48 | uint64_t(src_h & 0xFFFFu) << 32 |
+                             uint64_t(out_w & 0xFFFFu) << 16 | uint64_t(out_h & 0xFFFFu); sizes != shown) {
+    const plume::RenderViewport &vp = fit.viewport;
+    shown = sizes;
+    ++logged;
+    REXLOG_INFO("[renut] the game's {}x{} frame, not 16:9 by its size, on a {}x{} screen: {:.0f}x{:.0f} at {:.0f},{:.0f}, "
+                "{:.1f} % of its width and {:.1f} % of its height shown (renut_present_16_9 {})", src_w, src_h, out_w, out_h,
+                vp.width, vp.height, vp.x, vp.y, fit.visible[0] * 100.0f, fit.visible[1] * 100.0f, wide);
+  }
+}
+[[gnu::cold, gnu::noinline]] void PlanRcas(UtilityPush &push, uint32_t src_w, uint32_t src_h) {
+  push.sampler_index = banjo::renut_gpu::kPresentRcasSampler;
+  push.scale[0] = float(src_w - 1);
+  push.scale[1] = float(src_h - 1);
+  push.translate[0] = banjo::renut_gpu::RcasScale(REXCVAR_GET(renut_rcas_stops));
+  push.translate[1] = banjo::renut_gpu::RcasFlat(banjo::renut_gpu::FsrFlat());
+  static bool logged = false;
+  if (!logged) {
+    REXLOG_INFO("[renut] standalone RCAS at {}x{}, strength {:.3f} (renut_rcas, port 952)", src_w, src_h, push.translate[0]);
+    logged = true;
+  }
+}
+
 ScanOutPlan PlanScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {
   ScanOutPlan plan;
   const uint32_t src_w = image.source_width ? image.source_width : image.width;
   const uint32_t src_h = image.source_height ? image.source_height : image.height;
-  plan.fit = FitFrame(out_w, out_h, src_w, src_h);
+  // Port 1065 (clos2-nx, 2026-12-26, renut_present_16_9): the frame's shape on the screen need not be its size in pixels.
+  const bool wide = FrameShownWide(REXCVAR_GET(renut_present_16_9), image.gamma > 0.0f, src_w, src_h, out_w, out_h);
+  plan.fit = wide ? FitFrame(out_w, out_h, 16, 9) : FitFrame(out_w, out_h, src_w, src_h);
   const FrameFit &fit = plan.fit;
   const plume::RenderViewport &vp = fit.viewport;
+  if (src_w && src_h && !FrameSizeIsWide(src_w, src_h)) [[unlikely]]
+    LogFrameShape(fit, src_w, src_h, out_w, out_h, wide);
   UtilityPush &push = plan.push;
   // The frame's share of the texture, less what the fit trims from its edges.
   const float frame_u = image.width ? float(src_w) / float(image.width) : 1.0f;
@@ -466,18 +562,8 @@ ScanOutPlan PlanScanOut(VideoState &s, const PresentImage &image, uint32_t out_w
   // bit clear tells present_ps.hlsl. The shader's gamma parameters stay as they are. Not the gamma table's scan-out (below): it needs
   // the plain texel load.
   if (banjo::renut_gpu::RcasApplies(REXCVAR_GET(renut_rcas), push.sampler_index, image.gamma > 0.0f,
-                                    banjo::renut_gpu::UpscaleFilter(), src_w, src_h)) {
-    push.sampler_index = banjo::renut_gpu::kPresentRcasSampler;
-    push.scale[0] = float(src_w - 1);
-    push.scale[1] = float(src_h - 1);
-    push.translate[0] = banjo::renut_gpu::RcasScale(REXCVAR_GET(renut_rcas_stops));
-    push.translate[1] = banjo::renut_gpu::RcasFlat(banjo::renut_gpu::FsrFlat());
-    static bool logged = false;
-    if (!logged) {
-      REXLOG_INFO("[renut] standalone RCAS at {}x{}, strength {:.3f} (renut_rcas, port 952)", src_w, src_h, push.translate[0]);
-      logged = true;
-    }
-  }
+                                    banjo::renut_gpu::UpscaleFilter(), src_w, src_h)) [[unlikely]]
+    PlanRcas(push, src_w, src_h);
   // vivapinata-nx (2026-11-12, vivapinata_present_lut): the ramp texture's lookups (param1 its slot, not 0 or the identity's
   // 1) of an 8-bit frame loaded at one to one with no pow: the table made from the same ramp version instead.
   plan.pipeline = s.present_pipeline.get();
@@ -508,12 +594,23 @@ void PrepareScanOutSource(VideoState &s, const PresentImage &image, bool compute
   }
 }
 
+// Port 1445: the count goes up in line, the line is logged at the 1st, 3rd, 7th ... 2^k - 1th (it was one copy of the code for
+// each of the two, inside the frame's way).
+struct ScanOutCount {
+  const char *what;
+  uint64_t scans = 0, logged = 0;
+};
+[[gnu::cold, gnu::noinline]] void LogScanOutCount(ScanOutCount &c) {
+  c.logged = c.scans;
+  RGPU_INFO("{}: {} frames", c.what, c.scans);
+}
+inline void NoteScanOut(ScanOutCount &c) {
+  if (++c.scans >= c.logged * 2 + 1) [[unlikely]]
+    LogScanOutCount(c);
+}
 void NoteLutScanOut() {
-  static uint64_t lut_scans = 0, logged = 0;
-  if (++lut_scans >= logged * 2 + 1) {  // the 1st, 3rd, 7th ... 2^k - 1th
-    logged = lut_scans;
-    RGPU_INFO("[renut] scan-out through the gamma table (vivapinata_present_lut): {} frames", lut_scans);
-  }
+  static constinit ScanOutCount count{"[renut] scan-out through the gamma table (vivapinata_present_lut)"};
+  NoteScanOut(count);
 }
 
 void RecordPlannedScanOut(VideoState &s, const PresentImage &image, const ScanOutPlan &plan) {
@@ -548,6 +645,8 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
 // ssasr_present_compute_check (off): every 10 s the frame also drawn by the pixel shader into a target of its own, both
 // read back and compared byte for byte when the slot's frame has run (CompletePresentCheckLocked).
 std::chrono::steady_clock::time_point g_present_check_next{};
+void RecordPresentCheckLocked(VideoState &s, const PresentImage &image, const ScanOutPlan &plan, plume::RenderTexture *back,
+                              uint32_t out_w, uint32_t out_h);
 
 bool ComputeScanOutLocked(VideoState &s, const PresentImage &image, const ScanOutPlan &plan, uint32_t image_index,
                           plume::RenderTexture *back, uint32_t out_w, uint32_t out_h) {
@@ -600,16 +699,21 @@ bool ComputeScanOutLocked(VideoState &s, const PresentImage &image, const ScanOu
   cmd->dispatch((out_w + 63) / 64, (out_h + 63) / 64, 1);
   g_scanout_used_lut = true;
   NoteLutScanOut();
-  static uint64_t computed = 0, logged = 0;
-  if (++computed >= logged * 2 + 1) {
-    logged = computed;
-    RGPU_INFO("[ssasr] scan-out by the compute engine (ssasr_present_compute): {} frames", computed);
-  }
+  static constinit ScanOutCount computed{"[ssasr] scan-out by the compute engine (ssasr_present_compute)"};
+  NoteScanOut(computed);
 
-  // ssasr_present_compute_check: the swapchain image read back, the pixel shader's drawing of the same plan into the
-  // check target read back, both compared when the slot's frame has run.
-  static const bool check = SsasrPresentComputeCheckOn();
-  if (check && s.present_check_slot < 0) {
+  static constinit std::atomic<int8_t> check{0};
+  if (LatchedSwitch(check, [] { return SsasrPresentComputeCheckOn(); }) && s.present_check_slot < 0) [[unlikely]]
+    RecordPresentCheckLocked(s, image, plan, back, out_w, out_h);
+  return true;
+}
+
+// ssasr_present_compute_check: the swapchain image read back, the pixel shader's drawing of the same plan into the
+// check target read back, both compared when the slot's frame has run. (Port 1445: apart from the scan-out.)
+[[gnu::cold, gnu::noinline]] void RecordPresentCheckLocked(VideoState &s, const PresentImage &image, const ScanOutPlan &plan,
+                                                          plume::RenderTexture *back, uint32_t out_w, uint32_t out_h) {
+  plume::RenderCommandList *cmd = s.command_list;
+  {
     const auto now = std::chrono::steady_clock::now();
     if (now >= g_present_check_next) {
       g_present_check_next = now + std::chrono::seconds(10);
@@ -655,7 +759,6 @@ bool ComputeScanOutLocked(VideoState &s, const PresentImage &image, const ScanOu
       }
     }
   }
-  return true;
 }
 #endif
 
@@ -681,7 +784,7 @@ FrameCapture g_capture;
 // The present pipeline's format (kSwapChainFormat in video.cpp).
 constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::B8G8R8A8_UNORM;
 
-bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawImage &out) {
+[[gnu::cold]] bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawImage &out) {
   const uint32_t w = image.source_width ? image.source_width : image.width;
   const uint32_t h = image.source_height ? image.source_height : image.height;
   if (!w || !h || !Video::EnsureCommandListLocked())
@@ -709,6 +812,19 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
     c.width = w;
     c.height = h;
   }
+  // The frame scanned out into the capture's target, which is copied into its readback buffer (port 1445: once for both drawings).
+  const auto scan_out = [&](plume::RenderCommandList *list) {
+    list->barriers(plume::RenderBarrierStage::GRAPHICS,
+                   plume::RenderTextureBarrier(c.target.get(), plume::RenderTextureLayout::COLOR_WRITE));
+    list->setFramebuffer(c.framebuffer.get());
+    RecordScanOut(s, image, w, h);
+    list->setFramebuffer(nullptr);
+    list->barriers(plume::RenderBarrierStage::COPY,
+                   plume::RenderTextureBarrier(c.target.get(), plume::RenderTextureLayout::COPY_SOURCE));
+    list->copyTextureRegion(
+        plume::RenderTextureCopyLocation::PlacedFootprint(c.readback.get(), kCaptureFormat, w, h, 1, c.row_texels),
+        plume::RenderTextureCopyLocation::Subresource(c.target.get()));
+  };
   plume::RenderCommandList *cmd = s.command_list;
   bool raw = false;
   bool raw_rgba = false;  // the frame texture's bytes are R G B A (else B G R A, as the scan-out's readback)
@@ -744,16 +860,7 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
         plume::RenderTextureCopyLocation::PlacedFootprint(c.readback.get(), kCaptureFormat, w, h, 1, c.row_texels),
         plume::RenderTextureCopyLocation::Subresource(image.texture), 0, 0, 0, &box);
   } else {
-  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
-                plume::RenderTextureBarrier(c.target.get(), plume::RenderTextureLayout::COLOR_WRITE));
-  cmd->setFramebuffer(c.framebuffer.get());
-  RecordScanOut(s, image, w, h);
-  cmd->setFramebuffer(nullptr);
-  cmd->barriers(plume::RenderBarrierStage::COPY,
-                plume::RenderTextureBarrier(c.target.get(), plume::RenderTextureLayout::COPY_SOURCE));
-  cmd->copyTextureRegion(
-      plume::RenderTextureCopyLocation::PlacedFootprint(c.readback.get(), kCaptureFormat, w, h, 1, c.row_texels),
-      plume::RenderTextureCopyLocation::Subresource(c.target.get()));
+    scan_out(cmd);
   }
   // Submits the frame's work with the capture and waits; the next list starts with nothing bound.
   detail::SubmitAndWaitLocked(s);
@@ -781,19 +888,9 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
   // vivapinata-nx (2026-11-12, vivapinata_present_lut_check): the same frame through the plain scan-out (present_ps's
   // three ramp fetches), compared with the table's drawing byte for byte.
   if (!raw && g_scanout_used_lut && REXCVAR_GET(vivapinata_present_lut_check) && Video::EnsureCommandListLocked()) {
-    plume::RenderCommandList *check = s.command_list;
-    check->barriers(plume::RenderBarrierStage::GRAPHICS,
-                    plume::RenderTextureBarrier(c.target.get(), plume::RenderTextureLayout::COLOR_WRITE));
-    check->setFramebuffer(c.framebuffer.get());
     g_scanout_force_plain = true;
-    RecordScanOut(s, image, w, h);
+    scan_out(s.command_list);
     g_scanout_force_plain = false;
-    check->setFramebuffer(nullptr);
-    check->barriers(plume::RenderBarrierStage::COPY,
-                    plume::RenderTextureBarrier(c.target.get(), plume::RenderTextureLayout::COPY_SOURCE));
-    check->copyTextureRegion(
-        plume::RenderTextureCopyLocation::PlacedFootprint(c.readback.get(), kCaptureFormat, w, h, 1, c.row_texels),
-        plume::RenderTextureCopyLocation::Subresource(c.target.get()));
     detail::SubmitAndWaitLocked(s);
     if (const auto *plain = static_cast<const uint8_t *>(c.readback->map())) {
       uint64_t differ = 0;
@@ -822,8 +919,13 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
 // the scale and fit applied), RGBX 8-bit after a one-line header; asked for by S4RequestScanOutLocked.
 std::filesystem::path g_s4_scanout_file;
 
-// From PresentLocked: one relaxed load when nobody asked.
-void ServeCaptureLocked(VideoState &s, const PresentImage *image) {
+// From PresentLocked: two loads when nobody asked (port 1445: in line; the serving apart).
+void ServeCaptureNow(VideoState &s, const PresentImage *image);
+inline void ServeCaptureLocked(VideoState &s, const PresentImage *image) {
+  if (!g_s4_scanout_file.empty() || g_capture.requested.load(std::memory_order_acquire) != g_capture.served_render) [[unlikely]]
+    ServeCaptureNow(s, image);
+}
+[[gnu::cold, gnu::noinline]] void ServeCaptureNow(VideoState &s, const PresentImage *image) {
   FrameCapture &c = g_capture;
   if (!g_s4_scanout_file.empty() && image && image->texture && image->descriptor != kInvalidDescriptor) [[unlikely]] {
     rex::ui::RawImage out;
@@ -858,7 +960,14 @@ void ServeCaptureLocked(VideoState &s, const PresentImage *image) {
 // each for banjo_renut_diag_show_cycle_s seconds from the first frame shown (the frame itself first, for one turn), so
 // one console run without input captures every buffer of a chain at the same view; "@GAMMA" may be left out
 // (banjo_renut_diag_show_gamma). The log names each change ([showtex]). One entry: that texture always, as before.
-bool DiagTextureImageLocked(PresentImage &out) {
+bool DiagTextureImageNow(PresentImage &out);
+inline bool DiagTextureImageLocked(PresentImage &out) {  // port 1445: one test a frame without the key
+  static constinit std::atomic<int8_t> named{0};
+  if (!LatchedSwitch(named, [] { return !std::string(REXCVAR_GET(banjo_renut_diag_show_texture)).empty(); })) [[likely]]
+    return false;
+  return DiagTextureImageNow(out);
+}
+[[gnu::cold, gnu::noinline]] bool DiagTextureImageNow(PresentImage &out) {
   struct Item {
     u32 va;
     float gamma;
@@ -941,8 +1050,9 @@ bool g_keyboard_presentation_paused = false;  // port 717: guarded by VideoState
 // pgr4-nx (2026-12-07, renut_present_cpu_acquire, A/B 488): the image taken on the CPU, its queue wait at the submit.
 bool PresentCpuAcquireOn() {
 #if defined(PLUME_DEKO3D)
-  static const bool on = REXCVAR_GET(renut_present_cpu_acquire);
-  return on && IsDeko3D() && banjo::renut_gpu::g_ab_off_plain != 488;
+  static constinit std::atomic<int8_t> on{0};
+  return LatchedSwitch(on, [] { return REXCVAR_GET(renut_present_cpu_acquire); }) && IsDeko3D() &&
+         banjo::renut_gpu::g_ab_off_plain != 488;
 #else
   return false;
 #endif
@@ -950,6 +1060,16 @@ bool PresentCpuAcquireOn() {
 // The present's waits before its acquire, and the acquire's own (Video::PresentWaitReport's 10 s line).
 std::atomic<uint64_t> g_present_waits_presents{0}, g_present_waits_cpu{0}, g_present_wait_last_us{0},
     g_present_wait_kicks_us{0}, g_present_wait_acquire_us{0};
+std::atomic<uint64_t> g_present_wait_outside_us{0};  // port 1821: WaitForDisplay's, before the present
+// Port 1316 (PES18-NX, JohnJames29, 2026-12-27): the stage's own half of a present (StagePresentCall): the cadence hold and the call that
+// queues the image, each in all and at its longest. The render thread's wait for the stage's last present is made of these and of the
+// stage's lateness ("[renut] stage late", port 1310).
+std::atomic<uint64_t> g_stage_hold_us{0}, g_stage_hold_worst_us{0}, g_stage_queue_us{0}, g_stage_queue_worst_us{0};
+void NoteStagePart(std::atomic<uint64_t> &sum, std::atomic<uint64_t> &worst, uint64_t us) {  // the stage's thread alone
+  sum.fetch_add(us, std::memory_order_relaxed);
+  if (us > worst.load(std::memory_order_relaxed))
+    worst.store(us, std::memory_order_relaxed);
+}
 uint64_t MicrosBetween(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
   return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
 }
@@ -981,6 +1101,7 @@ LsfgHistory g_lsfg_history;
 // display-sized copy for that thread is not made.
 LsfgTarget g_lsfg_kept[2];
 uint32_t g_lsfg_frame = 0;  // every frame through the generator: the history image of its turn is frame & 1
+bool g_lsfg_handed = false;  // port 1113: a frame went to lsfg_present since its last Drain (it may still be in the stage's stream)
 struct StageLsfgArgs {
   plume::Deko3DSwapChain *swap_chain;
   const DkImage *image;
@@ -994,7 +1115,7 @@ void StageLsfgBeforeDrawCall(const void *a) {
   lsfg_present::BeforeDraw(index);
 }
 
-void PresentGeneratedLocked(VideoState &s, const PresentImage &image) {
+[[gnu::noinline]] void PresentGeneratedLocked(VideoState &s, const PresentImage &image) {
   banjo::renut_gpu::record::WaitStageCall(g_last_present_call);  // the stage's last present or hand-over made
   g_last_present_call = 0;
   const uint32_t out_w = s.swap_chain->getWidth(), out_h = s.swap_chain->getHeight();
@@ -1048,7 +1169,7 @@ void PresentGeneratedLocked(VideoState &s, const PresentImage &image) {
   if (!Video::EnsureCommandListLocked())
     return;
   ++g_lsfg_frame;  // (a present that records nothing keeps the turn)
-  static const uint32_t kProfileLabel = gpu_profile::Label("present and overlays");
+  static constinit gpu_profile::SiteLabel kProfileLabel{"present and overlays"};
   gpu_profile::Mark(s, kProfileLabel);
   plume::RenderCommandList *cmd = s.command_list;
   LsfgTarget &kept = g_lsfg_kept[turn];
@@ -1095,6 +1216,7 @@ void PresentGeneratedLocked(VideoState &s, const PresentImage &image) {
   }
   images.drawn = draw_history ? int(turn) : -1;
   images.kept = keep ? int(2u + turn) : -1;
+  g_lsfg_handed = true;
   if (detail::SubmitWasStaged(submitted)) {
     StageLsfgArgs args{swap, dk_image, s.fences[submitted].get(), images};
     g_last_present_call = banjo::renut_gpu::record::StageCall(&StageLsfgCall, &args, sizeof(args));
@@ -1106,8 +1228,28 @@ void PresentGeneratedLocked(VideoState &s, const PresentImage &image) {
 }
 #endif
 
+// Port 1546 (renut_draw_into_swap_image): the swap image taken before the pass that draws into it (EarlySwapImageLocked), until the next
+// present, which is of that image whatever it shows. 'stopped': none is to be taken (the keyboard applet).
+struct EarlyImage {
+  bool pending = false, stopped = false;
+  uint32_t index = 0;
+};
+EarlyImage g_early;  // guarded by VideoState::mutex
+#if defined(PLUME_DEKO3D)
+struct StageAcquiredArgs {
+  plume::RenderSwapChain *swap_chain;
+  plume::RenderCommandSemaphore *acquire;
+};
+void StageAcquiredCall(const void *p) {
+  const auto &args = *static_cast<const StageAcquiredArgs *>(p);
+  plume::Deko3DWaitAcquired(args.swap_chain, args.acquire);
+}
+#endif
+
 // Records the back-buffer pass and presents. Caller holds s.mutex.
-void PresentLocked(VideoState &s, const PresentImage *image, uint64_t swap = 0) {  // port 957: swap
+// overlay_only: no frame of the guest's, its last one again under the overlay (PresentOverlayOnly; port 1117).
+void PresentLocked(VideoState &s, const PresentImage *image, uint64_t swap = 0, bool overlay_only = false) {  // port 957: swap
+  rex::system::waitreg::WaitTraceSpan trace_span("present");  // port 1185 (renut_wait_trace_s)
   g_present_staged = false;
   // Logs, once, why the GPU stopped if an earlier submission faulted.
   ReportDeviceLost(s.device.get());
@@ -1121,7 +1263,8 @@ void PresentLocked(VideoState &s, const PresentImage *image, uint64_t swap = 0) 
   if (image && DiagTextureImageLocked(diag_image))
     image = &diag_image;
   ApplyVsync(s);
-  if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
+  const bool early = std::exchange(g_early.pending, false);  // port 1546: its image is presented first; the rest at the next present
+  if (!early && (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel)))
     RebuildSwapChain(s);
   PrepareGameGammaLocked(s);     // banjo-nx (2026-10-20, banjo_renut_game_gamma)
   ServeCaptureLocked(s, image);  // banjo-nx: test captures (banjo_renut_capture.h)
@@ -1136,48 +1279,62 @@ void PresentLocked(VideoState &s, const PresentImage *image, uint64_t swap = 0) 
   // pgr4-nx (2026-12-11, blacklight_reswitch's): with frame generation on, the picture goes into an image of its own and
   // the present thread (lsfg_present.cpp) shows the generated and the real frame; Renut acquires no swap image. Off (or
   // the game menu open): the present thread drained first, then the usual present.
-  {
+  if (!early) {
     const bool has_image = image && image->texture && image->descriptor != kInvalidDescriptor;
-    if (has_image && IsDeko3D() && lsfg_present::Planned(false, s.swap_chain->getTextureCount())) {
+    const bool skip = lsfg_present::SkipOverlayPresent(overlay_only);  // port 1117
+    if (has_image && IsDeko3D() && !skip &&
+        lsfg_present::Planned(s.swap_chain->getWidth(), s.swap_chain->getHeight(), s.swap_chain->getTextureCount())) {
       PresentGeneratedLocked(s, *image);
       return;
     }
-    if (lsfg_present::Active()) {
+    if (g_lsfg_handed || lsfg_present::Active()) {
       banjo::renut_gpu::record::WaitStageCall(g_last_present_call);
       g_last_present_call = 0;
       lsfg_present::Drain();
+      g_lsfg_handed = false;
     }
   }
 #endif
   plume::RenderCommandSemaphore *acquire = s.acquire_semaphores[s.frame].get();
   uint32_t image_index = 0;
   const bool cpu_acquire = PresentCpuAcquireOn();
-  const auto t0 = std::chrono::steady_clock::now();
+  const bool timed = rex::syscount::ReportIsWritten();  // port 1696: the four times and five sums are the report's
+  const auto time_now = [timed] {
+    return timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  };
+  const auto t0 = time_now();
   // banjo-nx (2026-11-21, item 5): the stage's last present made first (the queue is one thread's at a time; and with
   // renut_present_cpu_acquire, the window gives an image only once that one is queued).
   banjo::renut_gpu::record::WaitStageCall(g_last_present_call);
   g_last_present_call = 0;
-  const auto t1 = std::chrono::steady_clock::now();
+  const auto t1 = time_now();
   // pgr4-nx (2026-12-05): and its kick submits (A/B 253: the queue is one thread's), before a queue acquire; none
   // before one on the CPU (renut_present_cpu_acquire: the render thread leaves the queue alone).
   if (!cpu_acquire)
     detail::WaitStagedKicksLocked();
-  const auto t2 = std::chrono::steady_clock::now();
+  const auto t2 = cpu_acquire ? t1 : time_now();
   auto acquire_image = [&] {
-    render_thread::WaitScope wait;
+    render_thread::WaitScope wait("renderer: the display's next image");
 #if defined(PLUME_DEKO3D)
     if (cpu_acquire)
       return plume::Deko3DAcquireImageOnCpu(s.swap_chain.get(), acquire, &image_index);
 #endif
     return s.swap_chain->acquireTexture(acquire, &image_index);
   };
-  const bool acquired = acquire_image();
-  g_present_waits_presents.fetch_add(1, std::memory_order_relaxed);
-  if (cpu_acquire)
-    g_present_waits_cpu.fetch_add(1, std::memory_order_relaxed);
-  g_present_wait_last_us.fetch_add(MicrosBetween(t0, t1), std::memory_order_relaxed);
-  g_present_wait_kicks_us.fetch_add(MicrosBetween(t1, t2), std::memory_order_relaxed);
-  g_present_wait_acquire_us.fetch_add(MicrosBetween(t2, std::chrono::steady_clock::now()), std::memory_order_relaxed);
+  const bool acquired = early || acquire_image();
+  if (early) {
+    image_index = g_early.index;
+    acquire = nullptr;  // (the queue waited for it: StageAcquiredCall)
+  }
+  if (timed) {
+    g_present_waits_presents.fetch_add(1, std::memory_order_relaxed);
+    if (cpu_acquire)
+      g_present_waits_cpu.fetch_add(1, std::memory_order_relaxed);
+    g_present_wait_last_us.fetch_add(MicrosBetween(t0, t1), std::memory_order_relaxed);
+    if (!cpu_acquire)
+      g_present_wait_kicks_us.fetch_add(MicrosBetween(t1, t2), std::memory_order_relaxed);
+    g_present_wait_acquire_us.fetch_add(MicrosBetween(t2, time_now()), std::memory_order_relaxed);
+  }
   if (!acquired) {
     RebuildSwapChain(s);
     acquire = s.acquire_semaphores[s.frame].get();
@@ -1190,7 +1347,7 @@ void PresentLocked(VideoState &s, const PresentImage *image, uint64_t swap = 0) 
 
   if (!Video::EnsureCommandListLocked())
     return;
-  static const uint32_t kProfileLabel = gpu_profile::Label("present and overlays");  // ssasr-nx: the scan-out now
+  static constinit gpu_profile::SiteLabel kProfileLabel{"present and overlays"};  // ssasr-nx: the scan-out now
   gpu_profile::Mark(s, kProfileLabel);
   plume::RenderCommandList *cmd = s.command_list;
   plume::RenderTexture *back = s.swap_chain->getTexture(image_index);
@@ -1204,39 +1361,61 @@ void PresentLocked(VideoState &s, const PresentImage *image, uint64_t swap = 0) 
   bool covers = false;
   ScanOutPlan plan;
   bool computed = false;  // ssasr-nx (2026-12-01, ssasr_present_compute): the scan-out made by the compute engine
+  bool straight = false;  // port 1546: the game's last pass drew into this very image
   if (scan_out) {
     plan = PlanScanOut(s, *image, out_w, out_h);
     const FrameFit &fit = plan.fit;
     covers = fit.viewport.x <= 0.0f && fit.viewport.y <= 0.0f && fit.viewport.x + fit.viewport.width >= float(out_w) &&
              fit.viewport.y + fit.viewport.height >= float(out_h);
+  }
+  PresentImage moved;
+  if (banjo::renut_gpu::DrawIntoSwapImageOn() && IsDeko3D()) [[unlikely]] {  // port 1546
+    if (scan_out)
+      moved = *image;
+    const bool plain = covers && plan.push.sampler_index == UINT32_MAX && plan.push.param0 == 1.0f &&
+                       std::bit_cast<uint32_t>(plan.push.param1) <= 1u && plan.pipeline == s.present_pipeline.get() && image->unorm8 &&
+                       image != &diag_image && !OverlayDrawer::HasLatest();
+    straight = SwapTargetPresentLocked(scan_out ? &moved : nullptr, image_index, early, plain, !overlay_only);
+    if (scan_out && !straight && moved.texture && moved.texture != image->texture) {
+      image = &moved;  // copied out of the image to be drawn into
+      plan = PlanScanOut(s, *image, out_w, out_h);
+    }
+  }
+  if (scan_out) {
 #if defined(PLUME_DEKO3D)
     if (covers && plan.lut && IsDeko3D())
       computed = ComputeScanOutLocked(s, *image, plan, image_index, back, out_w, out_h);
 #endif
   }
-  // After a compute scan-out the overlays wait for it (deko3d's primitives barrier also completes compute jobs).
-  cmd->barriers(computed ? plume::RenderBarrierStage::GRAPHICS | plume::RenderBarrierStage::COMPUTE
-                         : plume::RenderBarrierStages(plume::RenderBarrierStage::GRAPHICS),
-                plume::RenderTextureBarrier(back, plume::RenderTextureLayout::COLOR_WRITE));
-  cmd->setFramebuffer(back_fb);
-  if (!covers)
-    cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+  if (straight) {  // port 1546: nothing to draw; what the pass still owes the image (a held clear) goes with the barrier below
+    back = image->texture;
+    cmd->setFramebuffer(nullptr);
+    *image->layout = plume::RenderTextureLayout::PRESENT;
+  } else {
+    // After a compute scan-out the overlays wait for it (deko3d's primitives barrier also completes compute jobs).
+    cmd->barriers(computed ? plume::RenderBarrierStage::GRAPHICS | plume::RenderBarrierStage::COMPUTE
+                           : plume::RenderBarrierStages(plume::RenderBarrierStage::GRAPHICS),
+                  plume::RenderTextureBarrier(back, plume::RenderTextureLayout::COLOR_WRITE));
+    cmd->setFramebuffer(back_fb);
+    if (!covers)
+      cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
 
-  if (scan_out && !computed)
-    RecordPlannedScanOut(s, *image, plan);
-  // ssasr-nx (2026-12-01, the present work): the overlays and what follows the frame's last list (dkQueuePresentImage's
-  // work, the wait for the next frame) in a profile line of their own, apart from the scan-out above.
-  static const uint32_t kProfileOverlayLabel = gpu_profile::Label("present: overlays and after");
-  gpu_profile::Mark(s, kProfileOverlayLabel);
+    if (scan_out && !computed)
+      RecordPlannedScanOut(s, *image, plan);
+    // ssasr-nx (2026-12-01, the present work): the overlays and what follows the frame's last list (dkQueuePresentImage's
+    // work, the wait for the next frame) in a profile line of their own, apart from the scan-out above.
+    static constinit gpu_profile::SiteLabel kProfileOverlayLabel{"present: overlays and after"};
+    gpu_profile::Mark(s, kProfileOverlayLabel);
 
-  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(out_w), float(out_h)));
-  cmd->setScissors(plume::RenderRect(0, 0, int32_t(out_w), int32_t(out_h)));
-  // The SDK's own menus, then reNut's overlay over them.
-  if (s.overlay_hook)
-    s.overlay_hook(cmd, back_fb, out_w, out_h);
-  overlay::DrawLocked(cmd, out_w, out_h);
+    cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(out_w), float(out_h)));
+    cmd->setScissors(plume::RenderRect(0, 0, int32_t(out_w), int32_t(out_h)));
+    // The SDK's own menus, then reNut's overlay over them.
+    if (s.overlay_hook)
+      s.overlay_hook(cmd, back_fb, out_w, out_h);
+    overlay::DrawLocked(cmd, out_w, out_h);
 
-  cmd->setFramebuffer(nullptr);
+    cmd->setFramebuffer(nullptr);
+  }
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::PRESENT));
 
@@ -1256,7 +1435,7 @@ void PresentLocked(VideoState &s, const PresentImage *image, uint64_t swap = 0) 
   bool presented;
   {
     // With vsync the present can hold until the display takes a frame.
-    render_thread::WaitScope wait;
+    render_thread::WaitScope wait("renderer: present");
     if (swap)
       banjo::display_sync::HoldPresentForCadence(swap);  // port 957
     presented = s.swap_chain->present(image_index, waits, 1);
@@ -1267,6 +1446,43 @@ void PresentLocked(VideoState &s, const PresentImage *image, uint64_t swap = 0) 
 
 } // namespace
 
+// Port 1546 (render/draw.h). The acquire of PresentLocked, a pass earlier. The queue's wait for the image goes into the stage's stream,
+// so before every submission of what is recorded from here on; the submissions themselves are as they were.
+bool EarlySwapImageLocked([[maybe_unused]] uint32_t width, [[maybe_unused]] uint32_t height, [[maybe_unused]] uint32_t &index) {
+#if defined(PLUME_DEKO3D)
+  auto &s = State();
+  if (g_early.pending || g_early.stopped || g_keyboard_presentation_paused || !IsDeko3D() || !s.swap_chain || s.swap_framebuffers.empty() ||
+      !PresentCpuAcquireOn() || s.swap_chain->getWidth() != width || s.swap_chain->getHeight() != height || s.swap_chain->needsResize() ||
+      s.resize_requested.load(std::memory_order_acquire) || OverlayDrawer::HasLatest())
+    return false;
+#if defined(RENUT_LSFG)
+  if (g_lsfg_handed || lsfg_present::Active() || lsfg_present::Planned(width, height, s.swap_chain->getTextureCount()))
+    return false;
+#endif
+  if (!Video::EnsureCommandListLocked() || !banjo::renut_gpu::record::IsProxy(s.command_list))
+    return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  banjo::renut_gpu::record::WaitStageCall(g_last_present_call);
+  g_last_present_call = 0;
+  const auto t1 = std::chrono::steady_clock::now();
+  plume::RenderCommandSemaphore *const acquire = s.acquire_semaphores[s.frame].get();
+  {
+    render_thread::WaitScope wait("renderer: the display's next image");
+    if (!plume::Deko3DAcquireImageOnCpu(s.swap_chain.get(), acquire, &index))
+      return false;  // (the present asks again, and makes the swap chain anew if it has to)
+  }
+  g_present_wait_last_us.fetch_add(MicrosBetween(t0, t1), std::memory_order_relaxed);
+  g_present_wait_acquire_us.fetch_add(MicrosBetween(t1, std::chrono::steady_clock::now()), std::memory_order_relaxed);
+  g_early.pending = true;
+  g_early.index = index;
+  const StageAcquiredArgs args{s.swap_chain.get(), acquire};
+  banjo::renut_gpu::record::StageCall(&StageAcquiredCall, &args, sizeof(args));
+  return true;
+#else
+  return false;
+#endif
+}
+
 #if defined(__SWITCH__) && defined(PLUME_DEKO3D)
 // Port 717: xam_ui_switch.cpp calls this around swkbdShow (true before, false after the applet closed). The guest
 // thread that shows the keyboard takes the renderer's mutex: the render thread is between presents when it gets it.
@@ -1275,15 +1491,26 @@ extern "C" void RexSwitchKeyboardPausePresentation(bool paused) {
   if (!on)
     return;
   auto &s = State();
-  std::lock_guard lock(s.mutex);
+  std::unique_lock lock(s.mutex);
   if (!s.host_ready || !IsDeko3D() || !s.swap_chain || g_keyboard_presentation_paused == paused)
     return;
+  // Port 1546: a frame that has its image already is presented first (the render thread is on its way there), so that the window has all
+  // its images while the applet is up.
+  g_early.stopped = paused;
+  for (int i = 0; paused && g_early.pending && i < 50; ++i) {
+    lock.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    lock.lock();
+  }
   g_keyboard_presentation_paused = paused;
   if (paused) {
     // The stage's last present queued, then the buffer dequeued ahead back to the window, while the application
     // still has the display.
     banjo::renut_gpu::record::WaitStageCall(g_last_present_call);
     g_last_present_call = 0;
+#if defined(RENUT_LSFG)
+    lsfg_present::Drain();  // port 1113 (2026-12-26, found on the way): LSFG's present thread has presents of its own
+#endif
     plume::RenderWindow window = s.swap_chain->getWindow();
     if (window || GetNativeRenderWindow(window))
       RexSwitchPerfPresentQuiesce(window);
@@ -1298,7 +1525,7 @@ void S4RequestScanOutLocked(const std::filesystem::path &file) {
 }
 
 // S4ep2-XBLA-nx (s4ep2_frame_capture): the game's gamma ramp as the present has it, every entry.
-std::string S4GammaRampText() {
+[[gnu::cold]] std::string S4GammaRampText() {
   std::array<uint16_t, 3 * 1024> ramp;
   uint32_t version;
   {
@@ -1316,7 +1543,7 @@ std::string S4GammaRampText() {
 
 // ssasr-nx (2026-12-01, ssasr_present_compute_check; video_internal.h): the slot's frame has run: the compute scan-out's
 // bytes and the pixel shader's compared.
-void detail::CompletePresentCheckLocked(VideoState &s, uint32_t slot) {
+[[gnu::cold]] void detail::CompletePresentCheckLocked(VideoState &s, uint32_t slot) {
 #if defined(PLUME_DEKO3D)
   if (s.present_check_slot != int(slot))
     return;
@@ -1424,10 +1651,26 @@ void StagePresentCall(const void *a) {
   StagePresentArgs args;
   std::memcpy(&args, a, sizeof(args));
   plume::RenderCommandSemaphore *waits[] = {args.wait};
-  if (args.swap)
+  // Port 1696 (host code round, 2026-12-27): port 1316's times where a report prints them, and the hold's only where there is a hold.
+  const bool timed = rex::syscount::ReportIsWritten();
+  std::chrono::steady_clock::time_point t0{}, t1{};
+  if (args.swap) {
+    if (timed)
+      t0 = std::chrono::steady_clock::now();  // port 1316
     banjo::display_sync::HoldPresentForCadence(args.swap);  // port 957
-  if (!args.swap_chain->present(args.image_index, waits, 1))
-    args.resize_requested->store(true, std::memory_order_release);
+  }
+  if (timed)
+    t1 = std::chrono::steady_clock::now();
+  {
+    rex::system::waitreg::WaitTraceSpan trace_span("the command stage's present");  // port 1315
+    if (!args.swap_chain->present(args.image_index, waits, 1))
+      args.resize_requested->store(true, std::memory_order_release);
+  }
+  if (timed) {
+    if (args.swap)
+      NoteStagePart(g_stage_hold_us, g_stage_hold_worst_us, MicrosBetween(t0, t1));
+    NoteStagePart(g_stage_queue_us, g_stage_queue_worst_us, MicrosBetween(t1, std::chrono::steady_clock::now()));
+  }
   NotePresentFence(args.fence);
 }
 } // namespace
@@ -1439,12 +1682,52 @@ std::string Video::PresentWaitReport() {
   const uint64_t last_us = g_present_wait_last_us.exchange(0, std::memory_order_relaxed);
   const uint64_t kicks_us = g_present_wait_kicks_us.exchange(0, std::memory_order_relaxed);
   const uint64_t acquire_us = g_present_wait_acquire_us.exchange(0, std::memory_order_relaxed);
+  const uint64_t outside_us = g_present_wait_outside_us.exchange(0, std::memory_order_relaxed);  // port 1821
+  const uint64_t hold_us = g_stage_hold_us.exchange(0, std::memory_order_relaxed);  // port 1316
+  const uint64_t hold_worst_us = g_stage_hold_worst_us.exchange(0, std::memory_order_relaxed);
+  const uint64_t queue_us = g_stage_queue_us.exchange(0, std::memory_order_relaxed);
+  const uint64_t queue_worst_us = g_stage_queue_worst_us.exchange(0, std::memory_order_relaxed);
   if (!presents)
     return {};
   return fmt::format("present waits (renut_present_cpu_acquire, A/B 488): {} presents ({} took the image on the CPU); "
                      "the render thread waited {:.1f} ms for the stage's last present, {:.1f} ms for the frame's kick "
-                     "submits, {:.1f} ms in the acquire",
-                     presents, cpu, double(last_us) / 1000.0, double(kicks_us) / 1000.0, double(acquire_us) / 1000.0);
+                     "submits, {:.1f} ms in the acquire; the stage held presents for the cadence {:.1f} ms (the longest "
+                     "{:.1f}), queued them in {:.1f} ms (the longest {:.1f})",
+                     presents, cpu, double(last_us) / 1000.0, double(kicks_us) / 1000.0, double(acquire_us) / 1000.0,
+                     double(hold_us) / 1000.0, double(hold_worst_us) / 1000.0, double(queue_us) / 1000.0,
+                     double(queue_worst_us) / 1000.0) +
+         (outside_us ? fmt::format("; the Swap waited {:.1f} ms for the display before its present (renut_direct_wait_outside, A/B 1240)",
+                                   double(outside_us) / 1000.0)
+                     : std::string());
+}
+
+// Port 1821: video.h. The two waits that PresentLocked makes before it has an image, in its order: the stage's last present made, then the
+// window's next buffer there (banjo_async_present's helper asks for it as soon as that present is queued). Where the present would not take
+// an image the usual way, or nobody dequeues ahead, nothing is waited for here.
+void Video::WaitForDisplay() {
+#if defined(__SWITCH__) && defined(PLUME_DEKO3D)
+  auto &s = State();
+  if (s.shutting_down.load(std::memory_order_acquire) || !PresentCpuAcquireOn())
+    return;
+  uint64_t call;
+  {
+    std::lock_guard lock(s.mutex);
+    if (!s.host_ready || !s.swap_chain || s.swap_framebuffers.empty() || g_keyboard_presentation_paused || g_early.pending ||
+        s.resize_requested.load(std::memory_order_acquire) || s.swap_chain->needsResize())
+      return;
+#if defined(RENUT_LSFG)
+    if (g_lsfg_handed || lsfg_present::Active())  // (its present thread has the window)
+      return;
+#endif
+    call = g_last_present_call;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  rex::system::waitreg::WaitTraceSpan trace_span("the display's next image, before the present");
+  const renut::WakeBoost boost;  // port 2045
+  banjo::renut_gpu::record::WaitHandedStageCall(call);
+  RexSwitchPerfPresentAhead();
+  g_present_wait_outside_us.fetch_add(MicrosBetween(t0, std::chrono::steady_clock::now()), std::memory_order_relaxed);
+#endif
 }
 
 uint64_t Video::PresentCount() {
@@ -1471,6 +1754,7 @@ int Video::PresentDone(uint64_t index) {
 #endif
 }
 
+static void ExpandGameGamma(const uint8_t *ramp, bool piecewise);
 void Video::NoteGameGamma(const uint8_t *ramp, bool piecewise) {
   if (!ramp || !REXCVAR_GET(banjo_renut_game_gamma))
     return;
@@ -1486,6 +1770,11 @@ void Video::NoteGameGamma(const uint8_t *ramp, bool piecewise) {
     last_piecewise = piecewise;
     last_valid = true;
   }
+  ExpandGameGamma(ramp, piecewise);
+}
+
+// Port 1445: a new ramp's part of NoteGameGamma (its 6 KB of stack and its loops), apart from the compare at every Swap.
+[[gnu::cold, gnu::noinline]] static void ExpandGameGamma(const uint8_t *ramp, bool piecewise) {
   const auto word = [ramp](uint32_t i) { return (uint32_t(ramp[i * 2]) << 8 | ramp[i * 2 + 1]) >> 6 & 0x3FF; };
   std::array<uint16_t, 3 * 1024> r;
   for (uint32_t c = 0; c < 3; ++c) {
@@ -1533,6 +1822,7 @@ void Video::PresentOverlayOnly() {
   if (!lock.owns_lock() || !s.host_ready || s.shutting_down.load(std::memory_order_acquire) ||
       g_keyboard_presentation_paused)  // port 717
     return;
+  const banjo::renut_gpu::record::WithoutTurnScope records;
   // banjo-nx (2026-10-19, the colour flash): while the guest stalls (loading) with nothing of the overlay to show,
   // nothing is presented: the display keeps the last frame, as the console's does. The re-present of the last front
   // buffer showed whatever that texture held by then, and the game may free or remake it while it loads: on deko3d a
@@ -1545,10 +1835,10 @@ void Video::PresentOverlayOnly() {
       s.guest_ready && s.last_front_buffer ? FrontBufferImageLocked(s.last_front_buffer) : PresentImage{};
   if (image.texture && !banjo::renut_gpu::StallPresentOn() && !FrontBufferWrittenLocked(s.last_front_buffer))
     image = PresentImage{};
-  PresentLocked(s, image.texture ? &image : nullptr);
+  PresentLocked(s, image.texture ? &image : nullptr, 0, true);
 }
 
-bool CaptureFrame(rex::ui::RawImage &out, int timeout_ms) {
+[[gnu::cold]] bool CaptureFrame(rex::ui::RawImage &out, int timeout_ms) {
   FrameCapture &c = g_capture;
   std::unique_lock lock(c.mutex);
   const uint64_t ticket = c.requested.fetch_add(1, std::memory_order_acq_rel) + 1;

@@ -46,8 +46,15 @@ float main(float4 position : SV_Position) : SV_Depth
     const uint word = b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
     // Port 442 (2026-11-30; Theft4-NX's U13): the stencil is the word's low byte (depth_resolve.hlsli writes the depth
     // target's stencil there); a pixel shader cannot write the stencil on every back end (deko3d), so one pass a bit.
-    if (g_Push.param1 < 0.0 && ((word >> uint(-g_Push.param1 - 1.0)) & 1u) == 0u)
-        discard;
+    // Port 1263 (MPayne3-nx, renut_restore_stencil_adaptive): -9 to -16, the pass that clears bit -param1 - 9 (discarded
+    // where the word's bit is set; the pipeline writes 0).
+    if (g_Push.param1 < 0.0)
+    {
+        const uint code = uint(-g_Push.param1 - 1.0);
+        const bool set = ((word >> (code & 7u)) & 1u) != 0u;
+        if (code < 8u ? !set : set)
+            discard;
+    }
     const uint depth24 = word >> 8;
     return g_Push.param0 != 0.0 ? DecodeFloat20e4(depth24) : float(depth24) * (1.0 / 16777215.0);
 }

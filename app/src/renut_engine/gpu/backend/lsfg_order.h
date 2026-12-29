@@ -36,7 +36,7 @@ struct Access {
 };
 
 // The images a dispatch samples and stores at this phase; false when the graph's tables do not hold it.
-inline bool AccessOf(const ::lsfg::graph::Graph &g, uint32_t dispatch, uint32_t phase, Access &out) {
+[[gnu::cold]] inline bool AccessOf(const ::lsfg::graph::Graph &g, uint32_t dispatch, uint32_t phase, Access &out) {
   if (dispatch >= g.dispatches.size())
     return false;
   const auto &entry = g.dispatches[dispatch];
@@ -60,17 +60,27 @@ inline bool AccessOf(const ::lsfg::graph::Graph &g, uint32_t dispatch, uint32_t 
   return true;
 }
 
+// Port 1210 (fh1-nx, KazekiKitten, 2026-12-26): a chain with some dispatches left out (lsfg_light.h): 'skip' has a byte
+// for each of the graph's dispatches, 1 not run. Null: every one runs, as before.
+using Skip = std::vector<uint8_t>;
+inline bool Skipped(const Skip *skip, uint32_t dispatch) { return skip && (*skip)[dispatch] != 0; }
+
 // The phase's dispatches in waves. false (and out empty) when the graph cannot be read: the caller keeps the graph's
 // own order.
-inline bool Waves(const ::lsfg::graph::Graph &g, uint32_t phase, std::vector<Step> &out) {
+[[gnu::cold]] inline bool Waves(const ::lsfg::graph::Graph &g, uint32_t phase, std::vector<Step> &out, const Skip *skip = nullptr) {
   out.clear();
   const uint32_t n = uint32_t(g.dispatches.size());
-  if (n == 0)
+  if (n == 0 || (skip && skip->size() != n))
     return false;
   constexpr int32_t kNone = -1;
   std::vector<int32_t> last_write(g.images.size(), kNone), last_read(g.images.size(), kNone);
   std::vector<int32_t> wave(n, 0);
+  std::vector<uint32_t> order;
+  order.reserve(n);
   for (uint32_t d = 0; d < n; ++d) {
+    if (Skipped(skip, d))
+      continue;
+    order.push_back(d);
     Access a;
     if (!AccessOf(g, d, phase, a))
       return false;
@@ -87,17 +97,17 @@ inline bool Waves(const ::lsfg::graph::Graph &g, uint32_t phase, std::vector<Ste
     for (uint32_t i = 0; i < a.write_count; ++i)
       last_write[a.writes[i]] = std::max(last_write[a.writes[i]], w);
   }
-  std::vector<uint32_t> order(n);
-  for (uint32_t d = 0; d < n; ++d)
-    order[d] = d;
+  const uint32_t kept = uint32_t(order.size());
+  if (kept == 0)
+    return false;
   std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return wave[a] < wave[b]; });
   // The texture cache: dropped at a wave's wait when the wave samples an image stored into since the last drop (the
   // frame begins with one).
   std::vector<uint8_t> dirty(g.images.size(), 0);
-  out.reserve(n);
-  for (uint32_t at = 0; at < n;) {
+  out.reserve(kept);
+  for (uint32_t at = 0; at < kept;) {
     uint32_t end = at;
-    while (end < n && wave[order[end]] == wave[order[at]])
+    while (end < kept && wave[order[end]] == wave[order[at]])
       ++end;
     bool invalidate = false;
     for (uint32_t i = at; i < end; ++i) {
@@ -123,7 +133,7 @@ inline bool Waves(const ::lsfg::graph::Graph &g, uint32_t phase, std::vector<Ste
 
 // The graph's own order with lsfg_present.cpp's rule for its waits, as steps (the form the chain had before; what the
 // log's "waits" figure is compared with).
-inline bool GraphOrder(const ::lsfg::graph::Graph &g, uint32_t phase, std::vector<Step> &out) {
+[[gnu::cold]] inline bool GraphOrder(const ::lsfg::graph::Graph &g, uint32_t phase, std::vector<Step> &out) {
   out.clear();
   const uint32_t n = uint32_t(g.dispatches.size());
   if (n == 0)
@@ -167,16 +177,24 @@ inline uint32_t Waits(const std::vector<Step> &steps) {
 // dispatches between two waits touch an image one of them stores into, a sampled image stored into since the last
 // texture cache drop gets a drop first, and every dispatch's inputs and every image's last writer are the graph
 // order's. check_cache false leaves the texture cache rule out (the graph order's own waits are looser there).
-inline bool SameResult(const ::lsfg::graph::Graph &g, uint32_t phase, const std::vector<Step> &steps,
-                       bool check_cache = true) {
+// With 'skip' (port 1210): the graph's order without those dispatches, none of which may be among the steps.
+[[gnu::cold]] inline bool SameResult(const ::lsfg::graph::Graph &g, uint32_t phase, const std::vector<Step> &steps,
+                       bool check_cache = true, const Skip *skip = nullptr) {
   const uint32_t n = uint32_t(g.dispatches.size());
-  if (steps.size() != n || n == 0)
+  if (n == 0 || (skip && skip->size() != n))
+    return false;
+  uint32_t kept = 0;
+  for (uint32_t d = 0; d < n; ++d)
+    kept += !Skipped(skip, d);
+  if (steps.size() != kept)
     return false;
   constexpr uint32_t kBefore = 0xFFFFFFFFu;  // the image's contents from before this frame
   // The graph's order: what each dispatch reads.
   std::vector<uint32_t> writer(g.images.size(), kBefore);
   std::vector<std::vector<uint32_t>> want(n);
   for (uint32_t d = 0; d < n; ++d) {
+    if (Skipped(skip, d))
+      continue;
     Access a;
     if (!AccessOf(g, d, phase, a))
       return false;
@@ -191,7 +209,7 @@ inline bool SameResult(const ::lsfg::graph::Graph &g, uint32_t phase, const std:
   std::vector<uint8_t> seen(n, 0), read_now(g.images.size(), 0), written_now(g.images.size(), 0),
       dirty(g.images.size(), 0);
   for (const Step &s : steps) {
-    if (s.dispatch >= n || seen[s.dispatch])
+    if (s.dispatch >= n || seen[s.dispatch] || Skipped(skip, s.dispatch))
       return false;
     seen[s.dispatch] = 1;
     if (s.wait) {
@@ -224,6 +242,73 @@ inline bool SameResult(const ::lsfg::graph::Graph &g, uint32_t phase, const std:
     }
   }
   return writer == want_final;
+}
+
+// Port 2006: the chain in two parts, for a frame of several generated pictures, or of none (renut_lsfg_mode 4). A chain of one generated picture
+// has two stages: the first reads the real frames, the second makes the picture of one time between them. The second is run once for each
+// picture, each time with another time in its constants.
+inline bool OfPicture(const ::lsfg::graph::Graph &g, uint32_t dispatch) { return g.dispatches[dispatch].stage != 0; }
+
+// Whether that gives each picture what a chain of its own would: in every phase the picture's stage comes after the first, stores into no image
+// the first stage samples or stores into, and samples of its own images only what it has stored since it began (nothing of the last frame, whose
+// last picture was of another time). Then neither a second run nor a frame without one changes anything but the picture.
+[[gnu::cold]] inline bool PictureRepeats(const ::lsfg::graph::Graph &g, uint32_t phases, const Skip *skip = nullptr) {
+  const uint32_t n = uint32_t(g.dispatches.size());
+  if (n == 0 || phases == 0 || g.config.generated_frames != 1 || (skip && skip->size() != n))
+    return false;
+  constexpr uint8_t kFirst = 1, kPicture = 2;
+  std::vector<uint8_t> stored(g.images.size(), 0);  // by which stage, in any phase
+  bool picture = false;
+  for (uint32_t d = 0; d < n; ++d) {
+    if (Skipped(skip, d))
+      continue;
+    if (picture && !OfPicture(g, d))
+      return false;
+    picture = OfPicture(g, d);
+    for (uint32_t phase = 0; phase < phases; ++phase) {
+      Access a;
+      if (!AccessOf(g, d, phase, a))
+        return false;
+      for (uint32_t i = 0; i < a.write_count; ++i)
+        stored[a.writes[i]] |= picture ? kPicture : kFirst;
+    }
+  }
+  if (!picture)
+    return false;
+  for (const uint8_t by : stored)
+    if (by == (kFirst | kPicture))
+      return false;
+  for (uint32_t phase = 0; phase < phases; ++phase) {
+    std::vector<uint8_t> made(g.images.size(), 0);
+    for (uint32_t d = 0; d < n; ++d) {
+      if (Skipped(skip, d))
+        continue;
+      Access a;
+      (void)AccessOf(g, d, phase, a);
+      for (uint32_t i = 0; i < a.read_count; ++i)
+        if (stored[a.reads[i]] == kPicture && !made[a.reads[i]])
+          return false;
+      for (uint32_t i = 0; i < a.write_count; ++i)
+        made[a.writes[i]] = 1;
+    }
+  }
+  return true;
+}
+
+// What Waves leaves out for one part of the chain. Between the parts the caller puts a wait with the texture cache drop.
+[[gnu::cold]] inline Skip SkipForPart(const ::lsfg::graph::Graph &g, bool picture, const Skip *skip = nullptr) {
+  Skip out(g.dispatches.size(), 0);
+  for (uint32_t d = 0; d < out.size(); ++d)
+    out[d] = Skipped(skip, d) || OfPicture(g, d) != picture;
+  return out;
+}
+// The two parts of a phase as one frame of one picture runs them (what SameResult is asked about).
+inline std::vector<Step> PartsAsOne(const std::vector<Step> &first, const std::vector<Step> &picture) {
+  std::vector<Step> out = first;
+  out.insert(out.end(), picture.begin(), picture.end());
+  if (out.size() > first.size())
+    out[first.size()].wait = out[first.size()].invalidate = true;
+  return out;
 }
 
 }  // namespace renut::gpu::lsfg_order

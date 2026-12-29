@@ -146,6 +146,24 @@ const uint8_t zxc_pivco_idxa_u8[256][8] = {
     {0, 16, 17, 18, 19, 20, 21, 22}, {16, 17, 18, 19, 20, 21, 22, 23},
 };
 
+#ifdef RENUT_ZXC_SMALL
+uint8_t zxc_pivco_idxb_pre[9][256][8];
+
+// The header's words: a left element (below 16) of the second half skips the 8 - pc0 that the first half took, a right one the pc0.
+// Whoever decodes has made a context, so its own call here is behind it; two at once write the same bytes.
+void zxc_pivco_make_idxb(void) {
+    static int made;
+    if (__atomic_load_n(&made, __ATOMIC_ACQUIRE)) return;
+    for (unsigned pc0 = 0; pc0 < 9; ++pc0)
+        for (unsigned b = 0; b < 256; ++b)
+            for (unsigned j = 0; j < 8; ++j) {
+                const unsigned at = zxc_pivco_idxa_u8[b][j];
+                __atomic_store_n(&zxc_pivco_idxb_pre[pc0][b][j], (uint8_t)(at + (at < 16 ? 8 - pc0 : pc0)),
+                                 __ATOMIC_RELAXED);
+            }
+    __atomic_store_n(&made, 1, __ATOMIC_RELEASE);
+}
+#else
 const uint8_t zxc_pivco_idxb_pre[9][256][8] = {
     {
         {8, 9, 10, 11, 12, 13, 14, 15},  {16, 8, 9, 10, 11, 12, 13, 14},
@@ -1318,3 +1336,4 @@ const uint8_t zxc_pivco_idxb_pre[9][256][8] = {
         {0, 24, 25, 26, 27, 28, 29, 30}, {24, 25, 26, 27, 28, 29, 30, 31},
     },
 };
+#endif  // RENUT_ZXC_SMALL

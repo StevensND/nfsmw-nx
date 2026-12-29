@@ -88,13 +88,15 @@ u32 XexLoadImage_entry(mapped_string module_name, u32 module_flags, u32 min_vers
   X_STATUS result = X_STATUS_NO_SUCH_FILE;
 
   uint32_t hmodule = 0;
+  // Port 1013: the path looked up before the region is taken (the lookup may read the card).
+  const std::string module_path = REX_KERNEL_STATE()->ResolveModulePath(module_name.value());
   {
     // Lookup + load_count++ must be atomic vs XexUnloadImage to prevent
     // resurrecting a module between the read of hmodule and the increment.
     // The fresh-load path can't share this lock: LoadUserModule runs
     // DllMain ATTACH outside the global lock by design.
     auto lock = rex::thread::global_critical_region::AcquireDirect();
-    auto module = REX_KERNEL_STATE()->GetModule(module_name.value());
+    auto module = REX_KERNEL_STATE()->FindLoadedModule(module_name.value(), module_path);
     if (module) {
       hmodule = module->hmodule_ptr();
       auto ldr_data = REX_KERNEL_MEMORY()->TranslateVirtual<X_LDR_DATA_TABLE_ENTRY*>(hmodule);

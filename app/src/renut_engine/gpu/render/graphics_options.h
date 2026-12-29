@@ -45,7 +45,8 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
 plume::RenderFormat SurfaceColorFormat(const d3d::SurfaceDesc &desc);
 
 // The anisotropy linear minification gets at least (1 = the game's own).
-uint32_t MinAnisotropy();
+extern uint32_t g_min_anisotropy;  // (as LatchGraphicsOptionsLocked read it)
+inline uint32_t MinAnisotropy() { return g_min_anisotropy; }
 // banjo-nx (2026-10-28, GPU block): banjo_renut_anisotropy_cap (0: the game's own).
 uint32_t AnisotropyCap();
 // banjo-nx (2026-10-28, GPU block): dynamic resolution's keys (render/surfaces.cpp).

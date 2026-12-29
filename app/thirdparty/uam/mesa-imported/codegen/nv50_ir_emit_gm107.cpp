@@ -3961,6 +3961,7 @@ private:
 
    void commitInsn(const Instruction *, int);
    int calcDelay(const Instruction *, int) const;
+   int calcDelayInto(BasicBlock *, int, int) const;  // port 1208
    void setDelay(Instruction *, int, const Instruction *);
    void recordWr(const Value *, int, int);
    void checkRd(const Value *, int, int&) const;
@@ -4195,6 +4196,29 @@ SchedDataCalculatorGM107::commitInsn(const Instruction *insn, int cycle)
 #endif
 }
 
+// Port 1208 (found with fh1-nx's hazard checker, tools/uam_hazards.py, 2026-12-26; Mesa's bug): the clocks a block's last
+// instruction must wait for what runs first after an EMPTY block. An empty block has no first instruction to ask, and Mesa
+// took the latency of the last instruction, 6 for an ISETP: the predicate it sets needs 13. An `if` whose code went away in
+// a flattened chain (an inner switch, a condition folded into the next one) then let `set or .. %p0` read the predicate from
+// before. So the empty block's own successors are asked; past 8 of them, or going back, everything is waited for.
+// (nv50_ir_set_banjo_flags2 bit 2048: Mesa's rule alone.)
+extern "C" unsigned nv50_ir_get_banjo_flags2();
+
+int
+SchedDataCalculatorGM107::calcDelayInto(BasicBlock *out, int cycle, int depth) const
+{
+   if (const Instruction *next = out->getEntry())
+      return calcDelay(next, cycle);
+   int delay = 0;
+   for (Graph::EdgeIterator ei = out->cfg.outgoing(); !ei.end(); ei.next()) {
+      if (ei.getType() == Graph::Edge::BACK || depth <= 0)
+         delay = MAX2(delay, score->getLatest() - cycle);
+      else
+         delay = MAX2(delay, calcDelayInto(BasicBlock::get(ei.getNode()), cycle, depth - 1));
+   }
+   return delay;  // (setDelay clamps it to 15: more than any fixed latency)
+}
+
 #define GM107_MIN_ISSUE_DELAY 0x1
 #define GM107_MAX_ISSUE_DELAY 0xf
 
@@ -4255,7 +4279,7 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
    // gfx/gl's Mesa 20.1 never dual-issues. See runtime/third_party/uam/PATCHES.md.
    // pgr3-nx (2026-12-15): the PC tool's UAM_DUAL_ISSUE for measuring it (bit 0 on, 1 no operand reuse around a pair, 2 no
    // yield flag, 3-7 no pair whose second is SMEM, GMEM, SFU, FLOW or unclassified): unset everywhere else.
-   static const unsigned dualTest = getenv("UAM_DUAL_ISSUE") ? strtoul(getenv("UAM_DUAL_ISSUE"), NULL, 0) : 0u;
+   static const unsigned dualTest = uam_test_env("UAM_DUAL_ISSUE") ? strtoul(uam_test_env("UAM_DUAL_ISSUE"), NULL, 0) : 0u;
    const bool kDualIssue = (dualTest & 1) && !(next && ((dualTest >> (2 + targ->dualIssueClassOf(next))) & 1));
    if (!kDualIssue || lastDualIssued || !next || delay > 1 || !targ->canDualIssue(insn, next)) {
       delay = CLAMP(delay, GM107_MIN_ISSUE_DELAY, GM107_MAX_ISSUE_DELAY);
@@ -4653,6 +4677,8 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
             // stall counts needed by the instruction because we don't know the
             // next instruction.
             bbDelay = MAX2(bbDelay, targ->getLatency(insn));
+            if (!(nv50_ir_get_banjo_flags2() & 2048u))  // port 1208: and what the blocks after it need
+               bbDelay = MAX2(bbDelay, calcDelayInto(out, cycle, 8));
          }
       } else {
          // Wait until all dependencies are satisfied.
@@ -4677,7 +4703,7 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
    cycle += getStall(insn);
 
    {  // pgr3-nx (the PC tool's UAM_DUAL_ISSUE, bit 1): no operand kept for reuse by or across a pair
-      static const unsigned dualTest = getenv("UAM_DUAL_ISSUE") ? strtoul(getenv("UAM_DUAL_ISSUE"), NULL, 0) : 0u;
+      static const unsigned dualTest = uam_test_env("UAM_DUAL_ISSUE") ? strtoul(uam_test_env("UAM_DUAL_ISSUE"), NULL, 0) : 0u;
       if (dualTest & 2) {
          for (Instruction *p = bb->getEntry(); p; p = p->next) {
             if (getStall(p) != 0)

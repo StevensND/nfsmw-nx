@@ -64,7 +64,7 @@ class File {
 
   // Rename the entry this file was opened on (NtSetInformationFile FileRenameInformation). Devices
   // whose host cannot rename an open file override it.
-  virtual X_STATUS Rename(const std::filesystem::path& file_path);
+  virtual X_STATUS Rename(const std::filesystem::path& file_path, bool replace_existing);
 
   // rex::filesystem::FileAccess
   uint32_t file_access() const { return file_access_; }

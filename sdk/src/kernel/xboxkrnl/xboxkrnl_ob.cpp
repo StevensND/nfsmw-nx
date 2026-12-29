@@ -103,8 +103,6 @@ u32 ObReferenceObjectByHandle_entry(u32 handle, u32 object_type_ptr, mapped_u32 
     return X_STATUS_INVALID_HANDLE;
   }
 
-  uint32_t native_ptr = object->guest_object();
-
   // Type check using real KernelGuestGlobals addresses.
   if (object_type_ptr) {
     uint32_t globals_base = REX_KERNEL_STATE()->GetKernelGuestGlobals();
@@ -133,6 +131,8 @@ u32 ObReferenceObjectByHandle_entry(u32 handle, u32 object_type_ptr, mapped_u32 
     }
   }
 
+  const uint32_t native_ptr = object->GuestObjectForReference();  // port 1004 (an object that has no block yet gets one)
+
   // Caller takes the reference.
   // It's released in ObDereferenceObject.
   object->RetainHandle();
@@ -154,10 +154,24 @@ u32 ObReferenceObjectByName_entry(mapped_string name, u32 attributes, u32 object
   return result;
 }
 
+// Port 1222 (fh1-nx, KazekiKitten, 2026-12-26): the reference that ObDereferenceObject below gives back. It was a stub, so a
+// title that takes one and gives it back closed the object under whoever else held it.
+void ObReferenceObject_entry(u32 native_ptr) {
+  REXKRNL_IMPORT_TRACE("ObReferenceObject", "ptr={:#x}", (uint32_t)native_ptr);
+  if (native_ptr == 0xDEADF00D || native_ptr == 0) {
+    return;
+  }
+  auto object = XObject::GetNativeObject<XObject>(REX_KERNEL_STATE(), REX_KERNEL_MEMORY()->TranslateVirtual(native_ptr));
+  if (object) {
+    object->RetainHandle();
+  }
+}
+
 u32 ObDereferenceObject_entry(u32 native_ptr) {
   REXKRNL_IMPORT_TRACE("ObDereferenceObject", "ptr={:#x}", (uint32_t)native_ptr);
   // Check if a dummy value from ObReferenceObjectByHandle.
-  if (native_ptr == 0xDEADF00D) {
+  // Port 1004: nor is 0 an object (what ObReferenceObjectByHandle gave for a file): it was read as a header at guest 0.
+  if (native_ptr == 0xDEADF00D || native_ptr == 0) {
     return 0;
   }
 
@@ -221,6 +235,7 @@ u32 NtDuplicateObject_entry(u32 handle, mapped_u32 new_handle_ptr, u32 options) 
 
 u32 NtClose_entry(u32 handle) {
   REXKRNL_IMPORT_TRACE("NtClose", "handle={:#x}", (uint32_t)handle);
+  XThread::BeforeCloseOfHandle(handle);  // port 1006 (thread_self_close_min_age_ms, off)
   auto result = REX_KERNEL_OBJECTS()->ReleaseHandle(handle);
   REXKRNL_IMPORT_RESULT("NtClose", "{:#x}", result);
   return result;
@@ -249,6 +264,7 @@ REX_EXPORT(__imp__ObOpenObjectByPointer, rex::kernel::xboxkrnl::ObOpenObjectByPo
 REX_EXPORT(__imp__ObLookupThreadByThreadId, rex::kernel::xboxkrnl::ObLookupThreadByThreadId_entry)
 REX_EXPORT(__imp__ObReferenceObjectByHandle, rex::kernel::xboxkrnl::ObReferenceObjectByHandle_entry)
 REX_EXPORT(__imp__ObReferenceObjectByName, rex::kernel::xboxkrnl::ObReferenceObjectByName_entry)
+REX_EXPORT(__imp__ObReferenceObject, rex::kernel::xboxkrnl::ObReferenceObject_entry)
 REX_EXPORT(__imp__ObDereferenceObject, rex::kernel::xboxkrnl::ObDereferenceObject_entry)
 REX_EXPORT(__imp__ObCreateSymbolicLink, rex::kernel::xboxkrnl::ObCreateSymbolicLink_entry)
 REX_EXPORT(__imp__ObDeleteSymbolicLink, rex::kernel::xboxkrnl::ObDeleteSymbolicLink_entry)
@@ -262,7 +278,7 @@ REX_EXPORT_STUB(__imp__ObInsertObject);
 REX_EXPORT_STUB(__imp__ObIsTitleObject);
 REX_EXPORT_STUB(__imp__ObLookupAnyThreadByThreadId);
 REX_EXPORT_STUB(__imp__ObMakeTemporaryObject);
-REX_EXPORT_STUB(__imp__ObReferenceObject);
+
 REX_EXPORT_STUB(__imp__ObTranslateSymbolicLink);
 REX_EXPORT_STUB(__imp__NtCreateDirectoryObject);
 REX_EXPORT_STUB(__imp__NtCreateSymbolicLinkObject);

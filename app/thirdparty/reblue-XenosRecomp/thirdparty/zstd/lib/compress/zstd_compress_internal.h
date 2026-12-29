@@ -15,6 +15,12 @@
 #ifndef ZSTD_COMPRESS_H
 #define ZSTD_COMPRESS_H
 
+/* Port 1923 (host code round, 2026-12-28): 1 where ZSTD_compress() of a whole source is all that is asked of the compressor (gpu.cmake,
+ * renut_zstd): no dictionary, no source in pieces, no long distance matching, no sequences from outside, no target for a block's size. */
+#ifndef RENUT_ZSTD_ONE_SHOT
+#define RENUT_ZSTD_ONE_SHOT 0
+#endif
+
 /*-*************************************
 *  Dependencies
 ***************************************/
@@ -1550,7 +1556,7 @@ ZSTD_copySequencesToSeqStoreNoBlockDelim(ZSTD_CCtx* cctx, ZSTD_sequencePosition*
 
 /* Returns 1 if an external sequence producer is registered, otherwise returns 0. */
 MEM_STATIC int ZSTD_hasExtSeqProd(const ZSTD_CCtx_params* params) {
-    return params->extSeqProdFunc != NULL;
+    return !RENUT_ZSTD_ONE_SHOT && params->extSeqProdFunc != NULL;
 }
 
 /* ===============================================================

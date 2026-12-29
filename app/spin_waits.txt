@@ -1,0 +1,3 @@
+# Port 1188 (mf2_nx, MasaGratoR): polling loops of the game that sleep on the word they read (tools/spin_waits.py): the
+# address of each loop's first instruction, one a line. Candidates: python tools/spin_waits.py --gen app/generated --census.
+# A code generation step: run tools/post_codegen.py after a change. Empty: no loop is changed.

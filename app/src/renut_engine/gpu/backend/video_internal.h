@@ -58,6 +58,10 @@ std::string LatencyTrimReport();  // atomics: any thread
 // Once a slot's lists have finished: writes the results of its memexport
 // draws to guest memory (draw.cpp).
 void CompleteMemExportsLocked(uint32_t slot);
+// Port 1255 (renut_readback_early): its resolve readbacks alone (CompleteMemExportsLocked does them too, when still there), and
+// whether it has any (draw.cpp).
+void CompleteResolveReadbacksLocked(uint32_t slot);
+bool ResolveReadbacksWaitingLocked(uint32_t slot);
 // ssasr-nx (2026-12-01, ssasr_present_compute_check; backend/present.cpp): the slot's frame has run: its check compared.
 void CompletePresentCheckLocked(VideoState &s, uint32_t slot);
 
@@ -69,6 +73,7 @@ void ReleaseCacheCopiesLocked(uint32_t slot);
 std::unique_ptr<plume::RenderDescriptorSet> CreateStreamConvertSet(VideoState &s);
 // sasrt-nx (2026-11-08): a new descriptor set for fetch_copy_cs (its buffers unset).
 std::unique_ptr<plume::RenderDescriptorSet> CreateFetchCopySet(VideoState &s);
+std::unique_ptr<plume::RenderDescriptorSet> CreateGuestUntileSet(VideoState &s);  // port 1187: guest_untile_cs's
 // A new descriptor set for target_readback_cs's words buffer (unset).
 std::unique_ptr<plume::RenderDescriptorSet> CreateTargetReadbackSet(VideoState &s);
 // Right after the current list begins / before it ends: its GPU timestamps.

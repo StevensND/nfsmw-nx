@@ -197,6 +197,141 @@ process per shader.
    DKSH were byte-identical before and after (the scratchpad's uam_same.py). MAKO's FP16 form
    (`shaders/host/ui_upscale_mako_fp16_ps.deko3d.glsl`): 356 instructions to 292 (48 registers), eight TEXS.F16.
 
-PC-only test switches of the tool (environment; never read on the console): `UAM_SCHED` (the latencies), `UAM_SCHED_CHECK`,
+Patches 20 to 26 are fh1-nx's (KazekiKitten), taken 2026-12-26 as ports 1203 and 1204: the same bits, so DKSH caches made before
+stay valid. Each has an off bit in `UAM_BANJO_FLAGS2` (nv50_ir_set_banjo_flags2). Test of all: `tools/tests/uam_exact_forms_test.py`
+(small shaders of each form, near misses and random shaders on both compilers with `tools/nvir_equiv.py`, the final code's waits with
+`tools/uam_hazards.py`).
+
+20. **Loops that never come back** (bit 8; `mesa-imported/glsl/opt_redundant_jumps.cpp`, `opt_constant_propagation.cpp`): Mesa makes
+   a `switch` and a `do { } while (false)` a loop, so constants from before it did not go in and every `break` cost PBK / PCNT / BRK.
+   A loop whose every path leaves in its first pass is now its body: the code after an `if` that breaks moves into the arm that goes
+   on (at most 4 deep, for the hardware's branch stack; a `break` that would need code twice stays a loop, and so does one under a
+   float compare, which Mesa would invert: wrong for a NaN). The same instructions run in the same order for the same pixels.
+
+21. **Selects test a register themselves** (bit 16; `mesa-imported/codegen/nv50_ir_peephole.cpp`, `ExactForms`, as 22 to 26): ICMP
+   compares its third source with zero; an integer equality whose mask only selects read becomes the XOR of its sides (full rate; SET
+   is half rate), over the unshifted words when both were shifted right alike. fh1-nx's FCMP half, which its author left off, is not
+   here: that integer arms pass through FCMP unchanged was never seen on the console. Beside fh1-nx's: an operand read through an
+   address register is left alone.
+
+22. **One register for a constant and its negative** (bit 32): +-FLT_MAX around every division, +-0.5 and +-1: the second MOV32I goes
+   and its readers (ADD, MUL, MAD, MIN, MAX, SET of f32) take the first with the NEG modifier. Within a block only.
+
+23. **No upper clamp under a saturated product** (bit 64): `sat(x * min(max(r, k), FLT_MAX))`: with FMZ and an x that is no denormal
+   the product is 0, or past 1 on the same side with infinity as with FLT_MAX, so the FMNMX goes. The max stays (NaN).
+
+24. **Texture sizes** (bit 128): `int(float(textureSize))` is the TXQ's register (at most 16 bits: exact as a float; not a buffer's).
+   The level 0 stays a MOV: fh1-nx's first version read it from RZ and its console returned wrong sizes (a black world).
+   `tools/uam_hazards.py` rejects a TXQ from RZ.
+
+25. **`0 < -|x|` is false** (bit 256): for NaN too: 0 before the select passes, which then fold the selects.
+
+26. **Aligned addresses are not masked again** (bit 512): `((a << 2) + (b & ~3)) & ~3`: the last mask goes. Beside fh1-nx's: the inner
+   mask as either source.
+
+Port 1205 (fh1-nx's V48; bit 1024 turns it ON): `TryRescue` from 33 registers, where the other compile crosses a step (33-40 to 32,
+41-48 to 40) without more scratch memory and for at most a sixth more code. Same results; no gain was measured: off.
+
+Port 1206 (fh1-nx): `#define DK_MIN_GPRS N` in a shader's text raises the register count in its program header to N, nothing else
+(`tools/min_gprs_shaders.txt`).
+
+Port 1208 (Mesa's fault, 2026-12-26; bit 2048 = as Mesa; `mesa-imported/codegen/nv50_ir_emit_gm107.cpp`, calcDelayInto): the last
+instruction of a block before an EMPTY block waited its own latency, 6 clocks, also when it set a predicate, which needs 13, and the
+block after the empty one read it. The empty block's successors are asked now. Only stalls change. A shader that had it is right only
+after its DKSH is made again.
+
+Port 1209 (Mesa's fault, 2026-12-26; bit 4096 = as Mesa; `mesa-imported/glsl/loop_unroll.cpp`): a `do { } while (false)` without another
+break whose first instruction is an `if` was unrolled TWICE (the test for a limiting terminator compared NULL with that `if`): `x = x * a
++ b` under the `if` gave the result of two passes. Patch 20 takes such loops before they come there; the fault is gone without it too.
+A shader that had it is right only after its DKSH is made again: `tools/uam_ab_compare.py` with `--flags2-a 4096` counts them.
+
+Port 1759 (Mesa's fault, 2026-12-27; bit 8192 = as Mesa; `mesa-imported/codegen/nv50_ir_graph.cpp`, CFGIterator): with a `return` after a
+loop in `main()` the shader's last block was never emitted (a node whose forward edge is met before its last cross edge fits neither of the
+walk's rules): no EXIT, and the jumps to it went to the shader's start, so the GPU ran for ever and the console's picture stood still. What the walk
+left out is taken behind the rest now; a shader without the fault has the same bytes. A shader that had it is right only after its DKSH is
+made again. `tools/tests/uam_lost_end_test.py`; `tools/deko3d_host_shader.py` (lost_end) stops the build at a host shader that never ends.
+plume refuses such a program as it loads it (`plume_deko3d_program_end.h`), and the engine's DKSH cache has it compiled again.
+
+27. **nv50_ir's small blocks from per-thread pools** (mf2_nx, MasaGratoR, 2026-10-23; taken as port 1186;
+   `mesa-imported/codegen/nv50_ir_pool.{h,cpp}`, `nv50_ir.h`, `nv50_ir_graph.h`, `nv50_ir_util.h`, `uam_api.cpp`): a compile
+   makes about 100,000 small allocations of its own (each instruction's operand deques, use sets, definition lists, graph
+   edges): they come from 64 KB chunks of the compiling thread by a free list per 16 bytes of size, given back at the
+   compile's end. Only where the objects are changes: Katamari's 195 shaders give the same DKSH bytes
+   (`tools/tests/uam_pool_test.py`). `-DNV50_IR_NO_POOL`: operator new as before.
+
+28. **One chip** (port 1495, 2026-12-27; `nv50_ir_target.{h,cpp}`, `nv50_ir_target_nvc0.cpp`, `nv50_ir_emit_nvc0.cpp`): the chipset is
+   the constant 0x12b (GM20B), the only one `compiler_iface.cpp` asks for, and `TargetNVC0`'s own emitters and built-in code (Fermi,
+   Kepler) are not named: 109 KB that could never run, linked through a base class's vtable, and what the passes test for older
+   chips. Same DKSH bytes (`tools/tests/uam_pool_test.py OLD NEW`).
+
+29. **The PC tool's switches are not in the console's program** (port 1495; `nv50_ir_util.h` `uam_test_env`, `nv50_ir_emit_gm107.cpp`,
+   `nv50_ir_lowering_nvc0.cpp`, `nv50_ir_peephole.cpp`, `nv50_ir_target_nvc0.cpp`, `nv50_ir.cpp`, `compiler_iface.cpp`): the console has
+   no environment, so `getenv("UAM_...")` is a constant "not set" there (`__SWITCH__`) and the tests' code falls away. The PC tool
+   reads them as before.
+
+30. **No program resource list** (port 1495; `st_glsl_to_tgsi.cpp`): OpenGL's program interface queries read it; uam has none.
+
+31. **No advanced blending** (port 1495; `st_glsl_to_tgsi.cpp`): `layout(blend_support_*)` needs a texture of the colour target that
+   nobody binds: an error with a line in the log, where it was 7 KB of code for a wrong picture.
+
+32. **No dumps of the syntax tree and the IR on the console** (port 1495; `ast.h` `UAM_DUMP`, `glsl_parser_extras.cpp`, `ast_*.cpp`):
+   `dump_ast` / `dump_hir` are false in every call. The PC tool keeps the code.
+
+33. **The built-in types are constant data** (port 1495; `glsl_types.{h,cpp}`): 150 types were made at the program's start by 11 KB of
+   code with two or three blocks of the heap each, and taken apart at its end. `glsl_type` has no destructor now; types made later are freed where
+   Mesa's tables are (`glsl_type_free`).
+
+34. **The lexer asks one function about the words of a version** (port 1929; `glsl_lexer.ll`, `generated/glsl/glsl_lexer.cpp`): Mesa's
+   KEYWORD and TYPE macros wrote the same tests into 190 rules. `tools/tests/uam_words_test.py`.
+
+35. **A built-in function is made when a shader names it** (port 1940; `builtin_functions.{h,cpp}`, `ast_function.cpp`): Mesa made all
+   303 (2,387 signatures with their bodies, some 4.5 MB of small blocks, kept by the resident front end) at the first one named. Mesa's
+   lists stand as they were, but in a namespace where a type, an availability and a maker are numbers, so that they are 14 KB of
+   constant data in place of 64 KB of calls. What a shader finds and what an error lists are the same. All at once as before:
+   `-DUAM_ALL_BUILTINS_AT_ONCE`. `tools/tests/uam_builtins_test.py` compares every function with what Mesa's lists gave.
+
+36. **A pixel shader's alternative that can only repeat one it has is not made** (port 1941; `compiler_iface.cpp` ChooseBest,
+   `nv50_ir_peephole.cpp`, `nv50_ir_from_tgsi.cpp`, `nv50_ir.cpp`): the passes behind the flags 8, 32 and 512 call
+   `nv50_ir_banjo_acts(flag)` before every change they make. A run whose flags differ from an earlier run's only by flags that did
+   nothing in that one makes the same program, and the same program is never taken. The same DKSH. **A new use of one of the three
+   flags, or a new change in DomCSE or TexCluster, must call it too.** Second flags word 16384: every run is made, as before.
+
+37. **A pass over the GLSL that found nothing waits for a change** (port 1942; `glsl_parser_extras.cpp` do_common_optimization,
+   `ir_optimization.h` optimization_memory, `linker.cpp`, `st_glsl_to_tgsi.cpp`, `propagate_invariance.cpp`, `opt_dead_code_local.cpp`):
+   Mesa repeats its 27 passes until a round finds nothing; a pass is now left out while nothing has changed the program since it last
+   found nothing. Every pass's answer was compared with the program's text: only do_dead_code_local's is wrong (it is the last
+   block's alone, so it has never said yes for a shader here). **The rounds still end by that answer**: with the true one some shaders
+   would come out better and every DKSH cache would be another. **A new pass must tell the truth.** Second flags word 32768: as Mesa.
+
+38 to 43: `nv50_ir_peephole_lights.inl`, included by `nv50_ir_peephole.cpp`: passes for translated Xbox 360 shaders, from
+splatterhouse-nx (youlaX, 2026-12-26, its patches 22 to 31; 38 began in scconv-nx). Ports 2009 to 2011, vertex and pixel shaders, bits of
+the second flags word, keys `renut_deko3d_uam_*`. `tools/tests/uam_light_passes_test.py`; `UAM_LIGHT_STATS` (the PC tool) counts what
+they did. Every DKSH made before stays right and gains nothing until it is made again.
+
+38. **Values known to lie in a range** (bit 65536 leaves it out; `RangeFold`): the clamps, minima and tests round a value that cannot
+   pass them. It takes c3[0x53c] and c3[0x5ec] for FLT_MAX and -FLT_MAX, as `render/draw.cpp` sets them in every draw's shared
+   constants: **a vertex or pixel shader with other words there must not be compiled with it.** The peer's fold of
+   max(rsq(|x|), -FLT_MAX) is left out: a NaN gives -FLT_MAX there.
+
+39. **Both ways the same value** (bit 131072; `samePhis`): such a phi is that value, and what it hid is folded once more.
+
+40. **The mask of a bone's row goes on the weight** (bit 524288; `MaskToWeight`): (v & m) * w is v * (w & m) where zero wins a product, one AND
+   for the row's four words. Only a zero's sign can differ, for an index out of range.
+
+41. **Two words a load, and outputs that share registers** (bits 262144 and 1048576; `MemoryOpt::combineLd`, `nv50_ir_ra.cpp` condenseSrcs):
+   LDC reads two neighbouring words from an indirect address that is a multiple of 8; an export of the same words as one before it in
+   the block reads that one's registers, where each interpolator the game leaves alone had four zeros of its own.
+
+42. **The discard first** (bit 2097152 makes it; `KillFirst`): a pixel's discard and what it needs go to the top when 16 or more
+   instructions stand before it. Not made by default: 5 of 60 shaders then need a step of 8 registers more, and the GLSL's pass
+   earlykill has put most alpha tests first already.
+
+43. **Work that is multiplied by zero, behind a branch** (bit 4194304 makes it, 8388608 a pixel shader's fetches in it too; `ZeroSkip`,
+   `TestFirst`): a light out of reach. The fetches read level 0: right for a map with one level only. Not made by default: nobody has timed
+   it on the console. The peer's pass gave a block up when only another block read a region; here the region stands before the branch.
+
+PC-only test switches of the tool (environment; not in the console's program, patch 29): `UAM_SCHED` (the latencies), `UAM_SCHED_CHECK`,
 `UAM_DUAL_ISSUE` (pairs of instructions: 0.5 % on the console and wrong pixels in 7 of 24 shaders: keep it off) and
-`UAM_NO_CUBE_NORM` (a cube map coordinate not normalised: 77 million pixels differ: the hardware needs it).
+`UAM_NO_CUBE_NORM` (a cube map coordinate not normalised: 77 million pixels differ: the hardware needs it), `UAM_CHECK_REPEATS` (patch 36's
+check: each run that would be left out is made, and the compile fails if it is another program than the one it should repeat; patch 37's: each
+pass that would be left out is run, and an error line says so if it finds something).

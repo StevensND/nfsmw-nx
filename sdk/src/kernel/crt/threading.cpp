@@ -199,7 +199,8 @@ u32 CreateFiber_entry(u32 dwStackSize, u32 lpStartAddress, mapped_void lpParamet
   mem->LookupHeap(0x70000000)
       ->AllocRange(0x70000000, 0x7F000000, guest_stack_size, stack_alignment,
                    memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
-                   memory::kMemoryProtectRead | memory::kMemoryProtectWrite, false, &stack_address);
+                   memory::kMemoryProtectRead | memory::kMemoryProtectWrite, memory::StacksTopDown(),
+                   &stack_address);  // port 994
   if (!stack_address) {
     auto [kthread, pcr, ctx, _mem] = GetGuestThreadPtrs(thread);
     kthread->last_error = 8;  // ERROR_NOT_ENOUGH_MEMORY

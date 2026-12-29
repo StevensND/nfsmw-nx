@@ -4,10 +4,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <map>
 
 namespace plume {
+
+// Port 1269 (MPayne3-nx, maafeu, 2026-12-26): a new block's memory zeroed; of one the CPU fills (RenderBufferDesc::cpuFilled)
+// only the first and the last 64 KB, where a shader that reads a little outside its window finds zeros as before (the
+// first 64 KB hold nothing: upload_ring.cpp's kChunkGuard).
+constexpr size_t kCpuFilledZeroed = 64u << 10;
+inline void zeroNewBlock(void *storage, size_t size, bool cpuFilled) {
+    if (!cpuFilled || size <= 2 * kCpuFilledZeroed) {
+        memset(storage, 0, size);
+        return;
+    }
+    memset(storage, 0, kCpuFilledZeroed);
+    memset(static_cast<uint8_t *>(storage) + size - kCpuFilledZeroed, 0, kCpuFilledZeroed);
+}
 
 struct GpuRegionRanges {
     // [low, high): the region, at the heap's top; low is newlib's end (fake_heap_end) while the region is in use.

@@ -34,6 +34,8 @@ class DekoCompiler
 
 	void RetrieveAndPadCode();
 	void GenerateHeaders();
+	void RaiseGprs(const char* glsl);  // port 1206: "#define DK_MIN_GPRS N" in the text
+	static std::unique_ptr<DekoCompiler> ChooseBest(pipeline_stage stage, const char* glsl, int optLevel);
 	bool CompileGlslUnguarded(const char* glsl);
 	bool CompileTgsiOfUnguarded(const DekoCompiler& other);
 

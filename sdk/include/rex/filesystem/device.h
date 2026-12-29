@@ -15,8 +15,8 @@
 #include <string>
 
 #include <rex/filesystem/entry.h>
+#include <rex/filesystem/fs_lock.h>  // port 1013
 #include <rex/string/buffer.h>
-#include <rex/thread/mutex.h>
 
 namespace rex::filesystem {
 
@@ -45,7 +45,7 @@ class Device {
   virtual uint32_t bytes_per_sector() const = 0;
 
  protected:
-  rex::thread::global_critical_region global_critical_region_;
+  fs_critical_region fs_region_;  // port 1013: the file system's own lock
   std::string mount_path_;
 };
 

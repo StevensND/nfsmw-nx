@@ -3,12 +3,14 @@
  */
 #include "renut_engine/gpu/backend/memory_report.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>  // port 1447: std::exchange
 
 #include <fmt/format.h>
 
@@ -28,8 +30,10 @@ extern "C" size_t RexGmChunkCount(void);
 #endif
 
 #include <rex/cvar.h>
+#include <rex/sys_counters.h>  // port 1699: ReportIsWritten
 
 #include "renut_engine/gpu/backend/backend.h"
+#include "renut_engine/gpu/backend/heap_snapshot.h"  // port 1166
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/log.h"
@@ -60,10 +64,49 @@ REXCVAR_DEFINE_INT32(banjo_renut_heap_walk_every, 0, "Nuts&Bolts/Debug",
                      "every 5 minutes at the 30 s default, as before); the reports between print the heap's room only "
                      "(O(1)). 1: every report; 0 (the default): never.")
     .range(0, 1000);
+// Port 1166 (BAO-NX, FurryLilManChild, 2026-12-26): heap_snapshot.h.
+REXCVAR_DEFINE_INT32(renut_heap_snapshot_every, 0, "Renut/Debug",
+                     "Switch: every Nth memory report (renut_memory_report) counts each block of the heap by its size, small "
+                     "ones also by the C++ class, and logs the 24 biggest kinds and what grew most since the first count: "
+                     "what a leak is made of. (blur_small_alloc_mb's arena is one block; 0 there counts its objects too.) "
+                     "0 (default): never; off because every thread that allocates waits for the walk, perhaps 0.1 s")
+    .range(0, 1000);
+#if defined(__SWITCH__)
+extern "C" {
+extern void *__malloc_av_[];       // newlib's bins; [2] is the top chunk
+extern char *__malloc_sbrk_base;   // the first chunk
+void __malloc_lock(struct _reent *);
+void __malloc_unlock(struct _reent *);
+extern char _start;
+extern char __bss_start__;  // libnx's switch.ld: after the code, the constants (vtables) and the data
+}
+#endif
 
 namespace renut::gpu {
 
 namespace {
+
+#if defined(__SWITCH__)
+[[gnu::cold]] void HeapSnapshot() {
+  static heap_snapshot::Table table;
+  static uint32_t number = 0;
+  const auto begun = std::chrono::steady_clock::now();
+  __malloc_lock(_REENT);  // nothing in the walk allocates
+  const heap_snapshot::Totals t =
+      heap_snapshot::Walk(reinterpret_cast<uintptr_t>(__malloc_sbrk_base), reinterpret_cast<uintptr_t>(__malloc_av_[2]),
+                          reinterpret_cast<uintptr_t>(&_start), reinterpret_cast<uintptr_t>(&__bss_start__), table);
+  __malloc_unlock(_REENT);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count();
+  const auto mb = [](uint64_t bytes) { return double(bytes) / 1048576.0; };
+  ++number;
+  RGPU_INFO("Heap snapshot {}: {:.1f} MB in use in {} blocks, {:.1f} MB free in {} pieces (largest {:.1f} MB), {:.1f} MB of "
+            "sizes not counted, {:.1f} MB not walked; {:.1f} ms (renut_heap_snapshot_every)", number, mb(t.used),
+            t.used_blocks, mb(t.free_bytes), t.free_pieces, mb(t.largest_free), mb(t.not_counted), mb(t.not_walked), ms);
+  RGPU_INFO("Heap snapshot {} biggest: {}", number, heap_snapshot::Biggest(table, false));
+  if (number > 1)
+    RGPU_INFO("Heap snapshot {} grown since the first: {}", number, heap_snapshot::Biggest(table, true));
+}
+#endif
 
 // Private: memory only this process has (what Task Manager's "Memory" column
 // shows on Windows); resident: what of it, and of shared mappings, is in RAM.
@@ -109,15 +152,36 @@ double Mb(uint64_t bytes) {
 
 } // namespace
 
-void MaybeReportMemory() {
-  using Clock = std::chrono::steady_clock;
-  static Clock::time_point last = Clock::now();
+[[gnu::cold, gnu::noinline]] static void ReportMemoryNow();
+// When the next report is due (the first a whole interval after the first look), in the counter's ticks; made when it is. Port 1699: with no log
+// written (log_level "off", a player's) its time passes without it: it walked every texture, target, stream and pipeline under State().mutex
+// on the render thread, a frame's delay every 30 s for lines that nobody gets.
+static uint64_t ReportMemoryWhenDue(uint64_t now) {
+  static constinit bool started = false;
+  static constinit uint64_t last = 0;
   const double interval = REXCVAR_GET(renut_memory_report);
-  const Clock::time_point now = Clock::now();
-  if (interval <= 0.0 || std::chrono::duration<double>(now - last).count() < interval)
-    return;
-  last = now;
+  if (!std::exchange(started, true))
+    last = now;
+  if (interval <= 0.0)
+    return UINT64_MAX;
+  const uint64_t ticks = uint64_t(std::min(interval, 1e6) * double(rex::chrono::RawTicksOfMs(1000)));
+  if (now - last >= ticks) {
+    last = now;
+    if (rex::syscount::ReportIsWritten())
+      ReportMemoryNow();
+  }
+  return last + ticks;
+}
 
+REX_IN_PROGRAM constinit uint64_t g_heap_looks_due = 0;
+[[gnu::cold]] void LookAtHeap(uint64_t now) {
+  const uint64_t report = ReportMemoryWhenDue(now);
+  const uint64_t pipelines = ReleaseIdlePrebuiltPipelines(now);
+  const uint64_t buffers = ReleaseSpareBuffersWhenHeapShort(now);
+  g_heap_looks_due = std::min({report, pipelines, buffers, now + rex::chrono::RawTicksOfMs(1000)});
+}
+
+static void ReportMemoryNow() {
   // Outside State.mutex: the recording lock is never taken inside it.
   const CommandBufferMemory commands = CommandBufferMemoryUsage();
 
@@ -172,6 +236,12 @@ void MaybeReportMemory() {
                 "figures {}, banjo_renut_heap_walk_every)",
                 Mb(taken), Mb(heap), Mb(room), every > 0 ? fmt::format("every {} reports", every) : std::string("off"));
     }
+  }
+  {  // port 1166: the first at the second report, once the game has loaded
+    static uint32_t reports = 0;
+    const int every = REXCVAR_GET(renut_heap_snapshot_every);
+    if (every > 0 && reports++ % uint32_t(every) == (every > 1 ? 1u : 0u))
+      HeapSnapshot();
   }
 #if defined(PLUME_DEKO3D)
   // banjo-nx (2026-10-28, h10): the GPU region at the heap's top (banjo_deko3d_gpu_region); the heap's room above is

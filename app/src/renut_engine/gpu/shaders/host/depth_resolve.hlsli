@@ -42,9 +42,14 @@ struct PSOutput
 #endif
 };
 
+// Port 1062 (clos2-nx, 2026-12-26; render/edram_depth_word.h is its CPU twin): the half is added only below 2^23. From
+// there on a float holds whole numbers only, so the sum rounded to the even neighbour: a depth of 1 (the sky, a cleared
+// pixel) gave 2^24, whose word is 0 (the nearest depth), and every second word was one step too far. A later pass that
+// draws these words back as its depth (sasrt_renut_depth_restore) was cut off at the horizon.
 uint EncodeUnorm24(float depth)
 {
-    return uint(saturate(depth) * 16777215.0 + 0.5);
+    const float scaled = saturate(depth) * 16777215.0;
+    return scaled < 8388608.0 ? uint(scaled + 0.5) : uint(scaled);
 }
 
 // 20e4: a 4-bit exponent (bias 15) above a 20-bit mantissa, covering [0, 2).

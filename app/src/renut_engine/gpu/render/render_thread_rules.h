@@ -28,6 +28,44 @@ inline uint32_t ContainedOffsetOf(uintptr_t copy_src, uintptr_t copy_end, uint32
   return copy_offset + uint32_t(into);
 }
 
+// Port 1101 (gracemeria-nx, 2026-12-26; reworked): the same for a copy an earlier kick of the frame made: the upload rings keep
+// it until they are reset, and while the store cards show the asked bytes not written since it was made it still holds them.
+// The peer proved the copy's whole range, once an interval between two kicks. A game that appends to one big dynamic buffer
+// (a lock with NOOVERWRITE, the case the lookup is for) writes the next draw's vertices inside that range after the proof,
+// and that draw then read the old bytes. So here the range the draw asks for is proven, at every draw that asks (a written
+// page elsewhere in the copy does not matter either). The copy's own range is left to the fetch copies' own table.
+struct ContainedEntry {
+  uintptr_t src = 0, end = 0;    // the copy's guest bytes (the lead included)
+  const void *buffer = nullptr;  // the upload chunk it is in, and where
+  uint32_t offset = 0;
+  uint64_t generation = 0;       // the kick that copies it
+  uint64_t made = 0;             // the interval that kick starts (0: not known)
+  uint64_t resets = 0;           // the rings' resets when it was made
+  const uint8_t *host = nullptr;  // the copy (the cards' verify)
+};
+struct ContainedNow {
+  uint64_t generation = 0, serial = 0, resets = 0;
+  bool across_kicks = false;
+};
+// clean(src, size, since, host): whether no page of the range was written in interval 'since' or later. A copy whose bytes
+// were written is forgotten: this draw's own copy takes its place.
+template <class Clean>
+inline uint32_t ContainedLookup(ContainedEntry &e, uintptr_t src, uint32_t size, const void *buffer,
+                                const ContainedNow &now, uint32_t align_mask, Clean &&clean) {
+  if (!buffer || e.buffer != buffer)
+    return UINT32_MAX;
+  const bool queued = e.generation == now.generation;
+  if (!queued && (!now.across_kicks || e.resets != now.resets || !e.made || e.made > now.serial || src == e.src))
+    return UINT32_MAX;
+  const uint32_t offset = ContainedOffsetOf(e.src, e.end, e.offset, src, size, align_mask);
+  if (queued || offset == UINT32_MAX)
+    return offset;
+  if (clean(src, size, e.made - 1, e.host ? e.host + (src - e.src) : nullptr))
+    return offset;
+  e = {};
+  return UINT32_MAX;
+}
+
 // Port 571 (renut_push_constants_skip_compare): a dirty constant group the pushed buffer holds is pushed without the
 // compare while under 1 in 10 of the groups compared turn out the same (counted over 1,024 compares); 1 group in 32 is
 // still compared, to follow the rate. Pushing a group again is exact (the same bytes).

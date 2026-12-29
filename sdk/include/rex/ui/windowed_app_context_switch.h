@@ -32,6 +32,8 @@ class SwitchWindowedAppContext final : public WindowedAppContext {
   void NotifyUILoopOfPendingFunctions() override;
   void PlatformQuitFromUIThread() override;
 
+  bool SetTick(std::function<void()> tick, std::chrono::milliseconds period) override;  // port 1696
+
   int RunMainMessageLoop();
 
   // Any thread.

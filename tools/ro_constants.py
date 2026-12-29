@@ -38,6 +38,9 @@ import re
 import struct
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guest_image  # noqa: E402  (port 1043)
+
 FUNC = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
 LABEL = re.compile(r'^loc_[0-9A-Fa-f]+:')
 REGNAME = r'(?:ctx\.)?r\d+'
@@ -86,6 +89,18 @@ template <typename T>
 #endif
 #endif
 '''
+MARKER_TINY = '// Port 2000: float constants below the smallest normal number (tools/ro_constants.py)'
+MACROS_TINY = MARKER_TINY + '''
+#ifndef REX_RO_TINY32
+#if defined(__SWITCH__) && defined(REX_FPCR_ONE_MODE) && !defined(REX_RO_TINY_OFF)
+#define REX_RO_TINY32(v) (((v) & 0x80000000u) | 0x00800000u)
+#define REX_RO_TINY64(v) (((v) & 0x8000000000000000ull) | 0x0010000000000000ull)
+#else
+#define REX_RO_TINY32(v) (v)
+#define REX_RO_TINY64(v) (v)
+#endif
+#endif
+'''
 MARKER_V = '// rexglue ports: vector constants of the read-only data folded (tools/ro_constants.py)'
 MACROS_V = MARKER_V + '''
 #ifndef REX_RO_V128
@@ -108,22 +123,36 @@ MACROS_V = MARKER_V + '''
 '''
 
 
-def read_only_ranges(image, base=None):
-    """[(start, end)] of the image's read-only data sections, as guest addresses, and the image base.
+def tiny_constants():
+    """Port 2000's switch: RENUT_RO_TINY=0 in the environment writes the constants plain, as before."""
+    return os.environ.get('RENUT_RO_TINY', '1') != '0'
 
-    nfsmw-nx (2026-12-01): `base` is where the image is loaded (the generated pch's REX_IMAGE_BASE). The PE header's
-    own ImageBase is only the default: XDK 2.0.2135's linker left 0x400000 there (Need for Speed: Most Wanted), while
-    the XEX loads the image at 0x82000000; the later XDKs' images carry 0x82000000 in both."""
+
+def float_word(value, size, digits=None):
+    """The C++ text of a float (size 4) or double (8) constant with these bits.
+
+    Port 2000 (splatterhouse-nx, youlaX, 2026-12-24; reworked). A constant below the smallest normal number is a "greater than nothing"
+    threshold: Splatterhouse merges two bounding spheres with `distance squared - 0x006CE3EE >= 0`. The Xenon's scalar unit keeps
+    such numbers, but the Switch build runs all guest code in the flush mode (BLUR_FPCR_ONE_MODE), where it is read as 0: two spheres with
+    one centre passed the test, 0 * infinity gave a bound that is no number, and the whole room was not drawn. The smallest normal
+    number of the same sign keeps the test's answer (x = 0 is below it, x >= FLT_MIN is not): not the same bits, but what the 360 does.
+    Only in that build, by the macro: a build that switches modes (the PC's) has the image's own bits, and compares them with memory.
+    (splatterhouse-nx wrote the other number into the code for every build: its PC build then reported each as a mismatch.)"""
+    text = '0x%0*X%s' % (digits if digits else 1, value, 'ull' if size == 8 else 'u' if not digits else '')
+    exponent, mantissa = (0x7FF << 52, (1 << 52) - 1) if size == 8 else (0x7F800000, 0x007FFFFF)
+    if value & exponent or not value & mantissa or not tiny_constants():
+        return text
+    return 'REX_RO_TINY%d(0x%0*X%s)' % (8 * size, digits if digits else 1, value, 'ull' if size == 8 else 'u')
+
+
+def read_only_ranges(image, load_base=None):
+    """[(start, end)] of the image's read-only data sections, as guest addresses, and the image base (load_base when it is known: port
+    1043, a module's PE header keeps the linker's)."""
     pe = struct.unpack_from('<I', image, 0x3C)[0]
     if image[:2] != b'MZ' or image[pe:pe + 4] != b'PE\0\0':
         sys.exit('ERROR (post-codegen patch): ro_constants: the image dump is not a PE image')
     sections, opt_size = struct.unpack_from('<H', image, pe + 6)[0], struct.unpack_from('<H', image, pe + 20)[0]
-    if base is None:
-        base = struct.unpack_from('<I', image, pe + 24 + 28)[0]
-    # pgr3-nx (2026-11-30): XDK 2.0.2099's linker left the PE header's ImageBase at 0x00400000 (Project Gotham Racing 3,
-    # title update 5 too); the XEX loads every executable at 0x82000000. Only the RVAs are the PE header's to give.
-    if not 0x80000000 <= base < 0xA0000000:
-        base = 0x82000000
+    base = guest_image.image_base(image, load_base)
     table = pe + 24 + opt_size
     ranges = []
     for i in range(sections):
@@ -186,9 +215,9 @@ def main():
     image = open(a.image, 'rb').read()
     pch_path = os.path.join(a.gen, pchs[0])
     pch = open(pch_path, encoding='utf-8').read()
+    ranges, base = read_only_ranges(image, guest_image.pch_image_base(pch))
     m = re.search(r'#define REX_IMAGE_BASE (0x[0-9A-Fa-f]+)', pch)
     s = re.search(r'#define REX_IMAGE_SIZE (0x[0-9A-Fa-f]+)', pch)
-    ranges, base = read_only_ranges(image, int(m.group(1), 16) if m else None)
     if not m or not s or int(s.group(1), 16) != len(image) or not ranges:
         sys.exit('ERROR (post-codegen patch): ro_constants: %s is not the image this code was generated from' % a.image)
 
@@ -201,7 +230,7 @@ def main():
                 return address, int.from_bytes(image[address - base:address - base + size], 'big')
         return None
 
-    stats = dict(floats=0, doubles=0, ints=0, vectors=0, already=0, changed=0, records=0)
+    stats = dict(floats=0, doubles=0, ints=0, vectors=0, already=0, changed=0, records=0, tiny=0)
 
     def unfold(m):
         if not on_record(int(m.group(2), 16), SIZE[m.group(1)]):
@@ -270,16 +299,18 @@ def main():
             if m and m.group(2) in known and i + 1 < len(lines) and FLOAT_USE.search(lines[i + 1]):
                 c = constant(known[m.group(2)] + int(m.group(3)), 4)
                 if c:
-                    lines[i] = '\t%s.u32 = REX_RO_U32(0x%08X, 0x%08X);' % (m.group(1), c[0], c[1])
+                    lines[i] = '\t%s.u32 = REX_RO_U32(0x%08X, %s);' % (m.group(1), c[0], float_word(c[1], 4, 8))
                     stats['floats'] += 1
+                    stats['tiny'] += 'REX_RO_TINY' in lines[i]
                     dirty = True
                 continue
             m = DOUBLE.match(line)
             if m and m.group(2) in known:
                 c = constant(known[m.group(2)] + int(m.group(3)), 8)
                 if c:
-                    lines[i] = '\t%s.u64 = REX_RO_U64(0x%08X, 0x%016Xull);' % (m.group(1), c[0], c[1])
+                    lines[i] = '\t%s.u64 = REX_RO_U64(0x%08X, %s);' % (m.group(1), c[0], float_word(c[1], 8, 16))
                     stats['doubles'] += 1
+                    stats['tiny'] += 'REX_RO_TINY' in lines[i]
                     dirty = True
                 continue
             m = INT.match(line)
@@ -308,7 +339,7 @@ def main():
             if not a.check:
                 open(path, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines))
     anchor = '#define REX_MEMORY_SIZE'
-    if MARKER not in pch or MARKER_V not in pch:
+    if MARKER not in pch or MARKER_V not in pch or MARKER_TINY not in pch:
         if anchor not in pch:
             sys.exit('ERROR (post-codegen patch): ro_constants: no REX_MEMORY_SIZE in %s: the generated pch changed'
                      % pch_path)
@@ -318,12 +349,17 @@ def main():
             new = new.replace(anchor, MACROS + anchor, 1)
         if MARKER_V not in new:
             new = new.replace(anchor, MACROS_V + anchor, 1)
+        if MARKER_TINY not in new:
+            new = new.replace(anchor, MACROS_TINY + anchor, 1)
         if not a.check:
             open(pch_path, 'w', encoding='utf-8', newline='\n').write(new)
     print('ro_constants%s: %d float, %d double, %d integer and %d vector loads from read-only data folded (%s; %d '
           'already folded), %d files changed' %
           (' (check only)' if a.check else '', stats['floats'], stats['doubles'], stats['ints'], stats['vectors'],
            ', '.join('%08X-%08X' % r for r in ranges), stats['already'], stats['changed']))
+    if stats['tiny']:
+        print('ro_constants: %d of them floats below the smallest normal number: kept above nothing in the Switch build\'s flush mode '
+              '(port 2000)' % stats['tiny'])
     if a.xex:
         print('ro_constants: %d import records in %s; %d folded loads of one put back as loads' %
               (len(records), os.path.basename(a.xex), stats['records']))

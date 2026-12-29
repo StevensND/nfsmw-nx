@@ -136,8 +136,9 @@ class XSocket : public XObject {
   // Switch; see xsocket.cpp). Every call succeeds as it does on a machine with a network and no traffic; a datagram
   // sent to a port another offline socket of the process is bound to is delivered to it.
   bool offline() const { return offline_; }
-  // The Winsock error of the last failed call on an offline socket (the exports' WSAGetLastError).
-  uint32_t last_error() const { return last_error_; }
+  // The Winsock error of the last failed call on an offline socket (the exports' WSAGetLastError). Port 1034: on a host socket,
+  // the one of this thread's last failed call (0 with net_host_sockaddr_exact off: not known, as before).
+  uint32_t last_error() const;
 
  private:
   XSocket(KernelState* kernel_state, uint64_t native_handle);

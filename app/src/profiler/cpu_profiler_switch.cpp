@@ -5,6 +5,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <rex/cold_sort.h>  // port 1499
+#include <rex/table_at_need.h>  // port 1921
 #include <cstdarg>
 #include <atomic>
 #include <cstdio>
@@ -106,10 +108,17 @@ namespace
     SlowFrameRecord g_slowFrameRecords[SLOW_FRAME_RECORDS];
     std::atomic<uint32_t> g_slowFrameWrite{ 0 };
     uint32_t g_slowFrameRead = 0;
-    FrameSample g_frameSamples[FRAME_SAMPLES];
+    // Port 1921: the sampler's tables (1.4 MB) are made by Start, for the sampler only; the sampler's thread is all that uses them.
+    struct Tables
+    {
+        FrameSample frameSamples[FRAME_SAMPLES];
+        Bucket slow[SLOW_TABLE_SIZE];
+        StackBucket slowStacks[SLOW_TABLE_SIZE];
+        Bucket table[TABLE_SIZE];
+        WaitBucket wait[WAIT_TABLE_SIZE];
+    };
+    rex::TableAtNeed<Tables, 1> g_tables;
     uint64_t g_frameSamplesWritten = 0;
-    Bucket g_slowTable[SLOW_TABLE_SIZE];
-    StackBucket g_slowStacks[SLOW_TABLE_SIZE];
     uint32_t g_slowSamples = 0;
     uint32_t g_slowRunningSamples = 0;
     uint32_t g_slowFrames = 0;
@@ -118,9 +127,7 @@ namespace
     uint32_t g_slowDropped = 0;
     uint64_t g_usageWindowStart = 0;
 
-    Bucket g_table[TABLE_SIZE];
     uint32_t g_tableDropped = 0;
-    WaitBucket g_waitTable[WAIT_TABLE_SIZE];
     uint32_t g_waitDropped = 0;
     Thread g_samplerThread;
     bool g_samplerStarted = false;
@@ -196,7 +203,7 @@ namespace
         uint32_t index = (key * 2654435761u) & (TABLE_SIZE - 1);
         for (uint32_t probe = 0; probe < 64; probe++)
         {
-            Bucket& bucket = g_table[(index + probe) & (TABLE_SIZE - 1)];
+            Bucket& bucket = g_tables.Made()->table[(index + probe) & (TABLE_SIZE - 1)];
             if (bucket.key == key)
             {
                 bucket.count++;
@@ -221,7 +228,7 @@ namespace
 
         for (uint32_t probe = 0; probe < 32; probe++)
         {
-            WaitBucket& bucket = g_waitTable[(hash + probe) & (WAIT_TABLE_SIZE - 1)];
+            WaitBucket& bucket = g_tables.Made()->wait[(hash + probe) & (WAIT_TABLE_SIZE - 1)];
             if (bucket.count != 0 && bucket.slot == slot && memcmp(bucket.callers, callers, sizeof(callers)) == 0)
             {
                 bucket.count++;
@@ -279,7 +286,7 @@ namespace
             bool added = false;
             for (uint32_t probe = 0; probe < 64 && !added; probe++)
             {
-                Bucket& bucket = g_slowTable[(index + probe) & (SLOW_TABLE_SIZE - 1)];
+                Bucket& bucket = g_tables.Made()->slow[(index + probe) & (SLOW_TABLE_SIZE - 1)];
                 if (bucket.key == key || bucket.key == 0)
                 {
                     bucket.key = key;
@@ -299,7 +306,7 @@ namespace
             hash = (hash ^ value) * 2654435761u;
         for (uint32_t probe = 0; probe < 32; probe++)
         {
-            StackBucket& bucket = g_slowStacks[(hash + probe) & (SLOW_TABLE_SIZE - 1)];
+            StackBucket& bucket = g_tables.Made()->slowStacks[(hash + probe) & (SLOW_TABLE_SIZE - 1)];
             if (bucket.count != 0 && memcmp(bucket.chain, chain, sizeof(chain)) == 0)
             {
                 bucket.count++;
@@ -324,7 +331,7 @@ namespace
         if (g_frameSamplesWritten == 0)
             return;
 
-        const uint64_t newest = g_frameSamples[(g_frameSamplesWritten - 1) % FRAME_SAMPLES].tick;
+        const uint64_t newest = g_tables.Made()->frameSamples[(g_frameSamplesWritten - 1) % FRAME_SAMPLES].tick;
         const uint32_t written = g_slowFrameWrite.load(std::memory_order_acquire);
         if (written - g_slowFrameRead > SLOW_FRAME_RECORDS)
             g_slowFrameRead = written - SLOW_FRAME_RECORDS;
@@ -338,7 +345,7 @@ namespace
             const uint64_t available = std::min<uint64_t>(g_frameSamplesWritten, FRAME_SAMPLES);
             for (uint64_t i = g_frameSamplesWritten - available; i < g_frameSamplesWritten; i++)
             {
-                const FrameSample& sample = g_frameSamples[i % FRAME_SAMPLES];
+                const FrameSample& sample = g_tables.Made()->frameSamples[i % FRAME_SAMPLES];
                 if (sample.tick >= record.start && sample.tick < record.end)
                     AddSlowSample(sample);
             }
@@ -373,36 +380,45 @@ namespace
         std::vector<StackBucket> stacks;
     };
 
-    void FormatReport(std::string& report, uint64_t windowTicks, const std::vector<ReportThread>& threads,
+    // Port 1508: a call chain's line (nine callers of twelve characters at most: far from the end of any buffer).
+    void AppendStack(std::string& report, double percent, const uint32_t* callers, uint32_t count)
+    {
+        os::switch_cpu_profiler::Append(report, "      %5.1f%%  wait", percent);
+        for (uint32_t i = 0; i < count; i++)
+        {
+            if (callers[i] != 0)
+                os::switch_cpu_profiler::Append(report, " +0x%07x", callers[i]);
+        }
+        report += '\n';
+    }
+
+    [[gnu::cold]] void FormatReport(std::string& report, uint64_t windowTicks, const std::vector<ReportThread>& threads,
         std::vector<Bucket>& buckets, std::vector<WaitBucket>& waits, uint32_t dropped, uint32_t waitDropped,
         ReportSlowFrames& slow)
     {
         report.reserve(65536);
 
-        char line[256];
-        snprintf(line, sizeof(line), "[cpu profile] %.1f s, module base 0x%llx (code 0x%llx bytes), %u samples dropped; "
+        os::switch_cpu_profiler::Append(report, "[cpu profile] %.1f s, module base 0x%llx (code 0x%llx bytes), %u samples dropped; "
             "run tools/switch-cpu-profile.py on this log to name the addresses\n",
             double(windowTicks) / double(armGetSystemTickFreq()), (unsigned long long)g_moduleBase,
             (unsigned long long)g_moduleSize, dropped);
-        report += line;
 
-        std::sort(buckets.begin(), buckets.end(), [](const Bucket& a, const Bucket& b)
+        rex::ColdSort(buckets.begin(), buckets.end(), [](const Bucket& a, const Bucket& b)
             {
                 const uint32_t slotA = (a.key - 1) >> 26;
                 const uint32_t slotB = (b.key - 1) >> 26;
                 return slotA != slotB ? slotA < slotB : a.count > b.count;
             });
 
-        std::sort(waits.begin(), waits.end(), [](const WaitBucket& a, const WaitBucket& b)
+        rex::ColdSort(waits.begin(), waits.end(), [](const WaitBucket& a, const WaitBucket& b)
             {
                 return a.slot != b.slot ? a.slot < b.slot : a.count > b.count;
             });
 
         for (const ReportThread& thread : threads)
         {
-            snprintf(line, sizeof(line), "  thread %s: %u samples while running, %u while waiting\n",
+            os::switch_cpu_profiler::Append(report, "  thread %s: %u samples while running, %u while waiting\n",
                 thread.name, thread.samples, thread.idleSamples);
-            report += line;
 
             if (thread.samples >= REPORT_MIN_SAMPLES)
             {
@@ -412,18 +428,16 @@ namespace
                     if (((bucket.key - 1) >> 26) != thread.slot || shown++ == REPORT_LINES_PER_THREAD)
                         continue;
 
-                    snprintf(line, sizeof(line), "    %6.3f%%  +0x%07x x%u\n", 100.0 * bucket.count / thread.samples,
+                    os::switch_cpu_profiler::Append(report, "    %6.3f%%  +0x%07x x%u\n", 100.0 * bucket.count / thread.samples,
                         ((bucket.key - 1) & ((1u << 26) - 1)) << 4, bucket.count);
-                    report += line;
                 }
             }
 
             // Where its system calls (waits, sleeps, IPC) came from.
             if (thread.syscallSamples >= REPORT_MIN_SAMPLES / 5)
             {
-                snprintf(line, sizeof(line), "    system calls in %u samples; from (return address, then stack):\n",
+                os::switch_cpu_profiler::Append(report, "    system calls in %u samples; from (return address, then stack):\n",
                     thread.syscallSamples);
-                report += line;
 
                 uint32_t shown = 0;
                 for (const WaitBucket& wait : waits)
@@ -431,67 +445,48 @@ namespace
                     if (wait.slot != thread.slot || shown++ == REPORT_WAIT_LINES_PER_THREAD)
                         continue;
 
-                    int length = snprintf(line, sizeof(line), "      %5.1f%%  wait", 100.0 * wait.count / thread.syscallSamples);
-                    for (uint32_t caller : wait.callers)
-                    {
-                        if (caller != 0 && length > 0 && size_t(length) < sizeof(line) - 16)
-                            length += snprintf(line + length, sizeof(line) - length, " +0x%07x", caller);
-                    }
-                    report += line;
-                    report += '\n';
+                    AppendStack(report, 100.0 * wait.count / thread.syscallSamples, wait.callers, WAIT_CALLERS);
                 }
             }
         }
 
         if (waitDropped != 0)
         {
-            snprintf(line, sizeof(line), "  %u system call samples dropped (table full)\n", waitDropped);
-            report += line;
+            os::switch_cpu_profiler::Append(report, "  %u system call samples dropped (table full)\n", waitDropped);
         }
 
         const uint64_t threshold = g_slowThresholdTicks.load(std::memory_order_relaxed);
         if (threshold != 0)
         {
             const double tickMs = 1000.0 / double(armGetSystemTickFreq());
-            snprintf(line, sizeof(line), "  slow frames: %u of %u frames with at least %.0f ms of game-thread work (longest %.1f ms, "
+            os::switch_cpu_profiler::Append(report, "  slow frames: %u of %u frames with at least %.0f ms of game-thread work (longest %.1f ms, "
                 "%.0f ms in all); every sample of the game thread in them, running or waiting, and the callers on its stack:\n",
                 slow.slowFrames, slow.frames, double(threshold) * tickMs, double(slow.longestTicks) * tickMs,
                 double(slow.slowTicks) * tickMs);
-            report += line;
 
             if (slow.samples != 0)
             {
                 // In the format of a thread, so that tools/switch-cpu-profile.py names it (its "system calls" are every
                 // sample here: the call chains of all of them).
-                snprintf(line, sizeof(line), "  thread main in slow frames: %u samples while running, 0 while waiting\n", slow.samples);
-                report += line;
+                os::switch_cpu_profiler::Append(report, "  thread main in slow frames: %u samples while running, 0 while waiting\n", slow.samples);
 
-                std::sort(slow.lines.begin(), slow.lines.end(), [](const Bucket& a, const Bucket& b) { return a.count > b.count; });
+                rex::ColdSort(slow.lines.begin(), slow.lines.end(), [](const Bucket& a, const Bucket& b) { return a.count > b.count; });
                 uint32_t shown = 0;
                 for (const Bucket& bucket : slow.lines)
                 {
                     if (shown++ == REPORT_SLOW_LINES)
                         break;
-                    snprintf(line, sizeof(line), "    %6.3f%%  +0x%07x\n", 100.0 * bucket.count / slow.samples, (bucket.key - 1) << 4);
-                    report += line;
+                    os::switch_cpu_profiler::Append(report, "    %6.3f%%  +0x%07x\n", 100.0 * bucket.count / slow.samples, (bucket.key - 1) << 4);
                 }
 
-                snprintf(line, sizeof(line), "    system calls in %u samples; from (return address, then stack):\n", slow.samples);
-                report += line;
-                std::sort(slow.stacks.begin(), slow.stacks.end(), [](const StackBucket& a, const StackBucket& b) { return a.count > b.count; });
+                os::switch_cpu_profiler::Append(report, "    system calls in %u samples; from (return address, then stack):\n", slow.samples);
+                rex::ColdSort(slow.stacks.begin(), slow.stacks.end(), [](const StackBucket& a, const StackBucket& b) { return a.count > b.count; });
                 shown = 0;
                 for (const StackBucket& bucket : slow.stacks)
                 {
                     if (shown++ == REPORT_SLOW_STACKS)
                         break;
-                    int length = snprintf(line, sizeof(line), "      %5.1f%%  wait", 100.0 * bucket.count / slow.samples);
-                    for (uint32_t caller : bucket.chain)
-                    {
-                        if (caller != 0 && length > 0 && size_t(length) < sizeof(line) - 16)
-                            length += snprintf(line + length, sizeof(line) - length, " +0x%07x", caller);
-                    }
-                    report += line;
-                    report += '\n';
+                    AppendStack(report, 100.0 * bucket.count / slow.samples, bucket.chain, WAIT_CALLERS + 1);
                 }
             }
         }
@@ -557,7 +552,7 @@ namespace
                 {
                     if (frameThread)
                     {
-                        FrameSample& sample = g_frameSamples[g_frameSamplesWritten++ % FRAME_SAMPLES];
+                        FrameSample& sample = g_tables.Made()->frameSamples[g_frameSamplesWritten++ % FRAME_SAMPLES];
                         sample.tick = armGetSystemTick();
                         sample.pc = InModule(context.pc.x) ? uint32_t(context.pc.x - g_moduleBase) : 0;
                         memcpy(sample.chain, callers, sizeof(callers));
@@ -607,12 +602,12 @@ namespace
                     thread.syscallSamples = 0;
                 }
 
-                for (Bucket& bucket : g_table)
+                for (Bucket& bucket : g_tables.Made()->table)
                 {
                     if (bucket.key != 0)
                         reportBuckets.push_back(bucket);
                 }
-                for (WaitBucket& wait : g_waitTable)
+                for (WaitBucket& wait : g_tables.Made()->wait)
                 {
                     if (wait.count != 0)
                         reportWaits.push_back(wait);
@@ -620,19 +615,19 @@ namespace
 
                 const uint32_t dropped = g_tableDropped;
                 const uint32_t waitDropped = g_waitDropped;
-                memset(g_table, 0, sizeof(g_table));
-                memset(g_waitTable, 0, sizeof(g_waitTable));
+                memset(g_tables.Made()->table, 0, sizeof(Tables::table));
+                memset(g_tables.Made()->wait, 0, sizeof(Tables::wait));
                 g_tableDropped = 0;
                 g_waitDropped = 0;
 
                 reportSlow.lines.clear();
                 reportSlow.stacks.clear();
-                for (const Bucket& bucket : g_slowTable)
+                for (const Bucket& bucket : g_tables.Made()->slow)
                 {
                     if (bucket.key != 0)
                         reportSlow.lines.push_back(bucket);
                 }
-                for (const StackBucket& bucket : g_slowStacks)
+                for (const StackBucket& bucket : g_tables.Made()->slowStacks)
                 {
                     if (bucket.count != 0)
                         reportSlow.stacks.push_back(bucket);
@@ -643,8 +638,8 @@ namespace
                 reportSlow.longestTicks = g_slowLongestTicks;
                 reportSlow.samples = g_slowSamples;
                 reportSlow.running = g_slowRunningSamples;
-                memset(g_slowTable, 0, sizeof(g_slowTable));
-                memset(g_slowStacks, 0, sizeof(g_slowStacks));
+                memset(g_tables.Made()->slow, 0, sizeof(Tables::slow));
+                memset(g_tables.Made()->slowStacks, 0, sizeof(Tables::slowStacks));
                 g_slowFrames = 0;
                 g_slowFrameTicks = 0;
                 g_slowLongestTicks = 0;
@@ -748,6 +743,12 @@ void os::switch_cpu_profiler::Start(bool sampler)
 
     if (!sampler || g_samplerStarted)
         return;
+    if (!g_tables.Get()) // port 1921
+    {
+        os::switch_cpu_profiler::WriteLogF("CPU profiler: no memory for its tables (%llu KB): no sampling\n",
+            (unsigned long long)(sizeof(Tables) >> 10));
+        return;
+    }
 
     // Above every thread it samples (the audio pump is 0x20), so a sample is never late behind them.
     if (R_SUCCEEDED(threadCreate(&g_samplerThread, SamplerThread, nullptr, nullptr, 0x10000, 0x1E, -2)))
@@ -827,7 +828,6 @@ void os::switch_cpu_profiler::AppendThreadCpuUsage(std::string& out)
         return;
     }
 
-    char entry[96];
     for (ThreadSlot& thread : g_slots)
     {
         if (!thread.active)
@@ -859,8 +859,7 @@ void os::switch_cpu_profiler::AppendThreadCpuUsage(std::string& out)
         if (percent < 0.5)
             continue;
 
-        snprintf(entry, sizeof(entry), "%s%s %.1f%%", out.empty() || out.back() == ' ' ? "" : ", ", thread.name, percent);
-        out += entry;
+        Append(out, "%s%s %.1f%%", out.empty() || out.back() == ' ' ? "" : ", ", thread.name, percent);
         if (percent >= 5.0 && std::abs(coreSum - percent) <= std::max(2.0, percent * 0.1))
         {
             int length = 0;
@@ -980,6 +979,16 @@ void os::switch_cpu_profiler::WriteLog(const char* text, size_t size)
         fflush(file);
     }
     mutexUnlock(&mutex);
+}
+
+void os::switch_cpu_profiler::Append(std::string& out, const char* format, ...)
+{
+    char piece[384];
+    va_list args;
+    va_start(args, format);
+    if (vsnprintf(piece, sizeof(piece), format, args) > 0)
+        out += piece;
+    va_end(args);
 }
 
 void os::switch_cpu_profiler::WriteLogF(const char* format, ...)

@@ -24,6 +24,8 @@
 #include <rex/string.h>
 
 namespace rex::filesystem {
+
+REX_IN_PROGRAM constinit std::atomic<bool> g_any_xmo_sound{false};  // base port 259: AnyXmoSound
 namespace {
 
 constexpr char kMagic[8] = {'R', 'X', 'X', 'M', 'A', 'O', 'P', '1'};
@@ -260,11 +262,10 @@ std::mutex g_mutex;
 std::map<uint32_t, Registered> g_sounds;
 std::list<uint32_t> g_loaded;  // read sounds, the most recently used first
 size_t g_loaded_bytes = 0;
-std::atomic<bool> g_any_sound{false};  // base port 259: AnyXmoSound
 
 void Register(const std::filesystem::path& path, const Header& h) {
   std::lock_guard lock(g_mutex);
-  g_any_sound.store(true, std::memory_order_relaxed);
+  g_any_xmo_sound.store(true, std::memory_order_relaxed);
   auto [it, inserted] = g_sounds.try_emplace(h.id);
   if (!inserted && it->second.path != path) {
     REXFS_WARN("[xmo] sound id {:08X} is in both {} and {}: the second is used", h.id,
@@ -278,7 +279,7 @@ void Register(const std::filesystem::path& path, const Header& h) {
 
 void RegisterPack(const std::filesystem::path& path, const std::vector<PackSound>& sounds) {
   std::lock_guard lock(g_mutex);
-  if (!sounds.empty()) g_any_sound.store(true, std::memory_order_relaxed);
+  if (!sounds.empty()) g_any_xmo_sound.store(true, std::memory_order_relaxed);
   for (const PackSound& s : sounds) {
     auto [it, inserted] = g_sounds.try_emplace(s.id);
     if (!inserted && it->second.path != path) {
@@ -626,7 +627,9 @@ std::unique_ptr<FileHandle> OpenXmop(std::unique_ptr<FileHandle> packed) {
   return std::make_unique<XmopHandle>(std::move(packed), h, std::move(segments), std::move(sounds));
 }
 
-bool AnyXmoSound() { return g_any_sound.load(std::memory_order_relaxed); }
+#if !defined(__SWITCH__)
+bool AnyXmoSound() { return g_any_xmo_sound.load(std::memory_order_relaxed); }
+#endif
 
 bool XmoSoundKnown(uint32_t id) {
   std::lock_guard lock(g_mutex);

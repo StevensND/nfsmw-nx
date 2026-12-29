@@ -55,7 +55,7 @@ bool DiscImageDevice::Initialize() {
 }
 
 void DiscImageDevice::Dump(string::StringBuffer* string_buffer) {
-  auto global_lock = global_critical_region_.Acquire();
+  auto fs_lock = fs_region_.Acquire();
   string_buffer->AppendFormat(
       "{}: {} files, {} bytes (game_offset={:#x}, root_sector={}, root_size={}, host_size={})\n",
       mount_path(), file_count_, total_file_size_, disc_info_.game_offset, disc_info_.root_sector,

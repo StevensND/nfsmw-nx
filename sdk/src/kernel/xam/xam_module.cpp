@@ -13,6 +13,7 @@
 
 #include <rex/kernel/xam/module.h>
 #include <rex/kernel/xam/private.h>
+#include "../export_rows.h"  // port 1470
 #include <rex/math.h>
 #include <rex/hook.h>
 #include <rex/system/kernel_state.h>
@@ -48,22 +49,23 @@ rex::runtime::Export* RegisterExport_xam(rex::runtime::Export* export_entry) {
   return export_entry;
 }
 
+// Port 1470: export_table.inc as constants (export_rows.h).
+namespace {
+constexpr rex::kernel::ExportRow kXamRows[] = {
+#define XE_EXPORT(module, ordinal, name, type) {ordinal, rex::runtime::Export::Type::type, #name}
+#include "export_table.inc"
+#undef XE_EXPORT
+};
+constexpr auto kXamExports = rex::kernel::PackExports<kXamRows>();
+}  // namespace
+
 void XamModule::RegisterExportTable(rex::runtime::ExportResolver* export_resolver) {
   assert_not_null(export_resolver);
 
-// Build the export table used for resolution.
-#include "../export_table_pre.inc"
-  static rex::runtime::Export xam_export_table[] = {
-#include "export_table.inc"
-  };
-#include "../export_table_post.inc"
-  for (size_t i = 0; i < rex::countof(xam_export_table); ++i) {
-    auto& export_entry = xam_export_table[i];
-    assert_true(export_entry.ordinal < xam_exports.size());
-    if (!xam_exports[export_entry.ordinal]) {
-      xam_exports[export_entry.ordinal] = &export_entry;
-    }
-  }
+  // Build the export table used for resolution, once.
+  static bool built = false;
+  if (!built) rex::kernel::AddExports(kXamExports, xam_exports);
+  built = true;
   export_resolver->RegisterTable("xam.xex", &xam_exports);
 }
 

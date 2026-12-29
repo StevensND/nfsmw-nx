@@ -91,7 +91,7 @@ class HostPathFile : public File {
                      size_t* out_bytes_written) override;
   X_STATUS SetLength(size_t length) override;
   X_STATUS Flush() override;
-  X_STATUS Rename(const std::filesystem::path& file_path) override;
+  X_STATUS Rename(const std::filesystem::path& file_path, bool replace_existing) override;
 
  private:
   /*
@@ -131,6 +131,7 @@ class HostPathFile : public File {
    */
   bool FillWindow(size_t byte_offset, size_t request, std::span<uint8_t> buffer,
                        size_t* out_bytes_read, X_STATUS* out_status);
+  void DropWindow();  // port 1478: the window off for this file, its memory given back
 
   // Direct read split into chunks. See the comment on masseffect_io_chunk_mb in the .cpp.
   X_STATUS DirectRead(std::span<uint8_t> buffer, size_t byte_offset, size_t* out_bytes_read);

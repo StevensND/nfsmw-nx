@@ -21,6 +21,9 @@ struct Vertex
     float4 binormal : BINORMAL0;
     float4 fog : FOG0;  // kameo-nx (2026-11-04, from vivapinata-nx 952a38c2): XenosRecomp's FOG0 moved the coordinate and size up one
     float4 position2 : POSITION2;  // renut-ultimate (halo3-nx's POSITION2 interpolator, after FOG0): up one more
+#if RENUT_INTERPOLATOR_POSITION1  // port 1108: XenosRecomp's POSITION1, after POSITION2
+    float4 position1 : POSITION1;
+#endif
 #if RENUT_INTERPOLATOR_TANGENT1  // port 576 (pgr4-nx): XenosRecomp's TANGENT1 interpolator, after POSITION2: up one more
     float4 tangent1 : TANGENT1;
 #endif
@@ -36,7 +39,34 @@ struct Vertex
 // ilomilo-nx (2026-11-25, ilomilo_renut_gs_no_clip): point_sprite_noclip_gs.hlsl defines RENUT_GS_NO_CLIP and includes
 // this file: the same sprites with no clip distance written, for the draws whose vertex shader writes none (see
 // rectangle_list_gs.hlsl). The fields are Vertex's, in its order, without clipDistance.
-#if defined(RENUT_GS_NO_CLIP)
+//
+// Port 1148 (gracemeria-nx, 2026-12-26; renut_point_lean_gs): point_sprite_lean{,_noclip}_gs.hlsl define RENUT_GS_LEAN: the same
+// sprites with only the position, the fog and the point coordinate written, at the locations the pixel shader has them, for the
+// draws whose pixel shader reads no other interpolator (render/pipeline.cpp). The usual one writes 25 more registers a
+// corner, which the GPU stores and carries to the rasteriser for nobody. deko3d alone picks them (it knows what a shader reads).
+#if defined(RENUT_GS_LEAN)
+struct OutVertex
+{
+    float4 position : SV_Position;
+    [[vk::location(RENUT_LOCATION_FOG0)]] float4 fog : FOG0;
+    [[vk::location(RENUT_LOCATION_POINTCOORD)]] float2 pointCoord : POINTCOORD;
+#if !defined(RENUT_GS_NO_CLIP)
+    float clipDistance : SV_ClipDistance0;
+#endif
+};
+
+OutVertex Out(Vertex v)
+{
+    OutVertex o;
+    o.position = v.position;
+    o.fog = v.fog;
+    o.pointCoord = v.pointCoord;
+#if !defined(RENUT_GS_NO_CLIP)
+    o.clipDistance = v.clipDistance;
+#endif
+    return o;
+}
+#elif defined(RENUT_GS_NO_CLIP)
 struct OutVertex
 {
     float4 position : SV_Position;
@@ -47,6 +77,9 @@ struct OutVertex
     float4 binormal : BINORMAL0;
     float4 fog : FOG0;
     float4 position2 : POSITION2;
+#if RENUT_INTERPOLATOR_POSITION1  // port 1108: XenosRecomp's POSITION1, after POSITION2
+    float4 position1 : POSITION1;
+#endif
 #if RENUT_INTERPOLATOR_TANGENT1  // port 576
     float4 tangent1 : TANGENT1;
 #endif
@@ -68,6 +101,9 @@ OutVertex Out(Vertex v)
     o.binormal = v.binormal;
     o.fog = v.fog;
     o.position2 = v.position2;
+#if RENUT_INTERPOLATOR_POSITION1  // port 1108: XenosRecomp's POSITION1, after POSITION2
+    o.position1 = v.position1;
+#endif
 #if RENUT_INTERPOLATOR_TANGENT1  // port 576
     o.tangent1 = v.tangent1;
 #endif

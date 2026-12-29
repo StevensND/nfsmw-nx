@@ -1,0 +1,18 @@
+// Port 1866 (TAA, 2026-12-28): the constants of its passes (render/taa.cpp TaaConstants); the vertex shaders read them too.
+layout(std140, binding = 5) uniform TaaConstants
+{
+    vec4 lr;    // the part of the history's texture this frame's picture has; 1 / the picture's size
+    vec4 jit;   // this frame's jitter in uv (how far the picture is shifted); what a scene laid over another has its depth cleared to (OVER); -
+    vec4 cam0;  // the camera's motion: (u, v, depth, 1) of now to where it was the frame before (u, v and w, times w).
+    vec4 cam1;  // No history: (0, 0, 0, -9) twice and (0, 0, 0, 1)
+    vec4 cam2;
+    vec4 dz;    // what the depth adds to it: cam0.z + jit.x * cam2.z, cam1.z + jit.y * cam2.z, cam2.z (no history: 0); the box's half width: deviations * sqrt(0.1)
+    vec4 fil;   // the new colour out of the five samples: (left + right + above + below) / 4 - 0.2, (left - right) / 2, (above - below) / 2 of
+                // their shares; this frame's rounding, (0 to 1 - 0.5) / 1023
+    vec4 keep;  // half the picture's width in pixels; the most the history keeps where nothing moves, how much less where it moves 2 pixels (no
+                // history: 0, 0); how much narrower the box is there
+    vec4 his;   // PART: the part of the history's texture the frame before drew, and the middle of that part's last pixel
+    vec4 part;  // PART: 1 / the size of the part of the picture this camera has (1, or a split screen's: port 1867); its middle, times that
+    uvec4 til;  // OVER (port 1971): the first tile of 16 x 16 pixels, across and down, that the scene's part of the picture touches; how many the buffer
+                // has across (a multiple of 8), and down in the high half; this pass's number
+};

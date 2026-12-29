@@ -239,6 +239,11 @@ class KernelState {
   void UnregisterUserModule(UserModule* module);
   bool IsKernelModule(const std::string_view name);
   object_ref<XModule> GetModule(const std::string_view name, bool user_only = false);
+  // Port 1013: GetModule's two halves. The path a module name stands for (may look at the card: never call it with the
+  // global critical region held), and the loaded module of that name and path (no file access).
+  std::string ResolveModulePath(const std::string_view name);
+  object_ref<XModule> FindLoadedModule(const std::string_view name, const std::string_view path,
+                                       bool user_only = false);
 
   object_ref<XThread> LaunchModule(object_ref<UserModule> module);
   object_ref<XThread> PrepareModuleLaunch(object_ref<UserModule> module);

@@ -18,6 +18,8 @@
 #include <fmt/format.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/filesystem/device_path_rule.h>  // port 2072
+#include <rex/latched_switch.h>  // port 1178
 #include <rex/image_info.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -32,13 +34,13 @@
 #include <rex/system/module_name_rule.h>  // port 547 (tested)
 #include <rex/system/achievement_names_rule.h>  // port 553 (tested)
 #include <fstream>  // port 553: names.toml
-#include <sstream>
 #include <rex/system/function_dispatcher.h>
 #include <chrono>
 #include <thread>
 
 #include <rex/system/flags.h>
 #include <rex/system/guest_path.h>
+#include <rex/system/item_wait.h>  // port 2001 (tested)
 #include <rex/system/user_module.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xmodule.h>
@@ -146,7 +148,7 @@ KernelState::KernelState(Runtime* emulator)
 
   auto user_data_root = emulator_->user_data_root();
   if (!user_data_root.empty()) {
-    user_data_root = std::filesystem::absolute(user_data_root);
+    user_data_root = rex::filesystem::WholePath(user_data_root);  // port 2072
   }
   content_manager_ = std::make_unique<xam::ContentManager>(this, user_data_root);
 
@@ -241,7 +243,10 @@ KernelState::~KernelState() {
 
   // Stop the dispatch thread before touching the object table
   if (dispatch_thread_running_) {
-    dispatch_thread_running_ = false;
+    {  // port 2001: under the wait's lock, or the thread may look at it just before and wait past the notify, for ever
+      auto global_lock = global_critical_region_.Acquire();
+      dispatch_thread_running_ = false;
+    }
     dispatch_cond_.notify_all();
     dispatch_thread_->Wait(0, 0, 0, nullptr);
   }
@@ -357,6 +362,11 @@ std::vector<AchievementInfo> KernelState::loaded_achievements() const {
 }
 
 namespace {
+// One text of the title's XDBF (port 1468, idea 6669).
+[[gnu::noinline]] void ReadTitleText(const util::XdbfGameData& db, XLanguage language, uint16_t id, std::string& out) {
+  out = db.GetStringTableEntry(language, id);
+}
+
 // Port 553: names.toml from the title's XDBF (achievements_names_file). Nothing is written when the XDBF has no
 // achievements, when the text equals the file's, or when the folder cannot be made; a write goes through a .tmp file.
 void WriteAchievementNames(const util::XdbfGameData& db, uint32_t title_id, const std::filesystem::path& path) {
@@ -375,7 +385,7 @@ void WriteAchievementNames(const util::XdbfGameData& db, uint32_t title_id, cons
   std::vector<AchievementNameEntry> entries;
   entries.reserve(raw.size());
   for (const auto& a : raw) {
-    AchievementNameEntry e;
+    AchievementNameEntry& e = entries.emplace_back();
     e.id = uint16_t(a.id);
     e.gamerscore = uint16_t(a.gamerscore);
     e.flags = uint32_t(a.flags);
@@ -384,44 +394,23 @@ void WriteAchievementNames(const util::XdbfGameData& db, uint32_t title_id, cons
         continue;
       }
       e.text[l].present = true;
-      e.text[l].label = db.GetStringTableEntry(kLanguages[l], uint16_t(a.label_id));
-      e.text[l].description = db.GetStringTableEntry(kLanguages[l], uint16_t(a.description_id));
-      e.text[l].locked = db.GetStringTableEntry(kLanguages[l], uint16_t(a.unachieved_id));
+      ReadTitleText(db, kLanguages[l], a.label_id, e.text[l].label);
+      ReadTitleText(db, kLanguages[l], a.description_id, e.text[l].description);
+      ReadTitleText(db, kLanguages[l], a.unachieved_id, e.text[l].locked);
     }
-    entries.push_back(std::move(e));
   }
   const std::string text = AchievementNamesToml(title_id, entries);
-  std::error_code ec;
-  {
-    std::ifstream in(path, std::ios::binary);
-    if (in) {
-      std::ostringstream old;
-      old << in.rdbuf();
-      if (old.str() == text) {
-        return;  // unchanged: no write
-      }
+  // Port 1468 (idea 6669): one letter more than the text has is asked for, into one buffer; the file is written by the
+  // function that writes the unlock file.
+  if (std::ifstream in(path, std::ios::binary); in) {
+    std::string old(text.size() + 1, 0);
+    in.read(old.data(), std::streamsize(old.size()));
+    old.resize(size_t(in.gcount()));
+    if (old == text) {
+      return;  // unchanged: no write
     }
   }
-  std::filesystem::create_directories(path.parent_path(), ec);
-  if (ec) {
-    REXSYS_WARN("[achievements] names.toml: cannot create {}: {}", path.parent_path().string(), ec.message());
-    return;
-  }
-  std::filesystem::path tmp = path;
-  tmp += ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    out << text;
-    if (!out.good()) {
-      REXSYS_WARN("[achievements] names.toml: cannot write {}", tmp.string());
-      return;
-    }
-  }
-  std::filesystem::remove(path, ec);
-  ec.clear();
-  std::filesystem::rename(tmp, path, ec);
-  if (ec) {
-    REXSYS_WARN("[achievements] names.toml: rename failed: {}", ec.message());
+  if (!WriteTextFileByTmp(path, text, "[achievements] names.toml")) {
     return;
   }
   REXSYS_INFO("[achievements] {} achievements in {} of the five languages written to {}", entries.size(), languages,
@@ -437,15 +426,14 @@ void KernelState::LoadAchievementsData() {
     const XLanguage language =
         db.GetExistingLanguage(static_cast<XLanguage>(rex::system::EffectiveLanguage()));
     for (const auto& entry : db.GetAchievements()) {
-      AchievementInfo info;
+      AchievementInfo& info = achievements.emplace_back();
       info.id = entry.id;
-      info.label = db.GetStringTableEntry(language, entry.label_id);
-      info.description = db.GetStringTableEntry(language, entry.description_id);
-      info.unachieved_description = db.GetStringTableEntry(language, entry.unachieved_id);
+      ReadTitleText(db, language, entry.label_id, info.label);
+      ReadTitleText(db, language, entry.description_id, info.description);
+      ReadTitleText(db, language, entry.unachieved_id, info.unachieved_description);
       info.image_id = entry.image_id;
       info.gamerscore = entry.gamerscore;
       info.flags = entry.flags;
-      achievements.push_back(std::move(info));
     }
   }
 
@@ -457,12 +445,12 @@ void KernelState::LoadAchievementsData() {
   // Set up the unlock save path and restore persisted state.
   const auto user_root = emulator_->user_data_root();
   if (!user_root.empty()) {
-    achievement_manager_.SetUnlockSavePath(user_root / "achievements" /
-                                           fmt::format("{:08X}.toml", title_id()));
+    const std::filesystem::path folder = user_root / "achievements";
+    achievement_manager_.SetUnlockSavePath(folder / fmt::format("{:08X}.toml", title_id()));
     achievement_manager_.LoadUnlockState();
     // Port 553: names.toml beside the unlock file (achievements_names_file).
     if (db.is_valid() && REXCVAR_GET(achievements_names_file)) {
-      WriteAchievementNames(db, title_id(), user_root / "achievements" / "names.toml");
+      WriteAchievementNames(db, title_id(), folder / "names.toml");
     }
   }
 }
@@ -660,6 +648,20 @@ object_ref<KernelModule> KernelState::GetKernelModule(const std::string_view nam
 }
 
 object_ref<XModule> KernelState::GetModule(const std::string_view name, bool user_only) {
+  return FindLoadedModule(name, ResolveModulePath(name), user_only);
+}
+
+std::string KernelState::ResolveModulePath(const std::string_view name) {
+  // The names FindLoadedModule answers without a path.
+  if (name.empty() || rex::string::utf8_equal_case(name, "kernel32.dll") || IsKernelModule(name)) {
+    return std::string(name);
+  }
+  auto entry = file_system_->ResolvePath(name);
+  return entry ? entry->absolute_path() : std::string(name);
+}
+
+object_ref<XModule> KernelState::FindLoadedModule(const std::string_view name, const std::string_view path,
+                                                  bool user_only) {
   if (name.empty()) {
     // NULL name = self.
     // TODO(benvanik): lookup module from caller address.
@@ -679,14 +681,7 @@ object_ref<XModule> KernelState::GetModule(const std::string_view name, bool use
     }
   }
 
-  // Resolve path WITHOUT lock
-  auto path(name);
-  auto entry = file_system_->ResolvePath(name);
-  if (entry) {
-    path = entry->absolute_path();
-  }
-
-  // Search user modules under lock
+  // Search user modules under lock (the path resolved WITHOUT it: ResolveModulePath)
   {
     auto global_lock = global_critical_region_.Acquire();
     for (auto user_module : user_modules_) {
@@ -714,7 +709,8 @@ object_ref<XThread> KernelState::PrepareModuleLaunch(object_ref<UserModule> modu
   // KeGetCurrentProcessorNumber == 0 and calls DbgBreakPoint otherwise (sub_821F63B0), which stopped the game 14 s in
   // on Renut (with the emulated GPU's threads made first the number happened to come out 0). The round-robin's number
   // is still taken (and dropped), so the threads made after this one get the numbers they had before.
-  static const bool main_cpu0 = REXCVAR_GET(kernel_main_thread_cpu0);
+  static std::atomic<int8_t> main_cpu0_slot{0};  // port 1178
+  const bool main_cpu0 = ::rex::LatchedFlag(main_cpu0_slot, [] { return bool(REXCVAR_GET(kernel_main_thread_cpu0)); });
   uint32_t main_flags = X_CREATE_SUSPENDED;
   if (main_cpu0) {
     main_flags |= 0x01000000u;  // processor mask 1 (bits 24-31 of the creation flags): hardware thread 0
@@ -816,12 +812,9 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
       auto global_lock = global_critical_region_.AcquireDeferred();
       while (dispatch_thread_running_) {
         global_lock.lock();
-        if (dispatch_queue_.empty()) {
-          dispatch_cond_.wait(global_lock);
-          if (!dispatch_thread_running_) {
-            global_lock.unlock();
-            break;
-          }
+        if (!WaitForItem(dispatch_queue_, dispatch_thread_running_, dispatch_cond_, global_lock)) {  // port 2001
+          global_lock.unlock();
+          break;
         }
         auto fn = std::move(dispatch_queue_.front());
         dispatch_queue_.pop_front();
@@ -883,7 +876,9 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
     // path (FF XIII-2 loads its zone DLLs as "%s\z%04d.xex" from more than one place) is the same module, as the
     // console's loader finds it by its file name; loading it again failed (its address range taken by the first) and
     // the zone ran without its code. Never the executable.
-    static const bool same_name = REXCVAR_GET(kernel_module_same_name);
+    static std::atomic<int8_t> same_name_slot{0};  // port 1178
+    const bool same_name =
+        ::rex::LatchedFlag(same_name_slot, [] { return bool(REXCVAR_GET(kernel_module_same_name)); });
     if (same_name) {
       for (auto& existing_module : user_modules_) {
         if (!existing_module->is_executable() && rex::system::SameModuleFile(existing_module->path(), path)) {
@@ -1356,7 +1351,9 @@ void KernelState::CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result) {
 void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
                                        uint32_t extended_error, uint32_t length) {
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
-  static const bool result_last = REXCVAR_GET(deadpool_overlapped_result_last);
+  static std::atomic<int8_t> result_last_slot{0};  // port 1178
+  const bool result_last =
+      ::rex::LatchedFlag(result_last_slot, [] { return bool(REXCVAR_GET(deadpool_overlapped_result_last)); });
   if (result_last) {
     XOverlappedSetExtendedError(ptr, extended_error);
     XOverlappedSetLength(ptr, length);
@@ -1450,7 +1447,9 @@ void KernelState::CompleteOverlappedDeferredEx(
   // save list (XamEnumerate an item at a time, then XGetOverlappedResult with wait) read 997 as the end of the list
   // when a signal from the item before was still set; the 100 ms delay hid it (every caller waited, and so consumed
   // the event).
-  static const bool reset_event = REXCVAR_GET(kernel_overlapped_reset_event);
+  static std::atomic<int8_t> reset_event_slot{0};  // port 1178
+  const bool reset_event =
+      ::rex::LatchedFlag(reset_event_slot, [] { return bool(REXCVAR_GET(kernel_overlapped_reset_event)); });
   if (reset_event) {
     if (X_HANDLE event_handle = XOverlappedGetEvent(ptr)) {
       if (auto ev = object_table()->LookupObject<XEvent>(event_handle)) {
@@ -1466,7 +1465,9 @@ void KernelState::CompleteOverlappedDeferredEx(
           pre_callback();
         }
         // Port 143: kernel_deferred_overlapped_delay_ms (100, Xenia's, by default).
-        static const int32_t delay_ms = REXCVAR_GET(kernel_deferred_overlapped_delay_ms);
+        static std::atomic<int64_t> delay_ms_slot{std::numeric_limits<int64_t>::min()};  // port 1178
+        const int32_t delay_ms =
+            ::rex::LatchedInt(delay_ms_slot, [] { return REXCVAR_GET(kernel_deferred_overlapped_delay_ms); });
         if (delay_ms > 0) {
           REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped_ptr, delay_ms);
           rex::thread::Sleep(std::chrono::milliseconds(delay_ms));
