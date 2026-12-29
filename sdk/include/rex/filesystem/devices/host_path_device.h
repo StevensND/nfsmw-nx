@@ -19,6 +19,9 @@
 namespace rex::filesystem {
 
 class HostPathEntry;
+namespace mods {
+class ModSet;  // port 1950: rex/filesystem/mods.h
+}
 
 /*
  * How much SD work the path lookup saves.
@@ -69,6 +72,13 @@ class HostPathDevice : public Device {
   // (a DLC package) may still use the on-disk index, at this path (call before Initialize). The validation pass (every
   // directory listed again, name/type/size) throws a stale index away, as for the game tree. An empty path = none.
   void UseIndexAt(const std::filesystem::path& path) { index_override_ = path; }
+  // Port 1271 (MPayne3-nx, maafeu, 2026-12-26; filesystem_save_plain_names): a folder only the game writes (saves, the
+  // utility partition) holds no re-encoded files (NAME.opcm ... NAME.lz4b): a name not in the tree is asked for once,
+  // as it is, not under the eight names. Not for every writable device (a DLC folder is one, and an installer packs it).
+  void AskPlainNamesOnly() { plain_names_ = true; }
+  // Port 1950 (rex/filesystem/mods.h): the player's mods, whose files Initialize puts in front of this device's once its tree is whole.
+  // Call before it; `mods` lives until it returns. `update`: this is the title update's folder (files are only replaced there).
+  void UseMods(mods::ModSet* mods, bool update) { mods_ = mods, mods_update_ = update; }
 
   const std::string& name() const override { return name_; }
   uint32_t attributes() const override { return 0; }
@@ -81,6 +91,7 @@ class HostPathDevice : public Device {
 
  private:
   void PopulateEntry(HostPathEntry* parent_entry);
+  void Mounted();  // Initialize's end
 
   // On-disk index of the tree (backlog U2, host_path_index.cpp). Read-only devices only.
   bool ActiveIndex() const;
@@ -94,6 +105,9 @@ class HostPathDevice : public Device {
   bool read_only_;
   bool allow_share_delete_;
   std::filesystem::path index_override_;  // port 542
+  bool plain_names_ = false;              // port 1271
+  bool mods_update_ = false;              // port 1950
+  mods::ModSet* mods_ = nullptr;          // port 1950: null again after Initialize
 };
 
 }  // namespace rex::filesystem

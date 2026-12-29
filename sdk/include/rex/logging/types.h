@@ -36,6 +36,13 @@ struct LogCategoryId {
 };
 
 /**
+ * The categories whose numbers are constants (port 1492): rex::log::core() is 0, rex::log::cpu() 1 ... (macros.h). The
+ * last two are the app's (renut_engine/gpu/log.h, renut_logging.h).
+ */
+inline constexpr const char* kBuiltInLogCategories[] = {"core", "cpu", "apu",       "gpu",        "krnl",
+                                                        "sys",  "fs",  "renut_gpu", "renut_hooks"};
+
+/**
  * Entry in the global category registry.
  * Each registered category has a human-readable name and its own spdlog logger.
  */

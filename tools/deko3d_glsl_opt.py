@@ -1294,6 +1294,10 @@ _FC_EXP3 = re.compile(r'^(\s*int (_\d+) = )(int\(g_UboShared\.v\[(8|9|10|11|16|1
 # fetch without one reads 0, so renutSigns' integer branch folds away and the block is the code it was before the port.
 _FC_INT = re.compile(r'^(\s*uint (_\d+) = )(\(g_UboShared\.v\[(2[4-7])u\]\.([xyzw]) >> 5u\) & 255u);$', re.M)
 
+# Port 2007 (scconv-nx, 2026-12-26): the same field where the compiler shares its shift with the first channel's bit
+# (`_a = WORD >> 5u; _b = _a & 255u; ... _a & 1u`): 3133 places in 358 of that game's shaders read the word at run time.
+_FC_INT_SHIFT = re.compile(r'^(\s*uint (_\d+) = )(g_UboShared\.v\[(2[4-7])u\]\.([xyzw]) >> 5u);$', re.M)
+
 
 def _fc_id(r):
     """Fetch constant r's conversion word: 950 + r (sasrt-nx, r < 8), 1300 + r (ssasr-nx, 8-15)."""
@@ -1410,6 +1414,17 @@ def pass_fetchconv(text):
                 f'({m.group(3)});')
 
     text = _FC_INT.sub(intfield, text)
+    # Port 2007: a shared shift, only where every use masks it to bits of the field (above it lie other fields)
+    shifts = {m.group(2) for m in _FC_INT_SHIFT.finditer(text)}
+    if shifts:
+        uses, masked = {}, {}
+        for m in re.finditer(r'\b(_\d+)\b( & (\d+)u\b)?', text):
+            if m.group(1) in shifts:
+                uses[m.group(1)] = uses.get(m.group(1), 0) + 1
+                alone = not re.search(r'(?:[-+*/%<>] |[-~!])$', text[max(m.start() - 2, 0):m.start()])
+                masked[m.group(1)] = masked.get(m.group(1), 0) + (alone and m.group(3) is not None and int(m.group(3)) < 256)
+        text = _FC_INT_SHIFT.sub(
+            lambda m: intfield(m) if uses[m.group(2)] == masked[m.group(2)] + 1 else m.group(0), text)
     if not used and not used3:
         return text
     # vivapinata-nx (2026-11-12, A/B 150): a samplerk read (its line after SK_MARK) takes the known word only with 975
@@ -1420,6 +1435,174 @@ def pass_fetchconv(text):
                     f'const uint g_sasrtExp{c} = SPIRV_CROSS_CONSTANT_ID_{c};\n' for c in sorted(used3))
     text = insert_globals(text, decl)
     return with_viva_round(text) if marked else text
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: pcfgather — port 1173 (mf2_nx, MasaGratoR, 2026-12-26, its GatherPass): four point taps of
+# one texture's 2x2 footprint as one gather (a shadow map filtered by hand: getWeights2D and four taps)
+
+_PG_FETCH = re.compile(r'^([ \t]*)vec4 (_\d+) = (texture|textureLod)\(dk_tex_b(\d+), (.+)\);$', re.M)
+_PG_TAP = re.compile(r'^(.+) \+ \(vec2\((-?[01]\.5)(?:, (-?[01]\.5))?\) / (.+)\)$')
+# textureGather's order (GLSL 8.9.4): x (i0, j1), y (i1, j1), z (i1, j0), w (i0, j0)
+_PG_COMP = {('-0.5', '0.5'): 'x', ('0.5', '0.5'): 'y', ('0.5', '-0.5'): 'z', ('-0.5', '-0.5'): 'w'}
+# Port 2056: a 4x4 square of taps is four such footprints, two texels apart: offset -> (footprint, its offset in it)
+_PG_WIDE = {'-1.5': (0, '-0.5'), '-0.5': (0, '0.5'), '0.5': (1, '-0.5'), '1.5': (1, '0.5')}
+
+
+def _pg_block_of(text, a, b):
+    """For main's body: position -> the start of the innermost '{' (by a list of (position, block) changes)."""
+    marks, stack = [(a, a)], [a]
+    for i in range(a, b):
+        c = text[i]
+        if c == '{':
+            stack.append(i)
+            marks.append((i, i))
+        elif c == '}' and len(stack) > 1:
+            stack.pop()
+            marks.append((i, stack[-1]))
+    positions = [m[0] for m in marks]
+    import bisect
+    return lambda at: marks[bisect.bisect_right(positions, at) - 1][1]
+
+
+def _pg_only_x(text, name, seen=None):
+    """Every read of the vec4 takes its .x alone, following whole copies `_m = name;` into variables read the same way."""
+    seen = set() if seen is None else seen
+    if name in seen:
+        return True
+    if len(seen) > 8:
+        return False
+    seen.add(name)
+    for m in re.finditer(r'(?<![\w.])' + name + r'\b', text):
+        line_a = text.rfind('\n', 0, m.start()) + 1
+        line = text[line_a:text.find('\n', m.end())]
+        rest = text[m.end():m.end() + 3]
+        if re.match(r'\.x(?![xyzw])', rest):
+            continue
+        if re.fullmatch(r'\s*vec4 ' + name + r'(;| = .*)', line) and text[line_a:m.start()].strip() == 'vec4':
+            continue  # its declaration
+        if re.match(r'\s*' + name + r' = ', line) and text[line_a:m.start()].strip() == '':
+            continue  # an assignment to it (the sign block's answer)
+        copy = re.fullmatch(r'\s*(?:vec4 )?(_\d+) = ' + name + r';', line)
+        if copy and _pg_only_x(text, copy.group(1), seen):
+            continue
+        return False
+    return True
+
+
+def _pg_stable(text, expr):
+    """The expression's variables keep one value: shader inputs, constant buffers, and temporaries never written after
+    their declaration (`type _n = ...;`)."""
+    for n in set(re.findall(r'(?<![\w.])([A-Za-z_]\w*)', expr)):
+        if re.fullmatch(r'_\d+', n):
+            if len(re.findall(r'^\s*\w+ ' + n + r' = ', text, re.M)) != 1:
+                return False
+            if re.search(r'^\s*' + n + r'(?:\.[xyzw]+|\[[^\]]*\])* (?:[-+*/|&^]|<<|>>)?= ', text, re.M):
+                return False
+        elif n.startswith(('in_var_', 'DK_IN_in_var_')):
+            if re.search(r'^\s*' + n + r'(?:\.[xyzw]+)? = ', text, re.M):
+                return False
+        elif n not in ('g_UboPixel', 'g_UboShared', 'v', 'vec2', 'vec3', 'vec4', 'x', 'y', 'z', 'w', 'u', 'clamp', 'fract'):
+            return False
+    return True
+
+
+def pass_pcfgather(text):
+    """Four fetches `texture(t, C + (O / S))` of one 2D texture with the offsets O = (+-0.5, +-0.5) texel, read as .x alone
+    (a depth map's), with one C and one S (the texture's size), in one block: a shadow filter written by hand. Where the
+    draw says the fetch constant is point sampled at level 0 of a texture at 1x (the conversion word's bit 14, constant 950 + r /
+    1300 + r; render/pcf_gather_rule.h), the four are the four texels of one footprint, which one textureGather returns.
+    Which footprint: textureGather rounds its position to 1/256 of a texel, so near a texel's edge (the last 1/512) it would take the
+    next footprint where the taps (and the shader's own weights, fract(C * S - 0.5)) still take this one: a seam of wrong texels.
+    So the gather is made at the footprint's own centre, (floor(C * S - 0.5) + 1) / S, half a texel from the next footprint
+    on every side: the same floor the weights take. Wrap, mirror and clamp act on each texel of a gather as on a tap.
+    The taps' own positions, C + O / S, are each rounded to a float: within some 2^-13 of a texel's edge two taps of one
+    pixel can fall on one texel, and only there the gather may differ from them (there it agrees with the weights). Not
+    the same bits everywhere, so off by default (renut_pcf_gather). Without the bit (the default): the fetches as they were.
+    Port 2056 (brazuca-nx, xsaja, 2026-12-28; the soft shadow of EA's football games, 16 of up to 32 reads a pixel): sixteen taps at every
+    pair of +-0.5 and +-1.5 texel are four gathers, at the centres floor(C * S - 0.5) and two texels on, each way, by the same rule."""
+    span = main_span(text)
+    head = re.search(r'^// banjo-dk .*\btexb=(\S+)', text, re.M)
+    if not span or not head or 'g_dkPcf' in text or 'vec2(' not in text:
+        return text
+    slots = {}
+    for e in head.group(1).split(','):
+        p = [int(x) for x in e.split(':')]
+        slots[p[0]] = (p[1], p[2], p[3] if len(p) > 3 else 0)
+    flat = set(re.findall(r'uniform sampler2D dk_tex_b(\d+);', text))
+    a, b = span
+    block_of = _pg_block_of(text, a, b)
+    groups = {}
+    for m in _PG_FETCH.finditer(text, a, b):
+        arg, lod = m.group(5), ''
+        if m.group(3) == 'textureLod':
+            arg, _, lod = arg.rpartition(', ')
+        t = _PG_TAP.match(arg)
+        if not t or m.group(4) not in flat:
+            continue
+        o = (t.group(2), t.group(3) or t.group(2))
+        groups.setdefault((m.group(4), t.group(1), t.group(4), lod, block_of(m.start())), []).append((o, m))
+    edits, used, serial = [], set(), 0
+    first_free = max([int(n) for n in re.findall(r'(?<![\w.])_(\d+)\b', text)], default=0) + 1
+    for (k, c, s, lod, _), taps in groups.items():
+        offsets = {t[0] for t in taps}
+        wide = len(taps) == 16 and len(offsets) == 16  # (every pair of the four offsets: port 2056)
+        if not wide and (len(taps) != 4 or offsets != set(_PG_COMP)):
+            continue
+        word, sampler, variant = slots.get(int(k), (999, 0, 0))
+        # a 2D fetch constant r < 16's own words, through its own filters (0) or point ones the shader names (2, 3)
+        if word % 4 or word >= 64 or sampler != 384 + word or variant not in (0, 2, 3):
+            continue
+        # the size the offsets are divided by: this texture's (its query names a binding of the same texture word)
+        size_text = s
+        if re.fullmatch(r'_\d+', s):
+            d = re.search(r'^\s*vec2 ' + s + r' = (.*);$', text, re.M)
+            size_text = d.group(1) if d else ''
+        sizes = set(re.findall(r'textureSize\(dk_tex_b(\d+), 0\)', size_text)) | set(re.findall(r'g_UboTexSize\.v\[(\d+)u\]', size_text))
+        if len(sizes) != 1 or slots.get(int(next(iter(sizes))), (998,))[0] != word:
+            continue
+        if not (_pg_stable(text, c) and (s == size_text or _pg_stable(text, s))):
+            continue
+        if not all(_pg_only_x(text[a:b], t[1].group(2)) for t in taps):
+            continue
+        r = word // 4
+        used.add(r)
+        taps.sort(key=lambda t: t[1].start())
+        # named as SPIRV-Cross names its temporaries: the passes after this one follow values by such names
+        g, size = f'_{first_free + 2 * serial}', f'_{first_free + 2 * serial + 1}'
+        serial += 1
+        if wide:
+            quads = {(x, y): f'_{first_free + 2 * serial + x + 2 * y}' for y in (0, 1) for x in (0, 1)}
+            serial += 2
+        for i, (o, m) in enumerate(taps):
+            ind, name = m.group(1), m.group(2)
+            code = ''
+            if wide:
+                (qx, ox), (qy, oy) = _PG_WIDE[o[0]], _PG_WIDE[o[1]]
+                own, comp = quads[qx, qy], _PG_COMP[ox, oy]
+            else:
+                own, comp = g, _PG_COMP[o]
+            if i == 0 and wide:
+                code = (''.join(f'{ind}vec4 {q} = vec4(0.0);\n' for q in quads.values()) + f'{ind}if (g_dkPcf{r})\n{ind}{{\n'
+                        f'{ind}    vec2 {size} = {s};\n{ind}    vec2 {g} = floor((({c}) * {size}) - vec2(0.5));\n'
+                        + ''.join(f'{ind}    {q} = textureGather(dk_tex_b{k}, ({g} + vec2({2 * x}.0, {2 * y}.0)) / {size});\n'
+                                  for (x, y), q in quads.items()) + f'{ind}}}\n')
+            elif i == 0:
+                code = (f'{ind}vec4 {g} = vec4(0.0);\n{ind}if (g_dkPcf{r})\n{ind}{{\n'
+                        f'{ind}    vec2 {size} = {s};\n'
+                        f'{ind}    {g} = textureGather(dk_tex_b{k}, (floor((({c}) * {size}) - vec2(0.5)) + vec2(1.0)) / {size});\n'
+                        f'{ind}}}\n')
+            old = m.group(0)[len(ind) + len('vec4 '):]
+            code += (f'{ind}vec4 {name};\n{ind}if (g_dkPcf{r})\n{ind}{{\n{ind}    {name} = vec4({own}.{comp}, 0.0, 0.0, 0.0);\n'
+                     f'{ind}}}\n{ind}else\n{ind}{{\n{ind}    {old}\n{ind}}}')
+            edits.append((m.start(), m.end(), code))
+    if not edits:
+        return text
+    for at, end, code in sorted(edits, reverse=True):
+        text = text[:at] + code + text[end:]
+    decl = ''.join(f'#ifndef SPIRV_CROSS_CONSTANT_ID_{_fc_id(r)}\n#define SPIRV_CROSS_CONSTANT_ID_{_fc_id(r)} 0u\n#endif\n'
+                   f'const bool g_dkPcf{r} = (SPIRV_CROSS_CONSTANT_ID_{_fc_id(r)} & 49152u) == 49152u;\n' for r in sorted(used))
+    return insert_globals(text, decl)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1563,6 +1746,44 @@ def _scale_chain_at_zero(t, var):
             return None
         t = _strip_parens(args[2])  # var == 0: the condition is false
     return t
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: chaininline — a scale chain SPIRV-Cross put into a variable, back at its uses (port 2007; scconv-nx, 2026-12-26)
+
+_CI_DEF = re.compile(r'^[ \t]*vec2 (_\d+) = vec2\((dk_sel\(.*\))\);\n', re.M)
+
+
+def pass_chaininline(text):
+    """SPIRV-Cross names an expression used more than once: a shader with several taps of one texture (four neighbours of
+    a depth map, a blur) has `vec2 _N = vec2(CHAIN);`, CHAIN the select on the texture word's scale code, and
+    `roundEven(vec2(SIZE) / _N)` in every size. onexsize, sizert, scaledsize and rcptab look for `/ vec2(CHAIN)` and left
+    all of them: Splinter Cell: Conviction's dearest pixel shader ran the chain and the size's round trip at every pixel.
+    CHAIN's text in place of the name is the same expression: every name in it is written once, before. Only in those
+    round trips; the variable goes when nothing else reads it. Pixel shaders only."""
+    if 'g_sasrtOneX' not in text or 'roundEven(vec2(' not in text:
+        return text
+    for name, chain in [(m.group(1), m.group(2)) for m in _CI_DEF.finditer(text)]:
+        mv = re.search(r'\((_\d+) == \d+u\)', chain)
+        if not mv or _scale_chain_at_zero(chain, mv.group(1)) != '1.0':
+            continue
+        written = [n for n in {name, *re.findall(r'\b_\d+\b', chain)}
+                   if len(re.findall(r'\b' + n + r'\b(?:\.\w+|\[[^\]]*\])*\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)', text)) != 1]
+        if written:
+            continue
+        at = re.search(r'^[ \t]*vec2 ' + name + r' = vec2\(.*\n', text, re.M)
+        out, i = [text[:at.end()]], at.end()
+        for m in re.finditer(r'roundEven\(vec2\(', text[at.end():]):
+            j = at.end() + m.start()
+            x_end = _paren_end(text, j + len('roundEven(vec2'))
+            if j < i or x_end < 0 or not text.startswith(f' / {name})', x_end):
+                continue
+            out.append(text[i:x_end] + f' / vec2({chain}))')
+            i = x_end + len(f' / {name})')
+        text = ''.join(out) + text[i:]
+        if len(re.findall(r'\b' + name + r'\b', text)) == 1:
+            text = text[:at.start()] + text[at.end():]
+    return text
 
 
 _OS_HEAD = 'vec2(uvec2(roundEven(vec2(uvec2('
@@ -1955,6 +2176,47 @@ def pass_gpr32(text, name=None):
     if name is None or name.upper() not in _GPR32 or 'SPIRV_CROSS_CONSTANT_ID_910' in text:
         return text
     return insert_before_main(text, GPR32_DECL)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: mingprs — the listed pixel shaders keep fewer warps in flight
+
+MIN_GPRS_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'min_gprs_shaders.txt')
+_MIN_GPRS = None
+
+
+def min_gprs_list(path=None):
+    """{hash: registers} of tools/min_gprs_shaders.txt: a hash and a count from 1 to 255 a line; another line stops the
+    build (a list that says nothing would look like a measurement without an effect)."""
+    out = {}
+    path = path or MIN_GPRS_LIST
+    if os.path.isfile(path):
+        for number, line in enumerate(open(path, encoding='utf-8'), 1):
+            line = line.split('#')[0].split()
+            if not line:
+                continue
+            if len(line) != 2 or not re.fullmatch('[0-9A-Fa-f]{16}', line[0]) or not line[1].isdigit() or \
+                    not 1 <= int(line[1]) <= 255:
+                raise ValueError(f'{path}:{number}: a shader hash and 1 to 255 registers wanted')
+            out[line[0].upper()] = int(line[1])
+    return out
+
+
+def pass_mingprs(text, name=None):
+    """Port 1206 (fh1-nx, KazekiKitten, 2026-12-26): the other way round from gpr32. More warps in flight hide latency, but a
+    pass that reads many texels a pixel also reads more places at once, and the warps push each other's lines out of the
+    texture cache: on fh1-nx's console a 16-fetch pass over 1280x720 (GPU 307 MHz) took 3.20 ms with the 15 registers it
+    needs, 1.83 with 64, 1.60 with 96 and 128. A pixel shader tools/min_gprs_shaders.txt names gets '#define DK_MIN_GPRS N':
+    uam raises the count in its program header (compiler_iface.cpp RaiseGprs) and changes nothing else, so every pixel is the
+    same. The list is empty: which pass gains is for a game's console measurement to say. Only a named shader's text
+    changes, and with it its entry in the DKSH cache."""
+    global _MIN_GPRS
+    if _MIN_GPRS is None:
+        _MIN_GPRS = min_gprs_list()
+    floor = _MIN_GPRS.get(name.upper()) if name else None
+    if not floor or 'DK_MIN_GPRS' in text:
+        return text
+    return insert_before_main(text, f'#define DK_MIN_GPRS {floor}\n')
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2600,6 +2862,475 @@ def pass_lightbranch(text, name=None):
         out[start:end + 1] = block
     text = text[:an.a] + '\n'.join(out) + text[an.b:]
     return insert_before_main(text, LIGHTBRANCH_DECL)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: maskgate — the work a 0 / 1 mask multiplies away, in a branch on the mask
+# Port 1182 (mf2_nx, MasaGratoR, 2026-12-26: its nx_shaders/early_mask.cpp, for Mafia II's edge AA and one light shader).
+
+_MG_LIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'maskgate_shaders.txt')
+
+
+def _mg_list(path=_MG_LIST_PATH):
+    """{hash: (the mask's text or '', whether fetches of an implicit level may move)}"""
+    out = {}
+    try:
+        for ln in open(path, encoding='utf-8'):
+            parts = ln.split('#')[0].split(None, 1)
+            if parts:
+                rest = parts[1].strip() if len(parts) > 1 else ''
+                level0 = bool(re.match(r'level0\b', rest))
+                out[parts[0].upper()] = (re.sub(r'\s+', '', rest[6:] if level0 else rest), level0)
+    except OSError:
+        pass
+    return out
+
+
+_MASKGATE = _mg_list()
+_MG_TOKEN = re.compile(r'\s*(?:(\d+\.\d*(?:e[-+]?\d+)?f?|\.\d+f?|0x[0-9a-fA-F]+u?|\d+u?)|([A-Za-z_]\w*)|'
+                       r'(<<|>>|<=|>=|==|!=|&&|\|\||\^\^|[-+*/%<>&|^!~?:(),.\[\]]))')
+_MG_LEVELS = (('||',), ('^^',), ('&&',), ('|',), ('^',), ('&',), ('==', '!='), ('<', '>', '<=', '>='), ('<<', '>>'), ('+', '-'),
+              ('*', '/', '%'))
+# Functions whose result is finite for zeros (and finite arguments), so that a value they read may be 0 in place of its own.
+_MG_FINITE = {'abs', 'min', 'max', 'clamp', 'dot', 'mix', 'exp2', 'exp', 'sqrt', 'floor', 'fract', 'ceil', 'trunc', 'sin', 'cos',
+              'sign', 'step', 'float', 'int', 'uint', 'bool', 'dk_sel', 'vec2', 'vec3', 'vec4', 'bvec2', 'bvec3', 'bvec4'}
+_MG_IMPURE = re.compile(r'\b(discard|return|break|continue|for|while|do|switch|imageStore|imageAtomic\w*|atomic\w*|memoryBarrier\w*|'
+                        r'barrier|out_var_\w+|gl_FragDepth|gl_\w+Out|DK_OUT\w*)\b')
+_MG_DERIVATIVE = re.compile(r'\b(dFd\w+|fwidth\w*|textureQueryLod)\b')
+_MG_IMPLICIT = re.compile(r'\b(?:texture|textureProj|textureOffset|textureProjOffset)\s*\(')
+_MG_TYPE = re.compile(r'^\s*(?:highp |mediump |lowp )?(' + _GS_TYPES + r') (_\d+)( = |;)')
+_MG_TARGET = re.compile(r'^\s*(?:' + _GS_TYPES + r' )?([A-Za-z_]\w*)((?:\.[xyzwrgba]+)?)((?:\[[^\]]*\])*) = (.*);$')
+
+
+class _MgReader:
+    """One expression: which of its lanes are 0 wherever the mask is 0, and what it reads: (variable, its lanes, whether a
+    0 in its place gives the same result there: only a factor of a product with a 0, through functions that stay finite)."""
+
+    def __init__(self, text, zero):
+        self.t, self.at, self.zero = [], 0, zero
+        i, text = 0, text.strip()
+        while i < len(text):
+            m = _MG_TOKEN.match(text, i)
+            if not m:
+                raise ValueError('token')
+            self.t.append(m.group(1) and ('n', m.group(1)) or m.group(2) and ('i', m.group(2)) or ('o', m.group(3)))
+            i = m.end()
+
+    def run(self):
+        v = self.ternary()
+        if self.at != len(self.t):
+            raise ValueError('left over')
+        return v
+
+    def peek(self, *ops):
+        return self.at < len(self.t) and self.t[self.at][0] == 'o' and self.t[self.at][1] in ops
+
+    def eat(self, op):
+        if not self.peek(op):
+            raise ValueError(op)
+        self.at += 1
+
+    @staticmethod
+    def spread(z, n):
+        return z if len(z) == n else z * n if len(z) == 1 else None
+
+    def join(self, a, b, how):  # a value's lanes: a tuple (length 1: a scalar), None: of any width, none of them 0
+        if a is None or b is None:
+            return (a if b is None else b) if how == 'or' else None
+        n = max(len(a), len(b))
+        a, b = self.spread(a, n), self.spread(b, n)
+        if a is None or b is None:
+            raise ValueError('widths')
+        return tuple(x or y if how == 'or' else x and y for x, y in zip(a, b))
+
+    @staticmethod
+    def hide(reads):
+        return [(v, lanes, True if safe is not None else None) for v, lanes, safe in reads]
+
+    @staticmethod
+    def risk(reads):  # through a function that may make an infinity of a 0
+        return [(v, lanes, safe if safe is True else None) for v, lanes, safe in reads]
+
+    def ternary(self):
+        c, rc = self.binary(0)
+        if not self.peek('?'):
+            return c, rc
+        self.at += 1
+        a, ra = self.ternary()
+        self.eat(':')
+        b, rb = self.ternary()
+        return self.join(a, b, 'and'), rc + ra + rb
+
+    def binary(self, level):
+        if level == len(_MG_LEVELS):
+            return self.unary()
+        a, ra = self.binary(level + 1)
+        while self.peek(*_MG_LEVELS[level]):
+            op = self.t[self.at][1]
+            self.at += 1
+            b, rb = self.binary(level + 1)
+            if op == '*':
+                # a factor is hidden where every lane of the other is 0
+                ha, hb = b is not None and all(b), a is not None and all(a)
+                a, ra = self.join(a, b, 'or'), (self.hide(ra) if ha else ra) + (self.hide(rb) if hb else rb)
+            elif op in '+-':
+                a, ra = self.join(a, b, 'and'), ra + rb
+            elif op in ('/', '%'):
+                a, ra = None, ra + self.risk(rb)
+            else:
+                a, ra = None, ra + rb
+        return a, ra
+
+    def unary(self):
+        if self.peek('-', '+'):
+            self.at += 1
+            return self.unary()
+        if self.peek('!', '~'):
+            self.at += 1
+            return None, self.unary()[1]
+        return self.postfix(*self.primary())
+
+    def postfix(self, z, reads, var=None):
+        while self.peek('.', '['):
+            if self.peek('['):
+                self.at += 1
+                _, more = self.ternary()
+                self.eat(']')
+                z, reads, var = None, reads + ([(var, None, False)] if var else []) + more, None
+                continue
+            self.at += 1
+            kind, sw = self.t[self.at]
+            self.at += 1
+            if kind != 'i' or not re.fullmatch(r'[xyzwrgba]{1,4}', sw):
+                z, reads, var = None, reads + ([(var, None, False)] if var else []), None  # a member
+                continue
+            lanes = ['xyzwrgba'.index(c) & 3 for c in sw]
+            if z is not None and max(lanes) >= len(z):
+                raise ValueError('swizzle')
+            if var:
+                reads, var = reads + [(var, tuple(lanes), False)], None
+            z = None if z is None else tuple(z[k] for k in lanes)
+        return z, reads + ([(var, None, False)] if var else [])
+
+    def primary(self):
+        if self.at >= len(self.t):
+            raise ValueError('end')
+        kind, s = self.t[self.at]
+        self.at += 1
+        if kind == 'n':
+            zero = re.fullmatch(r'0*\.?0*(?:e[-+]?\d+)?[fu]?', s) is not None
+            return ((True,) if zero else None), []
+        if kind == 'o':
+            if s != '(':
+                raise ValueError(s)
+            v = self.ternary()
+            self.eat(')')
+            return v
+        if not self.peek('('):
+            if re.fullmatch(r'_\d+', s):
+                return self.zero(s), [], s
+            return None, []
+        self.at += 1
+        args = []
+        while not self.peek(')'):
+            args.append(self.ternary())
+            if self.peek(','):
+                self.at += 1
+        self.eat(')')
+        zs, reads = [a[0] for a in args], [r for a in args for r in a[1]]
+        if s not in _MG_FINITE and not s.startswith(('texture', 'texelFetch')):
+            return None, self.risk(reads)
+        if s in ('vec2', 'vec3', 'vec4'):
+            n = int(s[3])
+            if len(zs) == 1:
+                z = None if zs[0] is None else self.spread(zs[0], n) or zs[0][:n]
+            elif None in zs:  # widths not known: only all lanes together
+                z = None
+                if len(zs) == n:
+                    z = tuple(bool(x and x[0]) for x in zs)
+            else:
+                z = tuple(x for a in zs for x in a)
+                if len(z) != n:
+                    z = None
+            return z, reads
+        if s in ('abs', 'sqrt', 'floor', 'trunc', 'float') and len(zs) == 1:
+            return zs[0], reads
+        if s in ('min', 'max') and len(zs) == 2:
+            return self.join(zs[0], zs[1], 'and'), reads
+        if s == 'clamp' and len(zs) == 3 and zs[1] is not None and all(zs[1]) and not args[2][1]:
+            return zs[0], reads  # clamp(x, 0, a constant): 0 for x = 0 (a constant below 0 is no clamp of a shader's)
+        if s in ('mix', 'dk_sel') and len(zs) == 3:
+            pair = zs[:2] if s == 'mix' else zs[1:]
+            return self.join(pair[0], pair[1], 'and'), reads
+        if s == 'dot' and len(zs) == 2:
+            z = self.join(zs[0], zs[1], 'or')
+            ra, rb = args[0][1], args[1][1]
+            if zs[1] is not None and all(zs[1]):
+                ra = self.hide(ra)
+            if zs[0] is not None and all(zs[0]):
+                rb = self.hide(rb)
+            return (None if z is None or len(z) < 2 or not all(z) else (True,)), ra + rb
+        return None, reads
+
+
+class _MgItem:
+    """A whole statement of main's top level (an if with its blocks is one; statements that write one variable are one)."""
+
+    def __init__(self, lines):
+        self.lines = lines
+
+
+def _mg_items(lines):
+    """main's body as items, or None. The indentation is spirv-cross's: the top level at 4 spaces."""
+    items, i = [], 0
+    while i < len(lines):
+        if not lines[i].strip():
+            i += 1
+            continue
+        if not re.match(r'^    \S', lines[i]):
+            return None
+        block = [lines[i]]
+        i += 1
+        while not block[-1].rstrip().endswith((';', '}')) or (i < len(lines) and lines[i] == '    else'):
+            if i >= len(lines):
+                return None
+            block.append(lines[i])  # a condition, a hint, else
+            i += 1
+            if block[-1] == '    {':
+                while i < len(lines) and lines[i] != '    }':
+                    block.append(lines[i])
+                    i += 1
+                if i >= len(lines):
+                    return None
+                block.append(lines[i])
+                i += 1
+        items.append(_MgItem(block))
+    # the writes of one variable together (`vec4 _9; if (..) { _9 = ..; } _9 = .. _9 ..;`)
+    first, k = {}, 0
+    while k < len(items):
+        for ln in items[k].lines:
+            m = _MG_TARGET.match(ln) or _MG_TYPE.match(ln)
+            name = m and (m.group(1) if m.re is _MG_TARGET else m.group(2))
+            if name and re.fullmatch(r'_\d+', name):
+                at = first.setdefault(name, k)
+                if at < k:
+                    items[at:k + 1] = [_MgItem([x for it in items[at:k + 1] for x in it.lines])]
+                    first = {v: min(p, at) for v, p in first.items()}
+                    k = at
+                    break
+        k += 1
+    return items
+
+
+def _mg_scan(item, zero, impure_names):
+    """The item's variables (type or None), whether it may move, its reads and (one plain assignment) its value's lanes."""
+    item.writes, item.reads, item.z, item.pure = {}, [], {}, True
+    whole = '\n'.join(item.lines)
+    if _MG_IMPURE.search(whole) or any(re.search(r'\b' + n + r'\b', whole) for n in impure_names):
+        item.pure = False
+    plain = len(item.lines) == 1
+    for ln in item.lines:
+        s = ln.strip()
+        if s in ('{', '}', 'else', '') or s == 'SPIRV_CROSS_BRANCH':
+            continue
+        t = _MG_TYPE.match(ln)
+        if t:
+            item.writes[t.group(2)] = t.group(1)
+            if t.group(3) == ';':
+                continue
+        m = _MG_TARGET.match(ln)
+        expr = m.group(4) if m else s
+        if m:
+            if re.fullmatch(r'_\d+', m.group(1)) and not m.group(3):
+                item.writes.setdefault(m.group(1), None)
+            else:
+                item.pure = False
+        try:
+            if not m:
+                raise ValueError('no assignment')
+            z, reads = _MgReader(expr, zero).run()[:2]
+            if plain and t and not m.group(2):
+                n = int(t.group(1)[-1]) if t.group(1).startswith('vec') else 1
+                if t.group(1) in ('float', 'vec2', 'vec3', 'vec4') and z is not None and len(z) in (1, n):
+                    item.z[t.group(2)] = z * n if len(z) == 1 else z
+        except (ValueError, IndexError):
+            reads = [(v, None, None) for v in _GS_VAR.findall(expr)]
+        item.reads += reads
+    own = set(item.writes)
+    item.reads = [r for r in item.reads if r[0] not in own or not plain]
+
+
+def _mg_slice(items, writer, roots):
+    out, work = set(), list(roots)
+    while work:
+        k = work.pop()
+        if k in out:
+            continue
+        out.add(k)
+        work += [writer[v] for v, _, _ in items[k].reads if v in writer and writer[v] != k]
+    return out
+
+
+def _mg_try(items, mask, var, impure_names, level0):
+    """(weight, first reader, gated items, items to move ahead, what is read outside, var) for the mask item 'mask' (it
+    writes var), or None."""
+    lanes = {var: (True,)}
+    writer = {}
+    for k, it in enumerate(items):
+        _mg_scan(it, lambda v: lanes.get(v), impure_names)
+        if k == mask:
+            it.z = {var: (True,)}
+        for v in it.writes:
+            writer[v] = k
+        lanes.update(it.z)
+    ahead = _mg_slice(items, writer, [mask])
+    if any(not items[k].pure for k in ahead):
+        return None
+
+    def movable(k):
+        whole = '\n'.join(items[k].lines)
+        return items[k].pure and k not in ahead and not _MG_DERIVATIVE.search(whole) and (level0 or not _MG_IMPLICIT.search(whole))
+    gated = {k for k in range(len(items)) if movable(k)}
+    readers = {}
+    for k, it in enumerate(items):
+        for v, used, safe in it.reads:
+            if v in writer and writer[v] != k:
+                readers.setdefault(writer[v], []).append((k, v, used, safe))
+    changed = True
+    while changed:
+        changed = False
+        for k in sorted(gated):
+            for r, v, used, safe in readers.get(k, []):
+                z = items[k].z.get(v)
+                if r in gated or safe is True or (z is not None and all(z[c] for c in (used or range(len(z))))):
+                    continue
+                gated.discard(k)
+                changed = True
+                break
+    gated = {k for k in gated if readers.get(k)}
+    if not gated:
+        return None
+    outside = [r for k in gated for r, _, _, _ in readers[k] if r not in gated]
+    if not outside:
+        return None
+    # The branch stands before the first statement that reads what it makes; what it and the mask need comes before it.
+    first = min(outside)
+    needed = _mg_slice(items, writer, [mask] + sorted(gated)) - gated
+    if any(not items[k].pure for k in needed if k >= first):
+        return None
+    if any(k in needed for k in outside if k < first):
+        return None
+    if needed & set(outside):  # an input of the branch reads what the branch makes
+        return None
+    text = '\n'.join(ln for k in gated for ln in items[k].lines)
+    weight = len(re.findall(r'\btex(?:ture|elFetch)\w*\s*\(', text)) * 24 + text.count(' = ')
+    exported = sorted({v for k in gated for r, v, _, _ in readers[k] if r not in gated}, key=lambda v: int(v[1:]))
+    return weight, first, gated, needed, exported, var
+
+
+def pass_maskgate(text, name=None, config=None):
+    """The listed pixel shaders (tools/maskgate_shaders.txt): `A * M` and `A * M + B` with M = float(a comparison) are 0 and B
+    where the comparison fails, whatever A is. What only such products read (A's fetches and arithmetic, and whatever is
+    itself 0 there: a colour that is a sum of such products) goes into one branch on M, its variables 0 outside it; what M needs moves
+    ahead of the branch. Constant 911 (banjo_deko3d_light_branch, lightbranch's; A/B 15) turns it on: without it the
+    condition folds to true, the code as before. The same bits, but where the skipped A is an infinity or a NaN in a
+    multiply that is not the Xenos' (0 there: port 612's uam and this agree). The peer matched its translator's text by whole
+    statements; this one works on the variables of spirv-cross's text.
+    A fetch that takes its level from the pixels around it stays out (its neighbours may not be in the branch): a line's
+    word level0 says that the shader's textures have one level.
+    Only listed shaders: the peer had it on for every light and found four of six slower (their masks are seldom 0 and a
+    branch costs)."""
+    if config is None:
+        config = _MASKGATE.get(name.upper()) if name else None
+    if config is None or 'void main()\n{' not in text:
+        return text
+    want, level0 = config
+    span = main_span(text)
+    if not span:
+        return text
+    a, b = span
+    head, body = text[:a], text[a:b]
+    # Globals that code may write, and the functions that name one: what touches them stays where it is.
+    before = text[:text.index('void main()')]
+    impure = set(re.findall(r'^(?:highp )?' + _GS_TYPES + r' (\w+)(?: = [^;]*)?;$', before, re.M))
+    for m in re.finditer(r'^[\w ]+ (\w+)\([^;{]*\)\n\{', before, re.M):
+        end = matching(before, m.end() - 1, '{', '}')
+        if any(re.search(r'\b' + n + r'\b', before[m.end():end]) for n in impure):
+            impure.add(m.group(1))
+    lines = body.split('\n')
+    # Each comparison made a float gets a variable of its own.
+    numbers = [int(n) for n in re.findall(r'\b_(\d+)\b', text)]
+    fresh, made = max(numbers, default=0) + 1, []
+    out = []
+    for ln in lines:
+        if re.match(r'^    \S', ln) and ln.endswith(';') and ' = ' in ln:
+            pos = 0
+            while True:
+                m = re.compile(r'\bfloat\(').search(ln, pos)
+                if not m:
+                    break
+                close = matching(ln, m.end() - 1, '(', ')')
+                inner = ln[m.end():close] if close > 0 else ''
+                bare = _unparen(inner)
+                if close < 0 or not (re.fullmatch(r'!?_\d+', bare) and re.search(r'\bbool ' + bare.lstrip('!') + r'\b', text) or
+                                     re.search(r'(?<![<>])[<>]=?(?![<>=])|[!=]=', bare) and '?' not in bare and '&&' not in bare and
+                                     '||' not in bare):
+                    pos = m.end()
+                    continue
+                if re.fullmatch(r'    float _\d+ = ', ln[:m.start()]) and ln[close:] == ');':
+                    made.append(re.match(r'    float (_\d+)', ln).group(1))
+                    break
+                out.append(f'    float _{fresh} = float({inner});')
+                made.append(f'_{fresh}')
+                ln = ln[:m.start()] + f'_{fresh}' + ln[close + 1:]
+                pos = m.start()
+                fresh += 1
+        out.append(ln)
+    items = _mg_items(out)
+    if not items:
+        return text
+    best = None
+    for k, it in enumerate(items):
+        m = re.match(r'^    float (_\d+) = (float\(.*\));$', it.lines[0]) if len(it.lines) == 1 else None
+        if not m or m.group(1) not in made or (want and want not in re.sub(r'\s+', '', m.group(2))):
+            continue
+        try:
+            got = _mg_try(items, k, m.group(1), impure, level0)
+        except (ValueError, IndexError):
+            got = None
+        if got and got[0] >= 24 and (best is None or got[0] > best[0]):
+            best = got
+    if not best:
+        return text
+    _, first, gated, needed, exported, var = best
+    types = {}
+    for it in items:
+        for ln in it.lines:
+            t = _MG_TYPE.match(ln)
+            if t:
+                types.setdefault(t.group(2), t.group(1))
+    if any(v not in types for v in exported):
+        return text
+
+    def zero_of(t):
+        base = {'b': 'false', 'i': '0', 'u': '0u'}.get(t[0], '0.0') if t != 'float' else '0.0'
+        return base if 'vec' not in t else f'{t}({base})'
+    new = [ln for k in range(first) if k not in gated for ln in items[k].lines]
+    new += [ln for k in sorted(needed) if k >= first for ln in items[k].lines]
+    new += [f'    {types[v]} {v} = {zero_of(types[v])};' for v in exported]
+    new += [f'    if (g_banjoLightBranch == 0u || {var} != 0.0)', '    {']
+    for k in sorted(gated):
+        for ln in items[k].lines:
+            t = _MG_TYPE.match(ln)
+            if t and t.group(2) in exported:
+                if t.group(3) == ';':
+                    continue
+                ln = ln.replace(f'{t.group(1)} {t.group(2)}', t.group(2), 1)
+            new.append('    ' + ln)
+    new.append('    }')
+    new += [ln for k in range(first, len(items)) if k not in gated and k not in needed for ln in items[k].lines]
+    text = head + '\n' + '\n'.join(new) + '\n' + text[b:]
+    return text if 'SPIRV_CROSS_CONSTANT_ID_911' in text else insert_before_main(text, LIGHTBRANCH_DECL)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -3402,8 +4133,25 @@ EXPFMT_DECL = ''.join(f'#ifndef SPIRV_CROSS_CONSTANT_ID_{c}\n#define SPIRV_CROSS
                       f'const uint {n} = SPIRV_CROSS_CONSTANT_ID_{c};\n'
                       for c, n in ((940, 'g_sasrtExpSet'), (941, 'g_sasrtExpZ0'), (942, 'g_sasrtExpZ1'),
                                    (943, 'g_sasrtExpZ2')))
-EXPFMT_RE = re.compile(r'vec4 (_\d+) = \(_\d+(?:\.[xyzw]+)? \* vec4\(0\.0, 1\.0, 0\.0, 0\.0\)\) \+ '
+EXPFMT_RE = re.compile(r'vec4 (_\d+) = \(([^;\n]+) \* vec4\(0\.0, 1\.0, 0\.0, 0\.0\)\) \+ '
                        r'g_UboVertex\.v\[(\d+)u\]\.xyzw;')
+# Port 1144 (cars2-nx, 2026-12-26): the product kept by the compiler in a variable of its own, where a shader exports to two
+# streams by one index; any index expression, not only a variable (_expfmt_factor); and the registers past c31, whose bits in 940 count from 32 times constant 946 (render/export_words.h;
+# only declared by a shader that has one).
+EXPFMT_INDEX_RE = re.compile(r'vec4 (_\d+) = ([^;\n]+) \* vec4\(0\.0, 1\.0, 0\.0, 0\.0\);')
+EXPFMT_SUM_RE = re.compile(r'vec4 (_\d+) = (_\d+) \+ g_UboVertex\.v\[(\d+)u\]\.xyzw;')
+EXPFMT_BANK_DECL = ('#ifndef SPIRV_CROSS_CONSTANT_ID_946\n#define SPIRV_CROSS_CONSTANT_ID_946 0u\n#endif\n'
+                    'const uint g_renutExpBank = SPIRV_CROSS_CONSTANT_ID_946;\n')
+
+
+def _expfmt_factor(x):
+    """Whether x stands as one factor before a `*`: no sum, comparison or choice outside its brackets."""
+    depth = 0
+    for k, c in enumerate(x):
+        depth += (c in '([') - (c in ')]')
+        if depth < 0 or (depth == 0 and c in '+-?:<>=&|^%/,' and k > 0):
+            return False
+    return depth == 0
 
 
 def pass_expfmt(text):
@@ -3414,25 +4162,229 @@ def pass_expfmt(text):
     constant buffer has it; zero or a normal float) is 941, 942 or 943 by N's order among the set bits, and that word
     replaces the read of eA.z: the same bits, since eA.z = i * 0 + c<N>.z is c<N>.z exactly for a finite index i (an
     export happens only for an index in its window), and uam folds the pack to the draw's format. Its default 0 leaves
-    eA.z read at run time."""
-    if 'SPIRV_CROSS_CONSTANT_ID_940' in text or 'vec4(0.0, 1.0, 0.0, 0.0)) + g_UboVertex.v[' not in text:
+    eA.z read at run time. Port 1144: N past 31 too (bit N % 32 while constant 946 is N / 32)."""
+    if 'SPIRV_CROSS_CONSTANT_ID_940' in text or 'vec4(0.0, 1.0, 0.0, 0.0)' not in text:
         return text
-    regs = {m.group(1): int(m.group(2)) for m in EXPFMT_RE.finditer(text) if int(m.group(2)) < 31}
+    regs = {m.group(1): int(m.group(3)) for m in EXPFMT_RE.finditer(text) if _expfmt_factor(m.group(2))}
+    index = {m.group(1) for m in EXPFMT_INDEX_RE.finditer(text) if _expfmt_factor(m.group(2))}
+    regs.update({m.group(1): int(m.group(3)) for m in EXPFMT_SUM_RE.finditer(text) if m.group(2) in index})
+    regs = {a: n for a, n in regs.items() if n % 32 < 31 and n < 256}
     if not regs:
         return text
+    banks = any(n > 31 for n in regs.values())
 
     def sub(m):
         n = regs.get(m.group(1))
         if n is None:
             return m.group(0)
+        bank, n = divmod(n, 32)
         rank = f'bitCount(g_sasrtExpSet & {(1 << n) - 1}u)'
         pick = f'(({rank} == 0) ? g_sasrtExpZ0 : (({rank} == 1) ? g_sasrtExpZ1 : g_sasrtExpZ2))'
-        return f'((((g_sasrtExpSet >> {n}u) & 1u) != 0u) ? {pick} : {m.group(0)})'
+        here = f' && (g_renutExpBank == {bank}u)' if banks else ''
+        return f'((((g_sasrtExpSet >> {n}u) & 1u) != 0u{here}) ? {pick} : {m.group(0)})'
 
     new = re.sub(r'floatBitsToUint\((_\d+)\.z\)', sub, text)
     if new == text:
         return text
-    return insert_globals(new, EXPFMT_DECL)
+    return insert_globals(new, EXPFMT_DECL + (EXPFMT_BANK_DECL if banks else ''))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: expflat - port 1143 (cars2-nx, Bizzero's 6dbd283d0, 2026-12-26; rewritten for the base): Renut's memexport (shader_common.h
+# memExport) without loops. Each eM write ran three: the components packed one after another by the format's widths, the four
+# export windows searched, the words stored; over arrays indexed at run time (local memory), each loop left by breaks, for every
+# exported value. Cars 2's skinning shaders export 4 to 6 values a vertex. The same tests, words and addresses in straight-line
+# code; with the format a constant of the draw (pass expfmt) uam folds it to that one packing. The same words at the same
+# addresses in the same order: tools/tests/expflat_test.py runs both texts on random inputs. A block is only replaced where it is
+# known to be memExport's own (_expflat_block below); a shader with one that is not keeps its text. RENUT_GLSL_OFF=expflat leaves
+# the pass out. After it pass expwin (constant 944) has no window array left to read around in these shaders.
+EXPFLAT_FN = """uint dkExpSwap(uint v, uint endian)
+{
+    if (endian == 2u)
+        return (v >> 24u) | ((v >> 8u) & 65280u) | ((v << 8u) & 16711680u) | (v << 24u);
+    if (endian == 1u)
+        return ((v >> 8u) & 16711935u) | ((v << 8u) & 4278255360u);
+    return (endian == 3u) ? ((v >> 16u) | (v << 16u)) : v;
+}
+uint dkExpHalves(float a, float b) { return packHalf2x16(vec2(a, 0.0)) | (packHalf2x16(vec2(b, 0.0)) << 16u); }
+uint dkExpPart(float v, uint width, bool isSigned, bool isInteger)
+{
+    uint mask = (1u << width) - 1u;
+    if (!isInteger)
+        v = roundEven((isSigned ? clamp(v, -1.0, 1.0) : clamp(v, 0.0, 1.0)) * float(isSigned ? (mask >> 1u) : mask));
+    return uint(int(v)) & mask;
+}
+uint dkExpWord(float v, bool isSigned, bool isInteger)
+{
+    if (isInteger)
+        return isSigned ? uint(int(v)) : uint(max(v, 0.0));
+    return isSigned ? uint(int(clamp(v, -1.0, 1.0) * 2147483648.0)) : uint(clamp(v, 0.0, 1.0) * 4294967296.0);
+}
+void dkExport(vec4 eA, uint info, vec4 v, uint element)
+{
+    float first = eA.y - 8388608.0;
+    float count = eA.w - 8388608.0;
+    uint index = uint(first) + element;
+    uint format = (info >> 8u) & 63u;
+    uint endian = info & 7u;
+    bool isSigned = (info & 65536u) != 0u;
+    bool isInteger = (info & 131072u) != 0u;
+    uint dwords = 0u;
+    uint w0 = 0u;
+    uint w1 = 0u;
+    uint w2 = 0u;
+    uint w3 = 0u;
+    if (format >= 36u && format <= 38u)
+    {
+        dwords = 1u << (format - 36u);
+        w0 = floatBitsToUint(v.x);
+        w1 = floatBitsToUint(v.y);
+        w2 = floatBitsToUint(v.z);
+        w3 = floatBitsToUint(v.w);
+    }
+    else if (format >= 33u && format <= 35u)
+    {
+        dwords = 1u << (format - 33u);
+        w0 = dkExpWord(v.x, isSigned, isInteger);
+        w1 = dkExpWord(v.y, isSigned, isInteger);
+        w2 = dkExpWord(v.z, isSigned, isInteger);
+        w3 = dkExpWord(v.w, isSigned, isInteger);
+    }
+    else if (format == 31u || format == 32u)
+    {
+        dwords = format - 30u;
+        w0 = dkExpHalves(v.x, v.y);
+        w1 = dkExpHalves(v.z, v.w);
+    }
+    else if (format == 25u || format == 26u)
+    {
+        dwords = format - 24u;
+        w0 = dkExpPart(v.x, 16u, isSigned, isInteger) | (dkExpPart(v.y, 16u, isSigned, isInteger) << 16u);
+        w1 = dkExpPart(v.z, 16u, isSigned, isInteger) | (dkExpPart(v.w, 16u, isSigned, isInteger) << 16u);
+    }
+    else if (format == 6u)
+    {
+        dwords = 1u;
+        w0 = dkExpPart(v.x, 8u, isSigned, isInteger) | (dkExpPart(v.y, 8u, isSigned, isInteger) << 8u) |
+             (dkExpPart(v.z, 8u, isSigned, isInteger) << 16u) | (dkExpPart(v.w, 8u, isSigned, isInteger) << 24u);
+    }
+    else if (format == 7u)
+    {
+        dwords = 1u;
+        w0 = dkExpPart(v.x, 10u, isSigned, isInteger) | (dkExpPart(v.y, 10u, isSigned, isInteger) << 10u) |
+             (dkExpPart(v.z, 10u, isSigned, isInteger) << 20u) | (dkExpPart(v.w, 2u, isSigned, isInteger) << 30u);
+    }
+    uint bytes = dwords * 4u;
+    uint address = ((floatBitsToUint(eA.x) & 1073741823u) * 4u) + (index * bytes);
+    uint past = address + bytes;
+    uvec4 s0 = g_UboShared.v[@0u];
+    uvec4 s1 = g_UboShared.v[@1u];
+    uvec4 s2 = g_UboShared.v[@2u];
+    uvec4 s3 = g_UboShared.v[@3u];
+    bool in0 = address >= s0.x && past <= (s0.x + s0.y);
+    bool in1 = address >= s1.x && past <= (s1.x + s1.y);
+    bool in2 = address >= s2.x && past <= (s2.x + s2.y);
+    bool in3 = address >= s3.x && past <= (s3.x + s3.y);
+    if (first >= 0.0 && count >= 0.0 && index < uint(count) && dwords != 0u && endian <= 3u && (in0 || in1 || in2 || in3))
+    {
+        uint at = address + (in0 ? (s0.z - s0.x) : (in1 ? (s1.z - s1.x) : (in2 ? (s2.z - s2.x) : (s3.z - s3.x))));
+        uint _1 = dkExpSwap(w0, endian);
+        g_DkMemExport._m0[at >> 2u] = _1;
+        if (dwords > 1u)
+        {
+            uint _2 = dkExpSwap(w1, endian);
+            g_DkMemExport._m0[(at + 4u) >> 2u] = _2;
+        }
+        if (dwords > 2u)
+        {
+            uint _3 = dkExpSwap(w2, endian);
+            uint _4 = dkExpSwap(w3, endian);
+            g_DkMemExport._m0[(at + 8u) >> 2u] = _3;
+            g_DkMemExport._m0[(at + 12u) >> 2u] = _4;
+        }
+    }
+}
+"""
+EXPFLAT_INDEX_RE = re.compile(r'\n%suint (_\d+) = uint\(([^;\n]+?)\)(?: \+ (\d+)u)?;\n\s*if \(\1 >= uint\(([^;\n]+)\)\)')
+EXPFLAT_WINDOWS_RE = re.compile(r'uvec4\[\]\(g_UboShared\.v\[(\d+)u\], g_UboShared\.v\[(\d+)u\], '
+                                r'g_UboShared\.v\[(\d+)u\], g_UboShared\.v\[(\d+)u\]\)')
+EXPFLAT_SET_RE = re.compile(r'(?<![\w.])([A-Za-z_]\w*)((?:\.\w+|\[[^;\n=]*\])*) (?:[|+]|<<|>>)?= ')
+# memExportElement's formats, each a case (or, after pass switchif, an ==) of its two switches, and numbers only memExport has.
+EXPFLAT_FORMATS = ['25', '26', '31', '32', '33', '34', '35', '36', '37', '38', '6', '7']
+EXPFLAT_ONCE = ('2147483648.0', '4294967296.0', '65280u', '16711680u', '16711935u', '4278255360u', '1073741823u')
+
+
+def _expflat_block(block, indent, body):
+    """(ea, info, value, element, windows, the variables it sets) of one inlined memExport, or None if anything in it is not
+    as memExport writes it: then it may do something else as well."""
+    pad = re.escape(indent + '    ')
+    index = re.findall(EXPFLAT_INDEX_RE.pattern % pad, block)
+    value = re.findall(r'\n' + pad + r'vec4 _\d+ = ([^;\n]+);', block)
+    info = re.findall(r'\n' + pad + r'uint (_\d+) = ([^;\n]*floatBitsToUint\((_\d+)\.z\)[^;\n]*);', block)
+    windows = EXPFLAT_WINDOWS_RE.findall(block)
+    if [len(x) for x in (index, value, info, windows)] != [1, 1, 1, 1] or block.count('g_DkMemExport') != 1:
+        return None
+    (at, first, element, count), (word, info, ea), windows = index[0], info[0], [int(w) for w in windows[0]]
+
+    def is_(name, expr):  # the expression itself, or a variable of main set once, to it
+        return name == expr or (re.fullmatch(r'_\d+', name) and
+                                re.findall(r'(?<![\w.])' + name + r'(?:\.\w+|\[[^\]\n]*\])? (?:[|+]|<<|>>)?= ([^;\n]+);', body) == [expr])
+    if windows != list(range(windows[0], windows[0] + 4)) or not is_(first, f'{ea}.y - 8388608.0') or \
+            not is_(count, f'{ea}.w - 8388608.0') or f'((floatBitsToUint({ea}.x) & 1073741823u) * 4u) + ({at} * ' not in block:
+        return None
+    formats = re.findall(r'uint (_\d+) = \(' + word + r' >> 8u\) & 63u;', block)
+    if len(formats) != 1 or f'({word} >> 16u) & 7u' not in block or f'({word} & 7u) > 3u' not in block:
+        return None
+    labels = re.findall(r'\bcase (\d+)u:|\b' + formats[0] + r' == (\d+)u\b', block)
+    if sorted(a or b for a, b in labels) != EXPFLAT_FORMATS or any(block.count(n) != 1 for n in EXPFLAT_ONCE):
+        return None
+    names = {m.group(1) for m in EXPFLAT_SET_RE.finditer(block)} - {'g_DkMemExport'}
+    if ea in names or not all(re.fullmatch(r'_\d+', n) for n in names) or \
+            re.search(r'\b(?:discard|return|gl_\w+|\w*barrier|image\w+|atomic\w+)\b', block):
+        return None
+    return ea, info, value[0], int(element or 0), windows, names
+
+
+def pass_expflat(text):
+    """Every inlined memExport of main (a `do { ... } while(false);` around one store to g_DkMemExport, at any depth) as a call
+    of dkExport: all of them, or the text as it is."""
+    span = main_span(text)
+    if not span or 'g_DkMemExport._m0[' not in text or 'dkExport' in text:
+        return text
+    body = text[span[0]:span[1]]
+    stores = body.count('g_DkMemExport._m0[')
+    if text.count('g_DkMemExport._m0[') != stores:
+        return text
+    out, at, done, windows, names = [], 0, 0, None, set()
+    for store in [m.start() for m in re.finditer(r'g_DkMemExport\._m0\[', body)]:
+        # The block around it: the last `do` before it whose own end is after it and that sets an index from eA.
+        found = None
+        for m in re.finditer(r'\n([ \t]*)do\n\1\{', body[at:store]):
+            start, indent = at + m.start(), m.group(1)
+            end = body.find(f'\n{indent}}} while(false);', start)
+            if end > store:
+                found = found if (b := _expflat_block(body[start:end], indent, body)) is None else (start, end, indent, b)
+        if found is None:
+            return text
+        start, end, indent, (ea, info, value, element, regs, sets) = found
+        if windows not in (None, regs):
+            return text
+        windows = regs
+        names |= sets
+        out += [body[at:start], f'\n{indent}dkExport({ea}, {info}, {value}, {element}u);']
+        at = end + len(f'\n{indent}}} while(false);')
+        done += 1
+    out.append(body[at:])
+    new = ''.join(out)
+    # What the blocks set (each keeps its predecessor's address tests) may be left declared, not read.
+    for name in names:
+        declared = len(re.findall(r'\n[ \t]*\w+ ' + name + r';', new))
+        if len(re.findall(r'(?<![\w.])' + name + r'\b', new)) != declared:
+            return text
+    if done != stores:
+        return text
+    fn = re.sub(r'@(\d)', lambda m: str(windows[0] + int(m.group(1))), EXPFLAT_FN)
+    return insert_before_main(text[:span[0]] + new + text[span[1]:], fn)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -3728,6 +4680,65 @@ def pass_rcpzero(text):
         return text
     return re.sub(r'clamp\(1\.0 / (DK_IN_in_var_TEXCOORD4)\.w, (_\d+), (_\d+)\)',
                   r'((\1.w == 0.0) ? 0.0 : clamp(1.0 / \1.w, \2, \3))', text)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: logclamp - port 1228 (the exact half of fh1-nx's fltclamp, KazekiKitten, 2026-12-26). The other half, clamp(inversesqrt(abs(x)),
+# -FLT_MAX, FLT_MAX) as min(.., FLT_MAX), is not exact and stays out: for a NaN the clamp gives -FLT_MAX, the min +FLT_MAX.
+
+def _saturated(expr):
+    """Whether expr is one clamp(X, 0.0, 1.0)."""
+    if not expr.startswith('clamp(') or _paren_end(expr, 5) != len(expr):
+        return False
+    return [a.strip() for a in _top_args(expr[6:-1])[1:]] == ['0.0', '1.0']
+
+
+def pass_logclamp(text):
+    """The translator's guard of a logarithm, clamp(log2(x), -FLT_MAX, FLT_MAX), where x is a value clamped to 0..1 (a specular
+    term's pow is log2, a product and exp2): the logarithm is at most 0, so the upper bound never acts and an FMNMX goes. The same
+    bits for every x: a NaN is 0 after its own clamp, and max gives the bound for a NaN as the clamp does."""
+    span = main_span(text)
+    if not span or 'clamp(log2(' not in text:
+        return text
+    a0, b0 = span
+    body = text[a0:b0]
+    m = re.search(r'\bfloat (_\d+) = uintBitsToFloat\(g_UboShared\.v\[83u\]\.w\);', body)
+    if not m:
+        return text
+
+    def once(var):
+        """var is written only where it is declared."""
+        return len(re.findall(r'(?<![\w.])' + var + r'(?:\.[xyzw]+)?\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)', body)) == 1
+
+    hi = m.group(1)
+    lo = re.search(r'\bfloat (_\d+) = -' + hi + ';', body)
+    los = {f'-{hi}'} | ({lo.group(1)} if lo and once(lo.group(1)) else set())
+    if not once(hi):
+        return text
+    known = {}
+
+    def zero_to_one(expr):
+        if re.fullmatch(r'_\d+', expr):
+            if expr not in known:
+                d = re.search(r'\bfloat ' + expr + r' = ([^;]*);', body)
+                known[expr] = bool(d) and _saturated(d.group(1).strip()) and once(expr)
+            return known[expr]
+        return _saturated(expr)
+
+    out, i = [], 0
+    for mm in re.finditer(r'\bclamp\((?=log2\()', body):
+        if mm.start() < i:
+            continue
+        end = _paren_end(body, mm.end() - 1)
+        args = [x.strip() for x in _top_args(body[mm.end():end - 1])] if end > 0 else []
+        if len(args) != 3 or args[2] != hi or args[1] not in los or _paren_end(args[0], 4) != len(args[0]) or \
+                not zero_to_one(args[0][5:-1].strip()):
+            continue
+        out.append(body[i:mm.start()] + f'max({args[0]}, {args[1]})')
+        i = end
+    if not out:
+        return text
+    return text[:a0] + ''.join(out) + body[i:] + text[b0:]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -4181,13 +5192,16 @@ def pass_rcptab(text):
     if 'g_ssasrStepRcp' in text or 'g_UboTexSize' not in text:
         return text
     sizevars, codes, words = _step_context(text)
-    pat = re.compile(r'vec2\((-?[0-9.]+(?:, -?[0-9.]+)?)\) / \(')
+    # Port 2007 (scconv-nx, 2026-12-26): any other numerator too (a position in texels, a taps' offset from the constants).
+    # uam makes X / D of X * rcp(D), so X * entry is the same product; and X * (vec2(1.0) / D) is X / D again where the
+    # draw's size is not certain (1.0 * rcp(D) folds), which leaves X, however long, where it stands.
+    pat = re.compile(r'(?:(?<![\w.])vec2\((-?[0-9.]+(?:, -?[0-9.]+)?)\))? / (?=\(|vec2\(uvec2\(roundEven\()')
     out, i, mask = [], 0, 0
     for m in pat.finditer(text):
         if m.start() < i:
             continue
-        open_at = m.end() - 1
-        end = _paren_end(text, open_at)
+        open_at = m.end()
+        end = _paren_end(text, open_at if text[open_at] == '(' else open_at + 4)
         if end < 0:
             continue
         leaf = _step_leaves(text[open_at:end], sizevars, codes, words)
@@ -4201,10 +5215,12 @@ def pass_rcptab(text):
             d, r = word // 128, (word % 128) // 4
             if r >= 16:
                 continue
-        k = f'vec2({m.group(1)})'
+        k = f'vec2({m.group(1)})' if m.group(1) else None
         cond = f'(g_ssasrStepRcp && ((g_ssasrStepKnown{d} >> {r}u) & 1u) != 0u)'
-        out.append(text[i:m.start()] +
-                   _sun_sel(cond, f'{k} * uintBitsToFloat(g_UboTexSize.v[{64 + b}u].zw)', f'{k} / {text[open_at:end]}'))
+        entry = f'uintBitsToFloat(g_UboTexSize.v[{64 + b}u].zw)'
+        out.append(text[i:m.start()] + (
+            _sun_sel(cond, f'{k} * {entry}', f'{k} / {text[open_at:end]}') if k else
+            ' * ' + _sun_sel(cond, entry, f'(vec2(1.0) / {text[open_at:end]})')))
         mask |= 1 << b
         i = end
     if not mask:
@@ -5636,17 +6652,21 @@ PASSES = [
     ('selarm', pass_selarm),  # port 538 (pgr3-nx): before guardsel
     ('guardsel', pass_guardsel),
     ('lightbranch', pass_lightbranch),
+    ('maskgate', pass_maskgate),  # port 1182 (mf2_nx): listed shaders only; constant 911, as lightbranch
     ('nullps', pass_nullps),
     ('txq', pass_txq),
     ('earlyz', pass_earlyz),
     ('gpr32', pass_gpr32),
+    ('mingprs', pass_mingprs),  # port 1206 (fh1-nx)
     ('bonesel', pass_bonesel),
     ('aw4', pass_aw4),
     ('skinonce', pass_skinonce),
     ('samplerk', pass_samplerk),  # vivapinata-nx (2026-11-12): the shader round, before plainfetch and fetchconv
     ('plainfetch', pass_plainfetch),  # sasrt-nx (2026-11-08): the GPU round, constant 926
     ('fetchconv', pass_fetchconv),  # sasrt-nx (2026-11-09): the fifth GPU round, constants 950-957
+    ('pcfgather', pass_pcfgather),  # port 1173 (mf2_nx): bit 14 of constants 950-957 / 1308-1315 (0: as before; A/B 1002)
     ('onex', pass_onex),  # sasrt-nx (2026-11-08): the GPU round, constant 926 bit 31
+    ('chaininline', pass_chaininline),  # port 2007 (scconv-nx): before onexsize and the others that read the chain
     ('onexsize', pass_onexsize),  # vivapinata-nx (2026-11-12): the shader round, after onex
     ('scalespec', pass_scalespec),  # ssasr-nx (2026-11-30): the shader census, constants 1350-1355 (A/B 307)
     ('sizert', pass_sizert),  # ssasr-nx (2026-11-30): the shader census, constant 1360 bit 0 (A/B 312)
@@ -5665,6 +6685,7 @@ PASSES = [
     ('vfetch', pass_vfetch),  # ssasr-nx (2026-11-30): the shader census, constants 1361-1377, 980-984, 1389-1395 (A/B 308-311)
     ('vfetchbound', pass_vfetchbound),  # port 538 (pgr3-nx's vfetchpgr3): the older XDK's bound-fetch form, after vfetch
     ('expfmt', pass_expfmt),  # sasrt-nx (2026-11-08): the third GPU round, constants 940-943
+    ('expflat', pass_expflat),  # port 1143 (cars2-nx): after expfmt, before expwin (nothing left for it there)
     ('logrsqabs', pass_logrsqabs),  # asura-nx: avoid NaN on negative log2/inversesqrt inputs (ASURA_LOG_RSQ_ABS=1)
     ('vskill', pass_vskill),  # vivapinata-nx (2026-11-03): last
     ('expwin', pass_expwin),  # sasrt-nx (2026-11-08): the fourth GPU round, constant 944
@@ -5672,6 +6693,7 @@ PASSES = [
     ('twinsel', pass_twinsel),  # banjo-nx (2026-11-23): the listed pixel shaders (tools/twinsel_shaders.txt), no constant
     ('fixed16bias', pass_fixed16bias),  # asura-nx: fmt 5 ColorExpBias [-32, 32] clamp when 927 == 2 (ASURA_GLSL_FIXED16_BIAS=1)
     ('rcpzero', pass_rcpzero),  # S4ep2-XBLA-nx (after its 0.5.1): S4EP2_GLSL_RCPZERO=1 only, no constant
+    ('logclamp', pass_logclamp),  # port 1228 (fh1-nx's fltclamp, its exact half): no constant; before clampcensus
     ('preshader', pass_preshader),  # ssasr-nx (2026-12-01): constants 1406 (A/B 334) and 1408; before fltneg
     ('clampcensus', pass_clampcensus),  # ssasr-nx (2026-12-01): constant 1409, a test (off); before fltneg
     ('fltneg', pass_fltneg),  # ssasr-nx (2026-12-01): constant 1403 (A/B 331), both stages
@@ -5702,7 +6724,12 @@ if _GLSL_OFF:
 # fetches through constant 975, render/draw.cpp SasrtPlainFetchMask's vs_entry).
 STAGE_OF = {'earlykill': 'frag', 'noearly': 'frag', 'facesign': 'frag', 'clipspec': 'vert', 'nofxaa': 'frag',
             'vsepi': 'vert', 'expwin': 'vert', 'expparts': 'vert', 'stack3d': 'frag', 'fetchendian': 'vert', 'expfmt': 'vert', 'skinonce': 'vert', 'bonesel': 'vert', 'aw4': 'vert', 'lightbranch': 'frag', 'nullps': 'frag', 'gpr32': 'frag', 'earlyz': 'frag', 'txq': 'frag', 'alpha': 'frag', 'alphamask': 'frag', 'earlyhoist': 'frag', 'tess': 'vert', 'vsout': 'vert', 'vszero': 'vert', 'pszero': 'frag', 'fixed16bias': 'frag'}
+STAGE_OF['chaininline'] = 'frag'  # port 2007 (scconv-nx)
+STAGE_OF['mingprs'] = 'frag'  # port 1206 (fh1-nx)
 STAGE_OF['pwl_exact'] = 'frag'  # watchdogs-nx 3c02292f
+STAGE_OF['expflat'] = 'vert'  # port 1143 (cars2-nx)
+STAGE_OF['pcfgather'] = 'frag'  # port 1173 (mf2_nx): the conversion words are the pixel shader's
+STAGE_OF['maskgate'] = 'frag'  # port 1182 (mf2_nx)
 STAGE_OF['rawvin'] = 'vert'  # pgr3-nx (2026-12-15)
 STAGE_OF['invariant'] = 'vert'  # dishonored-nx (port 100)
 STAGE_OF['clamp7e3'] = 'frag'  # dishonored-nx (port 106)
@@ -5756,7 +6783,7 @@ def optimise(text, passes=DEFAULT, stage=None, name=None):
             if fn is pass_vskill:  # port 635: the stage
                 text = fn(text, stage)
             else:
-                text = fn(text, name) if fn in (pass_gpr32, pass_lightbranch, pass_nullps, pass_skinonce, pass_nofxaa,
+                text = fn(text, name) if fn in (pass_gpr32, pass_mingprs, pass_lightbranch, pass_maskgate, pass_nullps, pass_skinonce, pass_nofxaa,
                                                 pass_noearly, pass_twinsel, pass_mbhalf) else fn(text)
     return text
 
@@ -5819,7 +6846,7 @@ def main():
     a = ap.parse_args()
     if a.list:
         for name, fn in PASSES:
-            print(f'{name}: {fn.__doc__.split(".")[0].strip()}')
+            print(f'{name}: {(fn.__doc__ or "").split(".")[0].strip()}')  # a pass may have no docstring
         return 0
     os.makedirs(a.out, exist_ok=True)
     if PROCESSES and not a.check and a.jobs > 1:  # dmc_devil-nx

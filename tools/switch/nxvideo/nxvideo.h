@@ -30,8 +30,21 @@ typedef struct NxvPicture {
 
 // A decoder for `codec`; hw != 0 asks for NVDEC (and falls back to software when it does not open). `extradata`: the
 // codec's setup bytes, or none (HEVC with its parameter sets in band). `why` gets a line of what was opened, or why not.
-NxvDecoder *nxv_open(int codec, const uint8_t *extradata, int extradata_size, int width, int height, int hw, char *why,
-                     int why_size);
+//
+// Port 1494 (host code round, 2026-12-27): nxv_open is made at its call, where the codec is known, and names that codec's
+// decoder: the link leaves out the ones no call can name (H.264: 815 KB of code; a codec known at run time only: all three).
+typedef struct NxvCodecEntry NxvCodecEntry;
+extern const NxvCodecEntry nxv_codec_hevc, nxv_codec_h264, nxv_codec_wmv3;
+NxvDecoder *nxv_open_with(const NxvCodecEntry *entry, int codec, const uint8_t *extradata, int extradata_size, int width,
+                          int height, int hw, char *why, int why_size);
+static inline NxvDecoder *nxv_open(int codec, const uint8_t *extradata, int extradata_size, int width, int height, int hw,
+                                   char *why, int why_size) {
+  const NxvCodecEntry *entry = codec == NXV_HEVC   ? &nxv_codec_hevc
+                               : codec == NXV_H264 ? &nxv_codec_h264
+                               : codec == NXV_WMV3 ? &nxv_codec_wmv3
+                                                   : (const NxvCodecEntry *)0;
+  return nxv_open_with(entry, codec, extradata, extradata_size, width, height, hw, why, why_size);
+}
 // One packet (one frame's bytes, no reordering): 1 and *out filled when a picture is ready, 0 when none, < 0 on error.
 int nxv_decode(NxvDecoder *d, const uint8_t *data, int size, NxvPicture *out);
 void nxv_flush(NxvDecoder *d);

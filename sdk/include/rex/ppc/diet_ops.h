@@ -120,8 +120,18 @@ inline void RexLooseDiffCensus(double exact, double loose) {
 
 namespace rex::ppc {
 
+/// Port 1154 (2026-12-26, found by tools/ppc_tests on the host): the register image fctiw / fctiwz give for a NaN. The
+/// 360 sign-extends it as every other result (0xFFFFFFFF80000000: the console recordings in Xenia's instr__gen_fctiwz.s
+/// and xenia-canary pull request #1342); it was zero-extended, which only code that reads the upper word (stfd + ld)
+/// sees. Either constant is one instruction. REX_FCTIW_NAN_ZERO_EXTENDED: as before.
+#if defined(REX_FCTIW_NAN_ZERO_EXTENDED)
+inline constexpr int64_t kFctiwNan = int64_t(0x80000000U);
+#else
+inline constexpr int64_t kFctiwNan = INT32_MIN;
+#endif
+
 /// fctiwz: truncate toward zero to int32 with PPC saturation, NaN -> 0x80000000. Returned as the s64 register image
-/// that the old expression produced: NaN -> 0x0000000080000000 (zero extended), everything else sign extended.
+/// that the old expression produced, sign extended (a NaN's was not: kFctiwNan).
 /// The old expression was `isnan ? 0x80000000U : v >= INT_MAX ? INT_MAX : simde_mm_cvttsd_si32(v)`, where simde's
 /// portable version returns INT32_MIN for v <= INT32_MIN: that is exactly the saturating AArch64 fcvtzs (positive
 /// overflow -> INT32_MAX, negative overflow -> INT32_MIN); only NaN (fcvtzs gives 0) needs the select.
@@ -133,10 +143,10 @@ REX_SMALL_HELPER int64_t fctiwz(double v) noexcept {
 #if defined(REX_NX_FCTI_NO_NAN)
   return int64_t(r);  // blur-nx (#2): a NaN gives 0, not 0x80000000
 #endif
-  return __builtin_isnan(v) ? int64_t(0x80000000U) : int64_t(r);
+  return __builtin_isnan(v) ? kFctiwNan : int64_t(r);
 #else
   if (__builtin_isnan(v))
-    return int64_t(0x80000000U);
+    return kFctiwNan;
   if (v >= 2147483647.0)
     return INT32_MAX;
   return (v > -2147483648.0) ? int64_t(int32_t(v)) : int64_t(INT32_MIN);
@@ -195,14 +205,14 @@ REX_SMALL_HELPER int64_t fctid(double v) noexcept {
 #endif
 }
 
-/// fctiw: the same to int32, as the s64 register image the old expression produced (NaN -> 0x0000000080000000,
-/// everything else sign extended). Old: `isnan ? 0x80000000U : v >= INT_MAX ? INT_MAX : simde_mm_cvtsd_si32(v)`;
+/// fctiw: the same to int32, as the s64 register image the old expression produced, sign extended (a NaN's was not:
+/// kFctiwNan). Old: `isnan ? 0x80000000U : v >= INT_MAX ? INT_MAX : simde_mm_cvtsd_si32(v)`;
 /// on x86 this is that expression, on AArch64 the halves are corrected as for fctid.
 inline int64_t fctiw(double v) noexcept {
   REX_NX_CENSUS_IF(__builtin_isnan(v), 1);
 #if !(defined(REX_NX_FCTI_NO_NAN) && defined(__aarch64__))  // blur-nx (#2)
   if (__builtin_isnan(v)) [[unlikely]]
-    return int64_t(0x80000000U);
+    return kFctiwNan;
 #endif
 #if defined(__aarch64__)
   double integral;
@@ -277,6 +287,19 @@ REX_SMALL_HELPER int64_t divd(int64_t n, int64_t d) noexcept {
   return (d && !(n == INT64_MIN && d == -1)) ? n / d : 0;
 }
 
+#if defined(REX_FPCR_ONE_MODE) && defined(__aarch64__) && defined(__SWITCH__) && !defined(REX_PURE_LFS_INTEGER) && !defined(REX_PURE_LFS_IN_LINE) && \
+    !defined(REX_SSASR_PURE_FLUSH)
+// Port 1862 (2026-12-28), idea 5955: a denormal single's double comes from one routine (sdk/src/core/quiet_calls_switch.cpp), where every load carried the ten
+// integer instructions of its own, and a plain 0.0, which games load all the time, stays on the near way. The same doubles. Off: CMake
+// RENUT_PURE_LFS_SHARED=OFF (REX_PURE_LFS_IN_LINE).
+#define REX_PURE_LFS_SHARED 1
+REX_SMALL_HELPER double DenormalToDouble(uint32_t bits) noexcept {
+  uint64_t v = bits;
+  __asm__("str %x0, [sp, #-16]!\n\tadr x17, 1f\n\tb RexQuietDenormal\n1:\tmov %0, x16" : "+r"(v) : : "x16", "x17");
+  return std::bit_cast<double>(v);
+}
+#endif
+
 /// Codegen option fp_copy_pairs: lfs directly followed by stfs of the same register.
 ///
 /// lfs without a mode: the value `double(float)` gives with the flush mode off, in either mode and without touching
@@ -297,6 +320,12 @@ REX_SMALL_HELPER double SingleToDoublePure(uint32_t bits) noexcept {
   // without it the conversion is exact): one float compare for three integer instructions, beside the value's own way.
   const double converted = double(std::bit_cast<float>(bits));
   if (converted != 0.0) [[likely]] return converted;
+#if defined(REX_PURE_LFS_SHARED)
+  if (!__builtin_constant_p(bits)) {
+    if (__builtin_expect_with_probability((bits << 1) == 0, 1, 0.9999)) return converted;
+    return DenormalToDouble(bits);
+  }
+#endif
 #endif
   if ((bits & 0x7F800000u) == 0 && fraction != 0) [[unlikely]] {
     REX_NX_CENSUS(40);  // ssasr-nx (2026-11-26): a denormal single through a float copy (REX_SSASR_PURE_FLUSH reads it as 0)
@@ -313,6 +342,13 @@ REX_SMALL_HELPER double SingleToDoublePureF(float single) noexcept {
 #if defined(REX_FPCR_ONE_MODE) && defined(__aarch64__)
   const double converted = double(single);
   if (converted != 0.0) [[likely]] return converted;
+#if defined(REX_PURE_LFS_SHARED)
+  const uint32_t bits = std::bit_cast<uint32_t>(single);
+  if (!__builtin_constant_p(bits)) {
+    if (__builtin_expect_with_probability((bits << 1) == 0, 1, 0.9999)) return converted;
+    return DenormalToDouble(bits);
+  }
+#endif
 #endif
   return SingleToDoublePure(std::bit_cast<uint32_t>(single));
 }

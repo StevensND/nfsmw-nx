@@ -311,7 +311,7 @@ dead_code_local_basic_block(ir_instruction *first,
    ir_instruction *ir, *ir_next;
    /* List of avaialble_copy */
    exec_list assignments;
-   bool *out_progress = (bool *)data;
+   bool *out_progress = (bool *)data;   /* [0] the answer; [1] true once any block was changed (port 1942) */
    bool progress = false;
 
    void *ctx = ralloc_context(NULL);
@@ -339,6 +339,7 @@ dead_code_local_basic_block(ir_instruction *first,
 	 break;
    }
    *out_progress = progress;
+   out_progress[1] |= progress;
    ralloc_free(ctx);
 }
 
@@ -346,11 +347,13 @@ dead_code_local_basic_block(ir_instruction *first,
  * Does a copy propagation pass on the code present in the instruction stream.
  */
 bool
-do_dead_code_local(exec_list *instructions)
+do_dead_code_local(exec_list *instructions, bool *changed)
 {
-   bool progress = false;
+   bool progress[2] = { false, false };
 
-   call_for_basic_blocks(instructions, dead_code_local_basic_block, &progress);
+   call_for_basic_blocks(instructions, dead_code_local_basic_block, progress);
 
-   return progress;
+   if (changed)
+      *changed = progress[1];
+   return progress[0];
 }

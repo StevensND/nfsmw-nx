@@ -40,6 +40,7 @@ class XboxkrnlModule : public system::KernelModule {
 
  private:
   std::unique_ptr<rex::thread::HighResolutionTimer> timestamp_timer_;
+  std::unique_ptr<rex::thread::IntervalThread> timestamp_thread_;  // port 1673: instead of it
 };
 
 }  // namespace rex::kernel::xboxkrnl

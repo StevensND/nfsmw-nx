@@ -20,6 +20,8 @@ set(REXSYSTEM_SOURCES
     xsymboliclink.cpp
     xobject.cpp
     wait_registry.cpp  # blur-nx (2026-11-14): the stall dumps' guest waits
+    wait_trace.cpp     # port 1185 (mf2_nx): renut_wait_trace_s
+    spin_wait.cpp      # port 1188 (mf2_nx): the listed polling loops' sleep (tools/spin_waits.py)
     xmodule.cpp
     guest_path.cpp
 
@@ -131,4 +133,7 @@ if(REXGLUE_USE_VULKAN)
         spirv-tools-headers
     )
     target_compile_definitions(rexruntime PUBLIC REX_HAS_VULKAN=1)
+endif()
+if(REXGLUE_PLATFORM_SWITCH AND NOT REXGLUE_SWITCH_NVK)
+    target_compile_definitions(rexruntime PUBLIC BANJO_SWITCH_NO_VULKAN=1)  # port 1491, as rexcore's
 endif()

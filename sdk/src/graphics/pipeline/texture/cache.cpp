@@ -45,6 +45,10 @@ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft_lifetime, 30, "GPU",
                      "Soft texture cache memory limit lifetime (seconds)")
     .range(1, 3600);
 
+REXCVAR_DEFINE_BOOL(texture_load_race_reload, true, "GPU",
+                    "A texture whose memory the CPU wrote while it was being loaded is loaded again at its next use, not kept half "
+                    "written until the next write (port 2046, brazuca-nx: letters missing from a font drawn row by row). false: kept, as before");
+
 REXCVAR_DEFINE_BOOL(gpu_3d_to_2d_texture, true, "GPU",
                     "Sample problematic 3D textures through 2D-compatible wrappers")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -689,14 +693,27 @@ TextureCache::Texture::~Texture() {
 void TextureCache::Texture::MakeUpToDateAndWatch(
     const std::unique_lock<std::recursive_mutex>& global_lock) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
-  if (base_outdated_) {
+  // Port 2046 (brazuca-nx, xsaja, 2026-12-28; its missing letters): the CPU may write the texture's memory behind its upload and before the
+  // watch below stands. (A game draws a letter into its font's texture row by row: the first row's fault has the texture uploaded again
+  // within the millisecond, while the next rows are being written.) The shared memory then has those pages invalid, but no watch fires, and the
+  // texture would count as up to date with half a letter in it until something else is written there. Under the global lock, held here and
+  // by the invalidation, a part whose range is no longer valid as a whole stays outdated and unwatched: loaded again at its next use.
+  const auto WrittenDuringLoad = [&](uint32_t start, uint32_t length) {
+    if (!REXCVAR_GET(texture_load_race_reload) || key().scaled_resolve || shared_memory.IsRangeValid(start, length)) {
+      return false;
+    }
+    texture_cache().texture_became_outdated_.store(true, std::memory_order_release);
+    LogAction("Written during its load");
+    return true;
+  };
+  if (base_outdated_ && !WrittenDuringLoad(key().base_page << 12, GetGuestBaseSize())) {
     assert_not_zero(GetGuestBaseSize());
     base_outdated_ = false;
     base_watch_handle_ = shared_memory.WatchMemoryRange(
         key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
     outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
   }
-  if (mips_outdated_) {
+  if (mips_outdated_ && !WrittenDuringLoad(key().mip_page << 12, GetGuestMipsSize())) {
     assert_not_zero(GetGuestMipsSize());
     mips_outdated_ = false;
     mips_watch_handle_ = shared_memory.WatchMemoryRange(

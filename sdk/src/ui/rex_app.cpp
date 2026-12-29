@@ -18,6 +18,8 @@
 #include <rex/ui/flags.h>
 #include <rex/kernel/crt/heap.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/no_throw.h>  // port 2071
+#include <rex/filesystem/rename_rule.h>  // port 1574
 #include <rex/logging/sink.h>
 #include <rex/logging.h>
 #include <rex/ui/overlay/achievement_toast.h>
@@ -38,6 +40,7 @@
 #include <rex/system/achievement_manager.h>
 #include <rex/system/gpu_plugin.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/user_module.h>  // port 1259
 #include <rex/system/xthread.h>
 #include <rex/ui/graphics_provider.h>
 #include <rex/ui/keybinds.h>
@@ -230,14 +233,15 @@ bool ReXApp::SetupEnvironment() {
   // Load config FIRST so log cvars have final values. The application's built-in defaults go first; the config
   // file overrides them key by key. sa2-nx: without a config file, the application's default one is written first,
   // so the player has a file to edit.
+  rex::filesystem::PutBackReplaced(config_path_);  // port 1574: the settings the game menu was writing when the power went
   if (const std::string_view default_file = DefaultConfigFile();
-      !default_file.empty() && !config_path_.empty() && !std::filesystem::exists(config_path_)) {
+      !default_file.empty() && !config_path_.empty() && rex::filesystem::Missing(config_path_)) {
     std::ofstream out(config_path_, std::ios::binary);
     out.write(default_file.data(), std::streamsize(default_file.size()));
   }
   if (const std::string_view built_in = BuiltInConfig(); !built_in.empty())
     rex::cvar::LoadConfigString(built_in, "built-in defaults");
-  if (std::filesystem::exists(config_path_))
+  if (!rex::filesystem::Missing(config_path_))
     rex::cvar::LoadConfig(config_path_);
 #if REX_PLATFORM_SWITCH
   RexBootMarksDecideNow();  // port 682: the key as the toml sets it (main ran before the toml was loaded)
@@ -305,12 +309,12 @@ bool ReXApp::SetupEnvironment() {
   // Port 193 (TFU-nx's): said at info level, and a parse failure as an error, so a log always shows which settings ran.
   if (!rex::cvar::LastConfigError().empty())
     REXLOG_ERROR("CONFIG NOT LOADED (every setting in it ignored): {}", rex::cvar::LastConfigError());
-  else if (std::filesystem::exists(config_path_))
+  else if (!rex::filesystem::Missing(config_path_))
     REXLOG_INFO("Loaded config: {}", config_path_.string());
+  else  // port 1259 (kanelynch-nx, gracemeria-nx, BAO-NX): port 565's line stood between, and this was said on every run
+    REXLOG_INFO("No config file at {}: defaults", config_path_.string());
   if (!toml_roots_said.empty())  // port 565
     REXLOG_INFO("Data roots from the config file (config_toml_data_roots):{}", toml_roots_said);
-  else
-    REXLOG_INFO("No config file at {}: defaults", config_path_.string());
 
   REXLOG_DEBUG("{} starting", GetName());
   if (!game_data_root_.empty()) {
@@ -460,6 +464,15 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     return false;
   }
 
+  // Port 1259 (gracemeria-nx): a wrong XEX (a title update that is missing) is said, not run into.
+  if (auto module = runtime_->kernel_state()->GetExecutableModule()) {
+    if (const std::string wrong = ValidateXexEntryPoint(module->entry_point()); !wrong.empty()) {
+      REXLOG_ERROR("{}", wrong);
+      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, wrong);
+      return false;
+    }
+  }
+
   OnPostLoadXexImage();
 
   if (ppc_info_.rexcrt_heap) {
@@ -549,9 +562,7 @@ bool ReXApp::SetupPresentation() {
     }
     window_->SetPresenter(presenter);
   } else if (!graphics_system || !graphics_system->presenter()) {
-    // nfsmw-nx (its SDK of 19/10, Deko3D-NFSMW; rebase 2026-12-02): also a graphics system with no presenter (NFSMW's
-    // Direct3D-level renderer's, which only gives the guest its vblank and registers): the app presents by itself, as
-    // in detached mode. Without it NFSMW's menus, panels and settings (L+R) had no ImGui to draw with.
+    // Port 1280 (nfsmw-nx): also a graphics system without a presenter (it only gives the guest its vblank).
     // Detached mode: the app brings its own renderer and drives its own paint
     // loop. ReXApp owns the returned drawer via immediate_drawer_.
     immediate_drawer_ = OnCreateImmediateDrawer();
@@ -598,21 +609,21 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
       debug_overlay_->SetPositionFile(config_path_.parent_path() / "overlay_debug.txt");
 #endif
     }
-  });
+  }, rex::ui::BindOpens::kDeveloper);
   rex::ui::RegisterBind("bind_console", "Backtick", "Toggle console overlay", [this] {
     if (console_overlay_) {
       console_overlay_.reset();
     } else {
       console_overlay_ = std::make_unique<ui::ConsoleDialog>(imgui_drawer_.get(), log_sink_);
     }
-  });
+  }, rex::ui::BindOpens::kDeveloper);
   rex::ui::RegisterBind("bind_settings", "F4", "Toggle settings overlay", [this] {
     if (settings_overlay_) {
       settings_overlay_.reset();
     } else {
       settings_overlay_ = std::make_unique<ui::SettingsDialog>(imgui_drawer_.get(), config_path_);
     }
-  });
+  }, rex::ui::BindOpens::kDeveloper);
   rex::ui::RegisterBind("bind_achievements", "F7", "Toggle achievements overlay", [this] {
     if (achievements_overlay_) {
       achievements_overlay_.reset();

@@ -51,6 +51,7 @@ public:
 
       Edge(Node *dst, Node *src, Type kind);
       ~Edge() { unlink(); }
+      NV50_IR_POOLED_CLASS  // port 1186
 
       inline Node *getOrigin() const { return origin; }
       inline Node *getTarget() const { return target; }

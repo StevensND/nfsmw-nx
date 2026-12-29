@@ -356,6 +356,15 @@ bool TruncateOpenFile(const std::filesystem::path& path) {
   std::lock_guard<std::mutex> lock(shared.mutex);
   return ftruncate(shared.fd, 0) == 0;
 }
+
+// Port 1505 (host code round, 2026-12-27): a handle's end on a shared file, once (a class has two destructors in the machine code).
+[[gnu::noinline]] static void LetGo(SharedHostFile* shared) {
+  std::lock_guard<std::mutex> registry(g_shared_files_mutex);
+  if (--shared->references == 0) {
+    close(shared->fd);
+    g_shared_files.erase(shared->key);
+  }
+}
 #else
 void SetReadOnlyGameRoot(const std::filesystem::path&) {}
 #endif
@@ -372,11 +381,7 @@ class PosixFileHandle : public FileHandle {
   ~PosixFileHandle() override {
 #if defined(__SWITCH__)
     if (shared_) {
-      std::lock_guard<std::mutex> registry(g_shared_files_mutex);
-      if (--shared_->references == 0) {
-        close(shared_->fd);
-        g_shared_files.erase(shared_->key);
-      }
+      LetGo(shared_);
       return;
     }
 #endif
@@ -647,6 +652,23 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path
   return std::make_unique<PosixFileHandle>(path, handle);
 }
 
+// Port 1505: what stat says of an entry, for GetInfo and ListFiles.
+static void TakeStat(FileInfo& info, const struct stat& st, bool is_dir) {
+  info.type = is_dir ? FileInfo::Type::kDirectory : FileInfo::Type::kFile;
+  info.total_size = is_dir ? 0 : st.st_size;
+  info.create_timestamp = convertUnixtimeToWinFiletime(st.st_ctime);
+  info.access_timestamp = convertUnixtimeToWinFiletime(st.st_atime);
+  info.write_timestamp = convertUnixtimeToWinFiletime(st.st_mtime);
+}
+
+// Port 1505: an entry of a listing, made where it stays (ListFiles made it beside the list and copied its two paths), all fields 0.
+[[gnu::noinline]] static FileInfo& AddEntry(std::vector<FileInfo>& list, const std::filesystem::path& folder, const char* name) {
+  FileInfo& info = list.emplace_back();
+  info.name = name;
+  info.path = folder;
+  return info;
+}
+
 bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
   struct stat st;
 #if defined(__SWITCH__)
@@ -655,18 +677,9 @@ bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
   const bool have_info = stat(path.c_str(), &st) == 0;
 #endif
   if (have_info) {
-    if (S_ISDIR(st.st_mode)) {
-      out_info->type = FileInfo::Type::kDirectory;
-      out_info->total_size = 0;
-    } else {
-      out_info->type = FileInfo::Type::kFile;
-      out_info->total_size = st.st_size;
-    }
+    TakeStat(*out_info, st, S_ISDIR(st.st_mode));
     out_info->path = path.parent_path();
     out_info->name = path.filename();
-    out_info->create_timestamp = convertUnixtimeToWinFiletime(st.st_ctime);
-    out_info->access_timestamp = convertUnixtimeToWinFiletime(st.st_atime);
-    out_info->write_timestamp = convertUnixtimeToWinFiletime(st.st_mtime);
     return true;
   }
   return false;
@@ -700,12 +713,9 @@ std::vector<FileInfo> ListFilesQuick(const std::filesystem::path& path) {
         const FsDirectoryEntry& e = entries[size_t(i)];
         if (!std::strcmp(e.name, ".") || !std::strcmp(e.name, ".."))
           continue;
-        FileInfo info{};
-        info.name = e.name;
-        info.path = path;
+        FileInfo& info = AddEntry(result, path, e.name);
         info.type = e.type == FsDirEntryType_Dir ? FileInfo::Type::kDirectory : FileInfo::Type::kFile;
         info.total_size = info.type == FileInfo::Type::kFile && e.file_size > 0 ? size_t(e.file_size) : 0;
-        result.push_back(std::move(info));
       }
     }
     fsDirClose(&dir);
@@ -729,9 +739,7 @@ std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
       continue;
     }
 
-    FileInfo info;
-
-    info.name = ent->d_name;
+    FileInfo& info = AddEntry(result, path, ent->d_name);
     static const bool stat_type = REXCVAR_GET(deadpool_listfiles_stat_type);
     struct stat st;
     bool is_dir;
@@ -743,18 +751,7 @@ std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
       stat((path / info.name).c_str(), &st);
       is_dir = ent->d_type == DT_DIR;
     }
-    info.create_timestamp = convertUnixtimeToWinFiletime(st.st_ctime);
-    info.access_timestamp = convertUnixtimeToWinFiletime(st.st_atime);
-    info.write_timestamp = convertUnixtimeToWinFiletime(st.st_mtime);
-    info.path = path;
-    if (is_dir) {
-      info.type = FileInfo::Type::kDirectory;
-      info.total_size = 0;
-    } else {
-      info.type = FileInfo::Type::kFile;
-      info.total_size = st.st_size;
-    }
-    result.push_back(info);
+    TakeStat(info, st, is_dir);
   }
   closedir(dir);
   return result;

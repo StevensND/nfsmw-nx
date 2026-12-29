@@ -3,6 +3,17 @@
  */
 #include "renut_engine/gpu/overlay/overlay_ui.h"
 
+#if !defined(_WIN32)
+// Port 1448 (host code round, 2026-12-27): no window whose messages the overlay takes: Start says so, and nothing is built,
+// drawn or kept (overlay_ui.h). The rest of the file is Windows'.
+namespace renut::gpu::overlay {
+void AddDialog(Dialog *) {}
+void RemoveDialog(Dialog *) {}
+bool Start(UIThreadRunner) { return false; }
+void Stop() {}
+}  // namespace renut::gpu::overlay
+#else
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -577,3 +588,4 @@ void DrawLocked(plume::RenderCommandList *cmd, uint32_t width, uint32_t height) 
 }
 
 } // namespace renut::gpu::overlay
+#endif  // _WIN32

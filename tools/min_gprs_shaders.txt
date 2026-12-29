@@ -1,0 +1,5 @@
+# Port 1206 (fh1-nx, KazekiKitten, 2026-12-26): pixel shaders whose program header asks for at least this many registers, so
+# that fewer warps run at once (tools/deko3d_glsl_opt.py pass mingprs, uam's DK_MIN_GPRS): a hash and 1 to 255 a line. The
+# pixels are the same. For passes of many fetches a pixel (blurs, ambient occlusion, depth of field); measure on the
+# console with 64 and 96. After a change: the DKSH cache of the named shaders again.
+#   0123456789ABCDEF 64

@@ -2,7 +2,9 @@
 #include "profiler/switch_cpu_profiler.h"
 
 #include <rex/kernel/guest_block_hook.h> // game-code batch 4, idea 256
+#include <rex/cold_sort.h>  // port 1499
 #include <rex/system/wait_registry.h>
+#include <rex/table_at_need.h>  // port 1921
 
 #include <switch.h>
 #include <sys/stat.h>
@@ -25,6 +27,8 @@ extern "C" size_t RexGuestCallChains(char* out, size_t cap);
 
 namespace
 {
+    using os::switch_cpu_profiler::Append;
+
     constexpr uint64_t POLL_NS = 250'000'000ull;
     constexpr uint64_t REDUMP_NS = 2'000'000'000ull;
     constexpr uint64_t HITCH_NS = 100'000'000ull;          // a frame slower than this is a hitch
@@ -87,7 +91,8 @@ namespace
     };
 
     Capture g_captures[MAX_THREADS];
-    uint8_t g_stacks[MAX_THREADS][STACK_COPY_BYTES];
+    using StackCopy = uint8_t[STACK_COPY_BYTES];
+    rex::TableAtNeed<StackCopy, MAX_THREADS> g_stackCopies; // port 1921: 1 MB, made by Start (a stall's dump allocates nothing for them)
     os::switch_cpu_profiler::ThreadInfo g_threads[MAX_THREADS];
 
     struct TicksSeen
@@ -165,9 +170,9 @@ namespace
                     info.type != MemType_Io && (info.perm & Perm_R) != 0)
                 {
                     const uint64_t end = std::min<uint64_t>(info.addr + info.size, sp + STACK_COPY_BYTES);
-                    if (end > sp)
+                    if (end > sp && g_stackCopies.Made() != nullptr)
                     {
-                        memcpy(g_stacks[i], reinterpret_cast<const void*>(sp), size_t(end - sp));
+                        memcpy(g_stackCopies.Made()[i], reinterpret_cast<const void*>(sp), size_t(end - sp));
                         capture.stackBase = sp;
                         capture.stackBytes = size_t(end - sp);
                     }
@@ -180,12 +185,8 @@ namespace
 
     void AppendOffset(std::string& out, uint64_t address)
     {
-        char text[32];
-        if (InModule(address))
-            snprintf(text, sizeof(text), " +0x%07llx", (unsigned long long)(address - g_base));
-        else
-            snprintf(text, sizeof(text), " 0x%llx", (unsigned long long)address);
-        out += text;
+        const bool in = InModule(address);
+        Append(out, in ? " +0x%07llx" : " 0x%llx", (unsigned long long)(in ? address - g_base : address));
     }
 
     const char* TypeName(uint32_t type)
@@ -195,33 +196,39 @@ namespace
         return type < sizeof(names) / sizeof(names[0]) ? names[type] : "object";
     }
 
+    // Port 1508: the name of a thread just captured, by its handle; nullptr when it is none of them (0 is no thread).
+    const char* NameOf(uint32_t handle, size_t threadCount)
+    {
+        for (size_t t = 0; handle != 0 && t < threadCount; t++)
+        {
+            if (g_captures[t].handle == handle)
+                return g_captures[t].name;
+        }
+        return nullptr;
+    }
+
     // blur-nx (2026-11-14): every guest thread blocked in a wait right now (rex/system/wait_registry.h), the longest
     // first, named from the threads just captured.
-    void AppendWaits(std::string& out, size_t threadCount, double sinceReadS)
+    [[gnu::cold]] void AppendWaits(std::string& out, size_t threadCount, double sinceReadS)
     {
         namespace wr = rex::system::waitreg;
         const uint64_t nowNs = wr::NowNs();
         const size_t n = wr::CopyWaits(g_waitViews, MAX_WAITS);
-        std::sort(g_waitViews, g_waitViews + n,
+        rex::ColdSort(g_waitViews, g_waitViews + n,
             [](const wr::WaitView& a, const wr::WaitView& b) { return a.since_ns < b.since_ns; });
 
-        char line[384];
-        snprintf(line, sizeof(line), "[stall]   guest waits blocked now: %zu; file reads so far %llu (%.1f MB), the last %.1f s ago\n",
+        Append(out, "[stall]   guest waits blocked now: %zu; file reads so far %llu (%.1f MB), the last %.1f s ago\n",
             n, (unsigned long long)wr::FileReads(), double(wr::FileReadBytes()) / 1e6, sinceReadS);
-        out += line;
         out += wr::DescribeCritSecWaits();  // Port 678 (prototype-nx, 2026-11-28): the blocked critical sections and owners
         for (size_t i = 0; i < n; i++)
         {
             const wr::WaitView& w = g_waitViews[i];
-            char who[64];
-            snprintf(who, sizeof(who), "thread 0x%x", w.host_thread);
-            for (size_t t = 0; t < threadCount; t++)
+            char number[24];
+            const char* who = NameOf(w.host_thread, threadCount);
+            if (who == nullptr)
             {
-                if (g_captures[t].handle == w.host_thread && w.host_thread != 0)
-                {
-                    snprintf(who, sizeof(who), "%.47s", g_captures[t].name);
-                    break;
-                }
+                snprintf(number, sizeof(number), "thread 0x%x", w.host_thread);
+                who = number;
             }
             char what[96];
             if (w.kind == wr::kWaitAny || w.kind == wr::kWaitAll)
@@ -236,13 +243,11 @@ namespace
             else
                 snprintf(timeout, sizeof(timeout), "timeout %lld ms", (long long)w.timeout_ms);
             const double forS = nowNs > w.since_ns ? double(nowNs - w.since_ns) / 1e9 : 0.0;
-            snprintf(line, sizeof(line), "[stall]     %s waits on %s for %.1f s, %s", who, what, forS, timeout);
-            out += line;
+            Append(out, "[stall]     %s waits on %s for %.1f s, %s", who, what, forS, timeout);
             if (w.guest[0])  // port 167 (from fnxf_xiii): who in the game waits
             {
-                snprintf(line, sizeof(line), "; guest LR 0x%08x, callers 0x%08x 0x%08x 0x%08x 0x%08x", w.guest[0],
+                Append(out, "; guest LR 0x%08x, callers 0x%08x 0x%08x 0x%08x 0x%08x", w.guest[0],
                     w.guest[1], w.guest[2], w.guest[3], w.guest[4]);
-                out += line;
             }
 
             // Port 592 (Theft4-NX U45): an event inside a guest RTL_CRITICAL_SECTION (RtlEnterCriticalSection's slow
@@ -252,25 +257,15 @@ namespace
                 const wr::CritSecView cs = wr::ReadCriticalSection(w.object_guest, w.object_host);
                 if (cs.read && cs.fits)
                 {
-                    char ownerName[64];
-                    snprintf(ownerName, sizeof(ownerName), "not known: it has not blocked since the watchdog started");
-                    const uint32_t host = wr::HostThreadOfKthread(cs.owner);
-                    for (size_t t = 0; host != 0 && t < threadCount; t++)
-                    {
-                        if (g_captures[t].handle == host)
-                        {
-                            snprintf(ownerName, sizeof(ownerName), "%.47s", g_captures[t].name);
-                            break;
-                        }
-                    }
-                    snprintf(line, sizeof(line), "; at 0x%08x, a critical section: lock count %d, recursion %d, owner "
+                    const char* ownerName = NameOf(wr::HostThreadOfKthread(cs.owner), threadCount);
+                    if (ownerName == nullptr)
+                        ownerName = "not known: it has not blocked since the watchdog started";
+                    Append(out, "; at 0x%08x, a critical section: lock count %d, recursion %d, owner "
                         "KTHREAD 0x%08x (%s)", w.object_guest, cs.lock_count, cs.recursion, cs.owner, ownerName);
-                    out += line;
                 }
                 else if (cs.read && cs.lock_count == -1 && cs.owner == 0)
                 {
-                    snprintf(line, sizeof(line), "; at 0x%08x, a critical section free now", w.object_guest);
-                    out += line;
+                    Append(out, "; at 0x%08x, a critical section free now", w.object_guest);
                 }
             }
 
@@ -282,28 +277,19 @@ namespace
                 if (s.sets != 0)
                 {
                     const bool after = s.last_set_ns > w.since_ns;
-                    snprintf(line, sizeof(line), "; set or released %u times, the last %.1f s ago, %s", s.sets,
+                    Append(out, "; set or released %u times, the last %.1f s ago, %s", s.sets,
                         nowNs > s.last_set_ns ? double(nowNs - s.last_set_ns) / 1e9 : 0.0,
                         after ? "AFTER the wait began (missed, or another waiter took it)" : "before the wait began");
-                    out += line;
                     // Port 678 (prototype-nx, 2026-11-28): who released it last, and from where in the game
-                    char by[64] = "?";
-                    for (size_t t = 0; t < threadCount; t++)
-                        if (g_captures[t].handle == s.last_set_thread && s.last_set_thread != 0)
-                        {
-                            snprintf(by, sizeof(by), "%.47s", g_captures[t].name);
-                            break;
-                        }
-                    snprintf(line, sizeof(line), " (the last by %s, guest LR 0x%08x)", by, s.last_set_lr);
-                    out += line;
+                    const char* by = NameOf(s.last_set_thread, threadCount);
+                    Append(out, " (the last by %s, guest LR 0x%08x)", by != nullptr ? by : "?", s.last_set_lr);
                 }
                 else
                     out += "; never set or released";
                 if (s.resets != 0)
                 {
-                    snprintf(line, sizeof(line), "; reset %u times, the last %.1f s ago", s.resets,
+                    Append(out, "; reset %u times, the last %.1f s ago", s.resets,
                         nowNs > s.last_reset_ns ? double(nowNs - s.last_reset_ns) / 1e9 : 0.0);
-                    out += line;
                 }
             }
             out += '\n';
@@ -311,7 +297,7 @@ namespace
     }
 
     // header: what triggered the dump ("#3 dump 1: no frame for 2.0 s ...").
-    void Dump(const char* header, double sinceReadS)
+    [[gnu::cold]] void Dump(const char* header, double sinceReadS)
     {
         const size_t count = os::switch_cpu_profiler::CopyThreads(g_threads, MAX_THREADS);
         CaptureThreads(count);
@@ -319,10 +305,8 @@ namespace
         // Everything is running again from here on.
         std::string out;
         out.reserve(16384);
-        char line[384];
-        snprintf(line, sizeof(line), "[stall] %s; module base 0x%llx; run tools/switch-cpu-profile.py on this log to name the "
+        Append(out, "[stall] %s; module base 0x%llx; run tools/switch-cpu-profile.py on this log to name the "
             "offsets\n", header, (unsigned long long)g_base);
-        out += line;
 
         if (g_reporter != nullptr)
         {
@@ -337,9 +321,8 @@ namespace
             const uint64_t previous = PreviousTicks(capture.handle, capture.ticks);
             const double ranMs = double(armTicksToNs(capture.ticks - previous)) / 1e6;
 
-            snprintf(line, sizeof(line), "[stall]   %s: %s, %.1f ms of CPU since the last look", capture.name,
+            Append(out, "[stall]   %s: %s, %.1f ms of CPU since the last look", capture.name,
                 !capture.paused ? "not paused" : !capture.contextRead ? "no context" : "paused", ranMs);
-            out += line;
 
             if (capture.contextRead)
             {
@@ -358,8 +341,7 @@ namespace
                     const uint32_t svc = (at & 0xFFE0001Fu) == 0xD4000001u ? at : previous;
                     if ((svc & 0xFFE0001Fu) == 0xD4000001u)
                     {
-                        snprintf(line, sizeof(line), "; in svc 0x%02x", (svc >> 5) & 0xFFFF);
-                        out += line;
+                        Append(out, "; in svc 0x%02x", (svc >> 5) & 0xFFFF);
                     }
                 }
 
@@ -371,10 +353,11 @@ namespace
                 // Frame-pointer chain (the port's code keeps frame pointers; recompiled game code does not).
                 out += "; frames";
                 uint64_t fp = capture.context.fp;
+                const uint8_t* const stackCopy = g_stackCopies.Made() != nullptr ? g_stackCopies.Made()[i] : nullptr; // (none: 0 bytes of it)
                 for (int depth = 0; depth < MAX_FRAMES; depth++)
                 {
                     uint64_t nextFp, returnAddress;
-                    if (!StackRead(capture, g_stacks[i], fp, nextFp) || !StackRead(capture, g_stacks[i], fp + 8, returnAddress) ||
+                    if (!StackRead(capture, stackCopy, fp, nextFp) || !StackRead(capture, stackCopy, fp + 8, returnAddress) ||
                         returnAddress == 0)
                     {
                         break;
@@ -391,7 +374,7 @@ namespace
                 for (size_t offset = 0; offset + 8 <= capture.stackBytes && found < MAX_STACK_ADDRESSES; offset += 8)
                 {
                     uint64_t value;
-                    memcpy(&value, g_stacks[i] + offset, sizeof(value));
+                    memcpy(&value, stackCopy + offset, sizeof(value));
                     if (IsReturnAddress(value))
                     {
                         AppendOffset(out, value);
@@ -567,6 +550,10 @@ void os::switch_stall_watch::Start(double seconds, double quiet_seconds, bool wa
         g_triggerPath += "stall_dump";
         unlink(g_triggerPath.c_str()); // one left from an earlier run is not a request
     }
+
+    if (g_stackCopies.Get() == nullptr) // port 1921
+        os::switch_cpu_profiler::WriteLogF("Stall watchdog: no memory for the stacks' copies (%llu KB): the dumps go without the callers\n",
+            (unsigned long long)(g_stackCopies.kBytes >> 10));
 
     // Above the game's threads (0x1C-0x3B), like the CPU sampler, so a busy thread cannot hide the stall; it
     // sleeps between looks.

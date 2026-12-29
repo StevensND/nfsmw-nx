@@ -130,7 +130,7 @@ void append(std::vector<std::uint32_t>& target, const std::span<const std::uint3
 
 }
 
-ErrorCode build(const Config& config, Graph& out) {
+[[gnu::cold]] ErrorCode build(const Config& config, Graph& out) {
     out = Graph{};
 
     if (config.generated_frames == 0 || config.generated_frames > max_generated_frames) {

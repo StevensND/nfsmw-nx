@@ -37,8 +37,11 @@ extern bool
 _mesa_glsl_has_builtin_function(_mesa_glsl_parse_state *state,
                                 const char *name);
 
-extern gl_shader *
-_mesa_glsl_get_builtin_function_shader(void);
+/* Port 1940: the built-in function of that name (made now if none has named it
+ * before; after _mesa_glsl_initialize_builtin_functions()), or NULL.
+ */
+extern ir_function *
+_mesa_glsl_get_builtin_function(const char *name);
 
 extern ir_function_signature *
 _mesa_get_main_function_signature(glsl_symbol_table *symbols);

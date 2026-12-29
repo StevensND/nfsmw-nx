@@ -39,7 +39,7 @@ class NullDevice : public Device {
 
   // STFC/cache code seems to require the product of the next two to equal
   // 0x10000
-  uint32_t sectors_per_allocation_unit() const override { return 0x80; }
+  uint32_t sectors_per_allocation_unit() const override;  // port 1258: filesystem_null_device_sectors, 0x80
 
   // STFC requires <= 0x1000
   uint32_t bytes_per_sector() const override { return 0x200; }

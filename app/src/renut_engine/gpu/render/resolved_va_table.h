@@ -15,7 +15,9 @@
 
 #include <atomic>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace renut::gpu::thumbnail {
 
@@ -96,6 +98,24 @@ inline uint32_t GuestPixelWord(uint32_t word, uint32_t endian) {
   else if (endian == 3)
     v = (v << 16) | (v >> 16);  // 16in32
   return v;
+}
+
+// The texels [x1, x2) x [y1, y2) of a read-back ('words', rows of 'width') into a level of 32-bit texels, 'level_bytes' bytes at
+// 'dest'; 'at' says at which byte a texel lies. How many lay outside the level and were left out.
+template <typename At>
+inline uint32_t StoreTexels(uint8_t* dest, uint64_t level_bytes, const uint32_t* words, uint32_t width, uint32_t x1, uint32_t y1, uint32_t x2,
+                            uint32_t y2, uint32_t endian, At at) {
+  uint32_t outside = 0;
+  for (uint32_t y = y1; y < y2; ++y)
+    for (uint32_t x = x1; x < x2; ++x) {
+      const uint32_t v = GuestPixelWord(words[size_t(y) * width + x], endian);
+      const uint64_t byte = at(x, y);
+      if (byte + 4 > level_bytes)
+        ++outside;
+      else
+        std::memcpy(dest + byte, &v, 4);
+    }
+  return outside;
 }
 
 }  // namespace renut::gpu::thumbnail

@@ -7,12 +7,23 @@
 #endif
 #include <rex/latched_switch.h>  // port 459
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
+#include "renut_engine/gpu/banjo_renut_checks.h"  // port 1091: QueueKickFlush
 #include "renut_engine/gpu/ssasr_host50.h"  // ssasr-nx (2026-11-26, batch 4)
+#include "renut_engine/gpu/backend/cold_start.h"      // port 1889
 #include "renut_engine/gpu/backend/latched_switch.h"  // ssasr-nx (2026-11-27, loads batch L107)
 #include "renut_engine/gpu/backend/delta_layout_guard.h"  // port 391 (2026-11-28)
+#include "renut_engine/gpu/backend/delta_write.h"         // port 1411
+#include "renut_engine/gpu/backend/direct_turn.h"         // port 1818
+#include "renut_engine/gpu/backend/held_push.h"           // port 1871
+#include "renut_engine/gpu/backend/held_record_rule.h"    // tt_begin_held
+#include "renut_engine/gpu/backend/immediate_run_rule.h"  // port 1760
+#include "renut_engine/gpu/backend/draw_stream.h"         // port 1630
+#include "renut_engine/gpu/backend/load_word.h"           // port 1412
 #include "renut_engine/gpu/backend/unmarked_groups.h"  // port 834 (pes13-nx)
 #include "renut_engine/gpu/backend/marked_compare_rule.h"  // port 594
+#include "renut_engine/gpu/backend/capture_pool_rule.h"  // port 1440
 #include "renut_engine/gpu/render/draw.h"  // port 601 (kanelynch-nx): kDeviceOwnDeclarationBegin / End
+#include "renut_engine/gpu/render/ask_ahead.h"  // port 1831
 
 #include <algorithm>
 #include <array>
@@ -26,6 +37,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <chrono>
 #include <string>
@@ -44,8 +56,10 @@
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"  // banjo-nx (2026-11-23): TileCount, Flags (banjo_renut_tile_twin_merge)
+#include "renut_engine/gpu/d3d/code_ahead.h"  // port 1720
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
+#include "renut_engine/gpu/render/resolve_readback_rule.h"  // port 1721
 #include "renut_engine/gpu/render/surfaces.h"  // blur-nx (2026-11-10, port 76; its key 215): StackHeaderSet
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
@@ -55,6 +69,7 @@
 REXCVAR_DECLARE(bool, blur_renut_flush_fast_local);  // blur-nx (2026-11-17): defined in guest/command_buffers.cpp
 REXCVAR_DECLARE(bool, banjo_renut_host_packets);     // pgr4-nx (2026-12-07): defined in render/draw.cpp
 REXCVAR_DECLARE(bool, renut_binding_probes_relaxed);  // renut-ultimate (2026-12-18, A/B 705): d3d/hooks/shader.cpp
+REXCVAR_DECLARE(bool, renut_index_copy_at_draw);      // port 1097: d3d/hooks/draw.cpp
 
 // banjo-nx (2026-10-20, from sa2-nx): see SnapshotKind below.
 REXCVAR_DEFINE_BOOL(banjo_renut_snapshot_deltas, true, "Banjo/Enhancements",
@@ -207,17 +222,16 @@ REXCVAR_DEFINE_BOOL(banjo_renut_snapshot_deltas_verify, false, "Banjo/Enhancemen
                     "counts the draws whose rebuilt device differs from it in any byte (the 10 s \"[renut] device "
                     "snapshots\" line)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-#if defined(NFSMW_MOTOR_BASE)
-// nfsmw-nx (2026-12-09 night): see NfsmwTagChunks (MarkedDelta). Off by default since 2026-12-10: Heritage 25.0 / 27.7
-// FPS on against 27.4 off (noise), and CaptureDelta's share of the game thread rose (17.2 % against 12.1 %): the tag
-// tables' bit loops and the 22 always-compared chunks cost about what the NEON compare of all 43 saves.
-REXCVAR_DEFINE_BOOL(nfsmw_deltas_marcados, false, "NFSMW",
-                    "Each draw's delta compares only the device chunks NFSMW's dirty masks (m_Pending) name and those no mask "
-                    "covers, not all 43. The base's occasional check stays on (ssasr_renut_host50_mark_check)")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-#endif
 // Port 594 (Theft4-NX U45): see ReadAlwaysCompareBits.
-REXCVAR_DEFINE_STRING(ssasr_renut_host50_always_compare, "", "Banjo/Enhancements",
+#if defined(NFSMW_MOTOR_BASE)
+// nfsmw-nx (2026-12-11, 2026-12-29): the chunks Most Wanted's own code writes with no mark (recompiled code and its D3D's own
+// stores: nothing hooked marks them), as runs with renut_marks_learn found them. 0x3280 has the pixel shader's word and,
+// behind it, the vertex shader's copy (d3d_nfsmw.h).
+#define NFSMW_ALWAYS_COMPARE "0x2880,0x28C0,0x2C80,0x2E80,0x2EC0,0x2F40,0x30C0,0x3100,0x3180,0x3200,0x3280"
+#else
+#define NFSMW_ALWAYS_COMPARE ""
+#endif
+REXCVAR_DEFINE_STRING(ssasr_renut_host50_always_compare, NFSMW_ALWAYS_COMPARE, "Banjo/Enhancements",
                       "ssasr_renut_host50 #2 (the marked deltas): device chunk offsets compared at every delta, as "
                       "\"0x3140,0x3180\" (Theft4-NX's GTA IV): the chunks a game changes with no mark, which the sparse "
                       "check would otherwise find and turn the marked compare off for the run. Empty: none")
@@ -256,9 +270,9 @@ struct alignas(64) HostRoundFlags {  // renut-ultimate (2026-12-18): the round's
   int8_t binding_known = -1;     // A/B 724: bit 0 recorded binds on, bit 1 lock-free (-1: ask)
   bool marks_slot = false;       // A/B 726
   bool tags_off = false;         // A/B 728: g_tags_narrow found off
-  bool stack_first = false;      // A/B 730
   bool dev_from_line = false;    // A/B 732
   bool cap_line = false;         // A/B 733
+  u32 kick_draws = ~0u;          // port 1091: renut_kick_draws, latched by the first draw (~0: not yet)
   uint64_t cap = ~uint64_t(0);   // (A/B 733) renut_ring_backlog_cap, latched by the first draw (~0: not yet)
   // the third round (renut_host_round3, 735-749)
   bool dev_capture = false;      // A/B 737
@@ -272,6 +286,8 @@ struct alignas(64) HostRoundFlags {  // renut-ultimate (2026-12-18): the round's
   bool inline_rc = false;        // A/B 749
   // the fourth round's kept one (renut_host_round4; the split's 685, with 758 on the setter line)
   bool index_ahead = false;      // A/B 753
+  bool next_ahead = false;       // port 1591, A/B 646: CapturePool::TakeOne
+  bool begins_usual = false;     // port 1635: BeginImage's way (RefreshDrawHot)
 };
 static_assert(sizeof(HostRoundFlags) == 64, "the round's line stays one line");
 HostRoundFlags g_host_round;
@@ -296,18 +312,10 @@ HostRoundFlags g_host_round;
 // core, then read back by the render thread. A draw changes a few bindings, render states and constants: the deltas are
 // those. The chain's order is the queue's: deltas are made and queued under g_delta.mutex, and the render thread runs
 // the queue in order.
-enum class SnapshotKind : u8 { Whole, Rebase, Delta };
-
-// nfsmw-nx (2026-12-09, docs/motor-base-plan.md): NFSMW's vertex shader into a whole copy's slot (d3d_nfsmw.h:
-// SnapshotVertexShader); the base's lies inside the snapshot, copied with it.
-inline void PlaceVertexShader(u8 *snapshot, const u8 *device) {
-#if defined(NFSMW_MOTOR_BASE)
-  d3d::SnapshotVertexShader(snapshot, device);
-#else
-  (void)snapshot;
-  (void)device;
-#endif
-}
+// Port 1416 (host code round, 2026-12-27): DeltaAlone is a delta whose capture holds nothing else a draw reads (no
+// vertices, indices or stack headers of its own, not narrowed, not staged): the usual draw, told by this one byte.
+enum class SnapshotKind : u8 { Whole, Rebase, Delta, DeltaAlone };
+inline bool IsDelta(SnapshotKind kind) { return kind >= SnapshotKind::Delta; }
 
 // What a queued draw reads besides guest memory the game keeps until a fence.
 // ssasr-nx (2026-11-27, loads batch L122): what every draw writes on the game thread and reads on the render thread first,
@@ -315,7 +323,9 @@ inline void PlaceVertexShader(u8 *snapshot, const u8 *device) {
 // index storage, the stack headers' count); the clears' and resolves' arguments, the verify copy, the pool's byte count
 // and the narrowed device after them. A draw touched five lines of it before (0, 1, 2, the stack headers' at 4, the
 // narrowed flag's at 7). The render thread's give-back now writes only the cold line of 'held' (L93: CapturePool).
-struct DrawCapture {
+// Port 1417 (host code round, 2026-12-27): on a line's start, so that all the usual draw's item reads of it (RunCaptureItem:
+// the state's address, the call, the bind, the kind, the sizes) is on its first two lines (static_assert below).
+struct alignas(64) DrawCapture {
   std::vector<u8> state;  // the device, kDeviceSnapshotSize bytes (or a delta: SnapshotKind)
   DrawCall call;
   u32 binding = 0;  // halo3-nx (2026-11-03, banjo_renut_recorded_binds): the shader's bind at the draw (LastBindingOf)
@@ -338,10 +348,6 @@ struct DrawCapture {
   bool measured = false;
   u32 held = 0;  // bangaio-nx (2026-10-29): the bytes it holds, set when it goes back to the pool (CapturePool::Give)
   u32 delta_bytes = 0;  // pgr4-nx (2026-12-08, A/B 519): a delta's length as made (the ring item's prefetch), else 0
-  // nfsmw-nx (2026-12-09, docs/motor-base-plan.md): NFSMW's vertex shader word as the device held it (big-endian bytes).
-  // It lies past the snapshot (d3d_nfsmw.h): a whole copy carries it in its slot, a delta here, and the render thread
-  // puts it in its device copy's slot (DeviceOf).
-  u32 vertex_shader = 0;
   std::vector<u8> vertices, indices;
   // blur-nx (2026-11-13, #13, banjo_renut_deferred_narrow): a narrowed whole capture's device (allocated once per
   // pooled capture, not initialised: a narrowed capture writes every byte the render thread reads).
@@ -349,35 +355,23 @@ struct DrawCapture {
   // not after the clear's and resolve's arguments: CapturePool::Measure reads it at every queued draw, and that line was
   // otherwise cold (Measure's load of it was QueueDraw's most sampled instruction, 1.4 % of the main game thread).
   std::unique_ptr<u8[]> narrow;
+  // blur-nx (2026-11-13, #13's fix): the cache entries whose registers a narrowed capture holds (NarrowCheckLocked).
+  // Port 1583 (memory round 3, 2026-12-27): here, on the record's third line, the last one the ring asks for ahead
+  // (render_thread.cpp PrefetchNarrowed), not behind the clear's and resolve's arguments on its eighth: the check of every
+  // Begin*Vertices draw waited for the memory there (console: 0.25 % of the render thread's samples), and the drawing thread wrote to it.
+  const ShaderCacheEntry *narrow_vs = nullptr;
+  const ShaderCacheEntry *narrow_ps = nullptr;
   // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers): the headers of the stack surfaces bound
   // as targets when this draw, clear or resolve was captured (render/surfaces.h); count 0 nearly always.
   StackHeaderSet stack_headers;
   std::vector<u8> verify;  // banjo-nx (from sa2-nx): the whole device as well (banjo_renut_snapshot_deltas_verify)
-  // banjo-nx (2026-10-19, CPU proposal 23): a queued clear's or resolve's arguments. They come from the same pool as
-  // the draws' captures: each made three heap allocations on the game thread (its arguments, a device snapshot, a
-  // closure too large for std::function's own storage), freed on the render thread through the one malloc lock.
-  u32 flags = 0;
-  bool has_rect = false, has_color = false, has_dest_format = false;
-  ClearRect rect{};
-  float color[4] = {};
-  float depth = 0.0f;
-  u32 stencil = 0;
-  u32 dest_texture_va = 0, dest_level = 0, dest_slice = 0;
-  i32 dest_x = 0, dest_y = 0;
-  d3d::TextureFetchConstant dest_format{};
-  u32 resolve_targets[kResolveTargetWords] = {};  // blur-nx (2026-11-13, M-35): a resolve's device words (draw.h)
-#if defined(NFSMW_MOTOR_BASE)
-  float vp[16] = {};  // nfsmw-nx (2026-12-09, nfsmw_tapados): the resolve's view and its view-projection
-  bool vp_ok = false;
-  int vp_vista = -1;
-#endif
-  float clear_viewport[4] = {};                    // blur-nx (2026-11-13, #55): a clear's viewport (draw.h)
-  // blur-nx (2026-11-13, #13's fix): the cache entries whose registers a narrowed capture holds (NarrowCheckLocked).
-  const ShaderCacheEntry *narrow_vs = nullptr;
-  const ShaderCacheEntry *narrow_ps = nullptr;
   // ssasr-nx (2026-11-27, the thread batch T1): a staged rebase's device (the shadow's place: FinishStagedCapture).
   u32 staged_va = 0;
 };
+static_assert(offsetof(DrawCapture, delta_bytes) + 4 <= 128 && offsetof(DrawCapture, call) + sizeof(DrawCall) <= 128);
+// (port 1583: all a Begin*Vertices draw's item reads of it, on the three lines asked for ahead; the count is a StackHeaderSet's first word)
+static_assert(offsetof(DrawCapture, narrow_ps) + 8 <= 192 && offsetof(DrawCapture, stack_headers) + 4 <= 192 &&
+              offsetof(StackHeaderSet, count) == 0);
 
 // banjo-nx (banjo_renut_capture_pool): a draw's capture comes from a pool and goes back to it once the render thread
 // has drawn it. Each draw made three heap allocations on the game thread (the capture, its 12.7 KB device snapshot,
@@ -400,12 +394,28 @@ bool DeltasVerifyOn();
 // ssasr-nx (2026-11-27, the malloc census): captures made new (none in the pool) and deleted at a give (the pool full).
 std::atomic<uint64_t> g_pool_new{0}, g_pool_deleted{0};
 // deadpool-nx (deadpool_capture_binding_reset): a capture's binding cleared before its next use.
-inline bool BindingResetOn() {
+// pgr4-nx (A/B 548): through the switch table (a key: fixed, whichever thread fills it)
+RENUT_SWITCH_HOT(BindingResetOn, ::banjo::renut_gpu::kDsBindingReset)  // port 1440: its fill out of line, not in the pool's Take
+bool BindingResetOn_slow_() {
   static std::atomic<int8_t> latch{0};  // port 459: latched without a guard
-  // pgr4-nx (A/B 548): through the switch table (a key: fixed, whichever thread fills it)
-  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsBindingReset, [] {
-    return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(deadpool_capture_binding_reset)); });
-  });
+  return ::banjo::renut_gpu::DrawSwitchFill(
+      ::banjo::renut_gpu::kDsBindingReset,
+      ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(deadpool_capture_binding_reset)); }));
+}
+// pgr4-nx (2026-12-09, A/B 557): the render thread's give-back (every draw) reads the pool's switches from the
+// switch table, filled only there (CapturePoolOn takes the A/B half: a game thread's fill could land after a clear).
+// Port 1440 (host code round, 2026-12-27): their fills (once an A/B half) out of line.
+RENUT_SWITCH_HOT(RenderPoolOn, ::banjo::renut_gpu::kDsCapturePoolRt)
+bool RenderPoolOn_slow_() {
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsCapturePoolRt, banjo::renut_gpu::CapturePoolOn());
+}
+RENUT_SWITCH_HOT(RenderBatchesOn, ::banjo::renut_gpu::kDsCaptureBatchesRt)
+bool RenderBatchesOn_slow_() {
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsCaptureBatchesRt, CaptureBatchesOn());
+}
+RENUT_SWITCH_HOT(RenderBatchBigOn, ::banjo::renut_gpu::kDsGiveBatchBig)
+bool RenderBatchBigOn_slow_() {
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsGiveBatchBig, GiveBatchBigOn());
 }
 // pgr4-nx (2026-12-08): see CapturePool::Give.
 // Console e48 +1.0 % a draw (73 cycles, about one standard error, the old A/B's fixed order); measured again with the
@@ -417,7 +427,8 @@ REXCVAR_DEFINE_BOOL(renut_capture_give_readonly, true, "Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 RENUT_SWITCH_HOT(GiveReadonlyOn, ::banjo::renut_gpu::kDsGiveReadonly)  // pgr4-nx (2026-12-09, the inlining pass)
 bool GiveReadonlyOn_slow_() {
-  static const bool on = REXCVAR_GET(renut_capture_give_readonly);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_capture_give_readonly)); });
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsGiveReadonly, on && banjo::renut_gpu::g_ab_off_plain != 520);
 }
 // pgr4-nx (2026-12-09, A/B 570): a capture's 'measured', 'held' and 'big' as RunCaptureItem read them before the draw
@@ -477,7 +488,8 @@ public:
   // captures): the big ones are two kinds, a whole device's state and a Begin*Vertices draw's vertices, and the last
   // one was often the other kind. 'need' picks one of the right kind from the last eight when there is one.
   enum class BigNeed { kAny, kState, kVertices };
-  DrawCapture *TakeBig(BigNeed need = BigNeed::kAny) {
+  // Port 1568: 'chain_locked' as Take's: without N23 (off by default) a draw of the chain takes from the chain's list.
+  DrawCapture *TakeBig(BigNeed need = BigNeed::kAny, bool chain_locked = false) {
     if (::ssasr::host50::On(::ssasr::host50::N(23))) {
       std::lock_guard lock(mutex_);
       if (!big_.empty()) {
@@ -503,7 +515,7 @@ public:
         return capture;
       }
     }
-    return Take();
+    return Take(chain_locked);
   }
 
   // banjo-nx (2026-10-20, from sa2-nx): 'chain_locked' when the caller holds g_delta.mutex (the chain's draws): its batch is a plain
@@ -524,32 +536,47 @@ public:
     for (size_t off = 0; off < n; off += 64)
       __builtin_prefetch(data + off, 1, 3);
   }
-  DrawCapture *Take(bool chain_locked = false) {
-    if (CaptureBatchesOn() && chain_locked) {
+  // Port 1440 (host code round, 2026-12-27): the batch's refill (once in kBatch draws: the pool's lock, the lists'
+  // copies) and a new capture are functions of their own, not in the way every draw takes. The same steps in order.
+  [[gnu::noinline]] void RefillChainTaken() {
+    const size_t older = CaptureReuseOlder();  // pgr4-nx (A/B 604/605): outside the pool's lock
+    std::lock_guard lock(mutex_);
+    const size_t n = std::min(kBatch, free_.size());
+    if (older == 0 || free_.size() == n) [[likely]]
+      TakeLastLocked(free_, free_held_, n);
+    else
+      TakeOlderLocked(older, n);
+    if (n == 0 && !big_.empty()) [[unlikely]]  // ssasr-nx (batch 5 N23): the big ones rather than new captures
+      TakeLastLocked(big_, big_held_, std::min(kBatch, big_.size()));
+  }
+  // (Under mutex_, the chain's list empty.) A list's last n captures into chain_taken_, in their order.
+  void TakeLastLocked(std::vector<DrawCapture *> &list, std::vector<u32> &held, size_t n) {
+    chain_taken_.assign(list.end() - std::ptrdiff_t(n), list.end());
+    list.erase(list.end() - std::ptrdiff_t(n), list.end());
+    DropHeldLocked(held, n);
+  }
+  // pgr4-nx (A/B 604/605): 'older' captures before the end, or the list's first n when it is shorter
+  // (port 1440: renut_capture_reuse_older's way, 0 by default, out of the refill)
+  [[gnu::noinline, gnu::cold]] void TakeOlderLocked(size_t older, size_t n) {
+    const size_t start = free_.size() - n - std::min(older, free_.size() - n);
+    const auto at = free_.begin() + std::ptrdiff_t(start);
+    chain_taken_.assign(at, at + std::ptrdiff_t(n));
+    free_.erase(at, at + std::ptrdiff_t(n));
+    DropHeldRangeLocked(free_held_, start, n);
+  }
+  [[gnu::noinline, gnu::cold]] static DrawCapture *NewCapture() {  // (port 1440: the pool had none)
+    g_pool_new.fetch_add(1, std::memory_order_relaxed);  // ssasr-nx (the malloc census)
+    return new DrawCapture();
+  }
+  // Port 1440: the chain's draws (every draw) and the others (a clear, a resolve: the pool's lock) as two functions.
+  [[gnu::always_inline]] inline DrawCapture *Take(bool chain_locked = false) {
+    return chain_locked ? TakeChain() : TakeOne();
+  }
+  [[gnu::noinline]] DrawCapture *TakeChain() {
+    if (CaptureBatchesOn()) [[likely]] {
       std::vector<DrawCapture *> &taken = chain_taken_;
-      if (taken.empty()) {
-        const size_t older = CaptureReuseOlder();  // pgr4-nx (A/B 604/605): outside the pool's lock
-        std::lock_guard lock(mutex_);
-        const size_t n = std::min(kBatch, free_.size());
-        if (older == 0 || free_.size() == n) {
-          taken.assign(free_.end() - std::ptrdiff_t(n), free_.end());
-          free_.resize(free_.size() - n);
-          DropHeldLocked(free_held_, n);
-        } else {
-          // pgr4-nx (A/B 604/605): 'older' captures before the end, or the list's first n when it is shorter
-          const size_t start = free_.size() - n - std::min(older, free_.size() - n);
-          const auto at = free_.begin() + std::ptrdiff_t(start);
-          taken.assign(at, at + std::ptrdiff_t(n));
-          free_.erase(at, at + std::ptrdiff_t(n));
-          DropHeldRangeLocked(free_held_, start, n);
-        }
-        if (n == 0 && !big_.empty()) {  // ssasr-nx (batch 5 N23): the big ones rather than new captures
-          const size_t m = std::min(kBatch, big_.size());
-          taken.assign(big_.end() - std::ptrdiff_t(m), big_.end());
-          big_.resize(big_.size() - m);
-          DropHeldLocked(big_held_, m);
-        }
-      }
+      if (taken.empty()) [[unlikely]]
+        RefillChainTaken();
       if (!taken.empty()) {
         DrawCapture *capture = taken.back();
         taken.pop_back();
@@ -557,43 +584,125 @@ public:
         // bangaio-nx (2026-10-29, ARM): the next draw's capture, last written by the render thread on another core, is
         // fetched for writing while the game runs to that draw (its first lines read in CaptureDelta were a miss each
         // draw in the v4 console profile).
-        if (!taken.empty()) {
-          const char *next = reinterpret_cast<const char *>(taken.back());
-          __builtin_prefetch(next, 1);
-          __builtin_prefetch(next + 64, 1);
-          // (sasrt-nx's C8 fetched +256 too, the stack headers' count: it is on the third line now, L122)
-          __builtin_prefetch(next + 128, 1);
-        }
+        // (sasrt-nx's C8 fetched +256 too, the stack headers' count: it is on the third line now, L122)
+        if (!taken.empty())
+          AskCapture(taken.back());
         return capture;
       }
-      g_pool_new.fetch_add(1, std::memory_order_relaxed);  // ssasr-nx (the malloc census)
-      return new DrawCapture();
+      return NewCapture();
     }
+    return TakeOne();
+  }
+  // Port 1591 (memory round 3, 2026-12-27; renut_draw_lookups_ahead, A/B 646): TakeChain asks for the capture after the one it gives; here
+  // nobody did, and every Begin*Vertices draw waited for the memory at the first look into its own, under the pool's lock (console,
+  // Katamari's hub, HC14 and HC15: 23 of the drawing thread's 4,700 samples, ~10 us a frame). The next one of the list is asked for the
+  // same way (another thread may take it first: a hint), and the taken one is emptied behind the lock: it is this thread's alone by then.
+  [[gnu::noinline]] DrawCapture *TakeOne() {
+    DrawCapture *capture = nullptr;
+    const DrawCapture *next = nullptr;
     {
       std::lock_guard lock(mutex_);
       if (!free_.empty()) {
-        DrawCapture *capture = free_.back();
+        capture = free_.back();
         free_.pop_back();
         DropHeldLocked(free_held_, 1);
-        Fresh(*capture);  // L93
-        return capture;
+        if (g_host_round.next_ahead && !free_.empty())
+          next = free_.back();
       }
     }
-    g_pool_new.fetch_add(1, std::memory_order_relaxed);  // ssasr-nx (the malloc census)
-    return new DrawCapture();
+    if (!capture) [[unlikely]]
+      return NewCapture();
+    if (next)
+      AskCapture(next);
+    Fresh(*capture);  // L93
+    return capture;
   }
   // banjo-nx (2026-10-20, from sa2-nx): 'render_thread' from the render thread's items (only that thread then touches its batch; a
   // queue run inline at shutdown has the render thread gone).
   // bangaio-nx (2026-10-29): the captures the pool does not keep are deleted after its lock is let go (the frees take
   // the malloc lock, which the game thread's allocations wait on).
-  void Give(DrawCapture *capture, bool render_thread = false, const GiveHint *hint = nullptr) {
+  // Port 1440 (host code round, 2026-12-27): the give-back every draw makes (the render thread's, its size read before the
+  // draw, nothing written into the capture) is only a push into the list below; the batch's way into the pool
+  // (GiveBatch, once in 128) and every other give-back (GiveOther: Give as it was) are functions of their own.
+  // The function was 5,460 bytes with the pool's lock, its lists and the deletes between the push's instructions.
+  [[gnu::always_inline]] inline void Give(DrawCapture *capture, bool render_thread = false, const GiveHint *hint = nullptr) {
+    if (render_thread && hint && hint->measured) [[likely]] {
+      GiveDrawn(capture, *hint);
+      return;
+    }
+    GiveOther(capture, render_thread, hint);
+  }
+  size_t HeldBytesNow() const { return held_; }  // ssasr-nx (the malloc census; read without the lock)
+
+private:
+  // The three lines of a capture a draw writes and Fresh reads, asked for writing.
+  [[gnu::always_inline]] static void AskCapture(const DrawCapture *capture) {
+    const char *at = reinterpret_cast<const char *>(capture);
+    __builtin_prefetch(at, 1);
+    __builtin_prefetch(at + 64, 1);
+    __builtin_prefetch(at + 128, 1);
+  }
+  struct Given {  // pgr4-nx (2026-12-05): a given-back capture with its measured size and kind (Give)
+    DrawCapture *capture;
+    u32 held;
+    bool big;
+  };
+  // pgr4-nx (2026-12-10, renut_capture_give_batch_128, A/B 592): the render thread's give-back 128 at a time:
+  // the pool's lock (its line last the game thread's, which takes captures under it) was Give's hottest line in
+  // e138 (~0.5 % of the render thread at ~88 locks a frame); a quarter as many.
+  static constexpr size_t kGiveBatchBig = 128;  // pgr4-nx (A/B 592): the render thread's give-back (Give)
+  // Port 1440: the render thread's list, an array of the biggest batch's size with its count (a vector's growth, its
+  // three words and their reload after every push are gone; emptied at the latest when it is full).
+  struct GivenList {
+    u32 count = 0;
+    Given item[kGiveBatchBig];
+  };
+  [[gnu::always_inline]] inline void PushGiven(DrawCapture *capture, u32 held, bool big) {
+    // pgr4-nx (2026-12-09, A/B 572): the list on its own line (render_given_own_), not the one beside the game
+    // thread's chain_taken_ (the off half's).
+    GivenList &given = banjo::renut_gpu::g_ab_off_plain != 572 ? render_given_own_ : render_given_;
+    const u32 n = given.count;
+    Given &to = given.item[n];
+    to.capture = capture;
+    to.held = held;
+    to.big = big;
+    given.count = n + 1;
+    if (n + 1 >= (RenderBatchBigOn() ? u32(kGiveBatchBig) : u32(kBatch))) [[unlikely]] {
+      GiveBatch(given.item, n + 1);
+      given.count = 0;
+    }
+  }
+  [[gnu::noinline]] void GiveDrawn(DrawCapture *capture, const GiveHint &hint) {
+    if (capture && RenderPoolOn() && GiveReadonlyOn() && RenderBatchesOn()) [[likely]] {
+      PushGiven(capture, hint.held, hint.big);  // pgr4-nx (A/B 570): as read before the draw (nothing writes them in between)
+      return;
+    }
+    GiveOther(capture, true, &hint);
+  }
+  // n captures into the pool; those it does not keep are deleted after its lock is let go.
+  [[gnu::noinline, gnu::noclone]] void GiveBatch(Given *given, u32 n) {
+    const KeepRule rule = KeepRule::Now();  // read once, not under the lock a capture
+    {
+      std::lock_guard lock(mutex_);
+      for (u32 i = 0; i < n; ++i) {
+        Given &g = given[i];
+        if (KeepLocked(g.capture, g.held, g.big, rule))
+          g.capture = nullptr;
+      }
+    }
+    for (u32 i = 0; i < n; ++i) {
+      if (DrawCapture *const capture = given[i].capture) [[unlikely]]
+        Delete(capture);
+    }
+  }
+  [[gnu::noinline, gnu::cold]] static void Delete(DrawCapture *capture) {
+    g_pool_deleted.fetch_add(1, std::memory_order_relaxed);  // ssasr-nx (the malloc census)
+    delete capture;
+  }
+  [[gnu::noinline]] void GiveOther(DrawCapture *capture, bool render_thread, const GiveHint *hint) {
     if (!capture)
       return;
-    // pgr4-nx (2026-12-09, A/B 557): the render thread's give-back (every draw) reads the pool's switches from the
-    // switch table, filled only here (CapturePoolOn takes the A/B half: a game thread's fill could land after a clear).
-    if (render_thread ? ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsCapturePoolRt,
-                                                            [] { return banjo::renut_gpu::CapturePoolOn(); })
-                      : banjo::renut_gpu::CapturePoolOn()) {
+    if (render_thread ? RenderPoolOn() : banjo::renut_gpu::CapturePoolOn()) {
       if (!render_thread) {  // ssasr-nx (loads batch L93): the render thread's are emptied when taken again (Fresh)
         capture->vertices.clear();
         capture->indices.clear();
@@ -613,55 +722,20 @@ public:
       }
       if (!give_readonly)
         capture->measured = false;  // measured again when it is next queued
-      if (render_thread && ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsCaptureBatchesRt,
-                                                               [] { return CaptureBatchesOn(); })) {  // (A/B 557)
+      if (render_thread && RenderBatchesOn()) {
         // pgr4-nx (2026-12-05): its size and kind kept beside it, read here on the line the draw read: KeepLocked, 32
         // draws later, read them from each capture again (a line long gone from the cache by then).
-        // pgr4-nx (2026-12-09, A/B 572): the list on its own line (render_given_own_), not the one beside the game
-        // thread's chain_taken_ (the off half's).
-        std::vector<Given> &given = banjo::renut_gpu::g_ab_off_plain != 572 ? render_given_own_ : render_given_;
-        if (hint && measured)  // pgr4-nx (A/B 570): as read before the draw (nothing writes them in between)
-          given.push_back({capture, hint->held, hint->big});
-        else
-          given.push_back({capture, capture->held, capture->big});
-        // pgr4-nx (2026-12-10, renut_capture_give_batch_128, A/B 592): the render thread's give-back 128 at a time:
-        // the pool's lock (its line last the game thread's, which takes captures under it) was Give's hottest line in
-        // e138 (~0.5 % of the render thread at ~88 locks a frame); a quarter as many.
-        const size_t give_batch =
-            ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsGiveBatchBig, [] { return GiveBatchBigOn(); })
-                ? kGiveBatchBig
-                : kBatch;
-        if (given.size() < give_batch)
-          return;
-        const bool small = SmallCapturesOn();  // its guard and the A/B word read once, not under the lock a capture
-        {
-          std::lock_guard lock(mutex_);
-          for (Given &g : given) {
-            if (KeepLocked(g.capture, g.held, g.big, small))
-              g.capture = nullptr;
-          }
-        }
-        for (const Given &g : given) {
-          if (g.capture)
-            g_pool_deleted.fetch_add(1, std::memory_order_relaxed);  // ssasr-nx (the malloc census)
-          delete g.capture;
-        }
-        given.clear();
+        const bool hinted = hint && measured;  // pgr4-nx (A/B 570): as read before the draw (nothing writes them in between)
+        PushGiven(capture, hinted ? hint->held : capture->held, hinted ? hint->big : capture->big);
         return;
       }
-      const bool small = SmallCapturesOn();
-      {
-        std::lock_guard lock(mutex_);
-        if (KeepLocked(capture, capture->held, capture->big, small))
-          return;
-      }
+      Given one{capture, capture->held, capture->big};
+      GiveBatch(&one, 1);
+      return;
     }
-    g_pool_deleted.fetch_add(1, std::memory_order_relaxed);  // ssasr-nx (the malloc census)
-    delete capture;
+    Delete(capture);
   }
-  size_t HeldBytesNow() const { return held_; }  // ssasr-nx (the malloc census; read without the lock)
 
-private:
   // bangaio-nx (2026-10-29, banjo_renut_small_captures, A/B 82 here): the console's missile storm queued ~4,250 draws a frame.
   // At 2,048 the pool deleted the rest when the render thread gave them back, and the game thread made ~2,200 again a
   // frame: each a malloc, and a 12.9 KB zero-fill of its delta storage, under the one malloc lock that the render
@@ -688,22 +762,31 @@ private:
     return v;
   }
   static constexpr size_t kBatch = 32;      // banjo-nx (from sa2-nx): captures a thread takes or gives back at once
-  static constexpr size_t kGiveBatchBig = 128;  // pgr4-nx (A/B 592): the render thread's give-back (Give)
 
   static u32 HeldBytes(const DrawCapture &c) {
     return u32(sizeof(DrawCapture) + c.state.capacity() + c.vertices.capacity() + c.indices.capacity() +
                (DeltasVerifyOn() ? c.verify.capacity() : 0) + (c.narrow ? d3d::kDeviceSnapshotSize : 0));  // M7
   }
-  // Under mutex_; 'small': SmallCapturesOn.
+  // Port 1440 (host code round, 2026-12-27): what KeepLocked decides by, read before the pool's lock: two static guards
+  // and the host50 table were read under it for each of a batch's 128 captures. With small captures (SmallCapturesOn)
+  // the count's cap is kMaxFreeSmall and the bytes' cap holds from the first; without, MaxFree() and from kMaxFree on.
+  struct KeepRule {
+    bool by_kind;
+    PoolKeepRule pool;
+    static KeepRule Now() {
+      return {::ssasr::host50::On(::ssasr::host50::N(23)),
+              PoolKeepRule::Make(SmallCapturesOn(), kMaxFreeSmall, MaxFree(), kMaxFree, MaxHeldBytes())};
+    }
+  };
+  // Under mutex_.
   // pgr4-nx (2026-12-05): 'c_held' and 'c_big', its measured size and kind (Give), passed in, not read from it.
-  bool KeepLocked(DrawCapture *c, u32 c_held, bool c_big, bool small) {
+  [[gnu::always_inline]] inline bool KeepLocked(DrawCapture *c, u32 c_held, bool c_big, const KeepRule &rule) {
     // ssasr-nx (2026-11-27, batch 5 N23): a capture holding a big buffer to big_ (its bytes count toward the same cap).
-    const bool big = ::ssasr::host50::On(::ssasr::host50::N(23)) && c_big;  // pgr4-nx: measured (Give)
+    const bool big = rule.by_kind && c_big;  // pgr4-nx: measured (Give)
     std::vector<DrawCapture *> &list = big ? big_ : free_;
     std::vector<u32> &held = big ? big_held_ : free_held_;
     const size_t count = free_.size() + big_.size();
-    if (small ? count >= kMaxFreeSmall || held_ + c_held > MaxHeldBytes()
-              : count >= MaxFree() || (count >= kMaxFree && held_ + c_held > MaxHeldBytes()))  // pgr3-nx (2026-12-14)
+    if (!rule.pool.Keeps(count, held_, c_held))  // pgr3-nx (2026-12-14)
       return false;
     list.push_back(c);
     held.push_back(c_held);
@@ -738,7 +821,7 @@ private:
     size_t bytes = 0;
     for (size_t i = end - n; i < end; ++i)
       bytes += held[i];
-    held.resize(end - n);
+    held.erase(held.end() - std::ptrdiff_t(n), held.end());  // (port 1440: not resize, which brings its way to grow)
     held_ -= bytes;
   }
   // pgr4-nx (A/B 604/605): DropHeldLocked for the n captures from 'start'.
@@ -757,15 +840,10 @@ private:
   std::vector<u32> big_held_;       // their bytes, in the same order
   size_t held_ = 0;             // their sum
   std::vector<DrawCapture *> chain_taken_;   // banjo-nx (from sa2-nx): under g_delta.mutex
-  struct Given {  // pgr4-nx (2026-12-05): a given-back capture with its measured size and kind (Give)
-    DrawCapture *capture;
-    u32 held;
-    bool big;
-  };
-  std::vector<Given> render_given_;  // banjo-nx (from sa2-nx): the render thread's
+  GivenList render_given_;  // banjo-nx (from sa2-nx): the render thread's
   // pgr4-nx (2026-12-09, A/B 572): the render thread's list on a line of its own (the class's last member, so the
   // object's size rounds the line out): render_given_ shared its line with chain_taken_'s tail, the game thread's.
-  alignas(64) std::vector<Given> render_given_own_;
+  alignas(64) GivenList render_given_own_;
 };
 CapturePool g_capture_pool;
 
@@ -781,6 +859,7 @@ enum GrowSite : u32 {
   kGrowUpVertices,
   kGrowUpIndices,
   kGrowDeferred,
+  kGrowDeferredIndices,  // (port 1418)
   kGrowSites
 };
 std::atomic<uint64_t> g_grow_uses[kGrowSites], g_grow_count[kGrowSites], g_grow_bytes[kGrowSites];
@@ -839,7 +918,7 @@ std::string N18Report() {
 }
 std::string GrowReport() {
   static const char *const kNames[kGrowSites] = {"whole", "rebase", "marked", "staged", "delta", "UP vertices",
-                                                 "UP indices", "deferred vertices"};
+                                                 "UP indices", "deferred vertices", "deferred indices"};
   std::string out = fmt::format("; capture pool (census): {} made, {} deleted, {:.1f} MB held",
                                 g_pool_new.exchange(0, std::memory_order_relaxed),
                                 g_pool_deleted.exchange(0, std::memory_order_relaxed),
@@ -868,42 +947,148 @@ bool g_capture_full_check = false;
 // of the game thread on the console, rc10b). Uncontended: an exchange (acquire) and a store (release). Contended (a
 // second thread drawing, a command buffer thread forgetting the chain): spins, then sleeps 50 us at a time, so a
 // holder of lower priority on the same core gets to run (a yield would not let it). Item 13 off: the std::mutex.
+// Port 1871 (2026-12-28): the word beside another one, the renderer's turn with renut_direct (direct_turn.h Door): the draws' lock alone uses that.
+// The std::mutex apart (one for each of the three locks, 'fallback'), for the room.
+std::mutex g_lock_fallbacks[3];
+// Port 1876 (2026-12-28): 'take' tried for as long as a draw's push has a lock, some microseconds, and no longer: TryHoldDrawLocks.
+template <typename Take>
+bool TakeSoon(Take &&take) {
+  for (u32 n = 0; n < 1024; ++n)
+    if (take())
+      return true;
+  return false;
+}
 class ChainMutex {
 public:
+  explicit constexpr ChainMutex(uint8_t fallback) : fallback_(fallback) {}
+  direct::Door door;
   // renut-ultimate (2026-12-18, renut_chain_mutex_latched, A/B 708): host50 #13 (the one-word lock, else the fallback
   // mutex) read at every lock and unlock from ssasr_host50's switch line, which the game's code between two draws
   // pushes out; RefreshDrawHot copies it here once a frame (the item is fixed: only where it is read from changes).
   std::atomic<bool> fast_{false};
   void lock() {
     if (!fast_.load(std::memory_order_relaxed) && !::ssasr::host50::On(13)) [[unlikely]] {
-      fallback_.lock();
+      g_lock_fallbacks[fallback_].lock();
       return;
     }
-    if (!flag_.exchange(true, std::memory_order_acquire)) [[likely]]
+    if (!door.flag.exchange(true, std::memory_order_acquire)) [[likely]]
       return;
     LockSlow();
   }
   void unlock() {
     if (!fast_.load(std::memory_order_relaxed) && !::ssasr::host50::On(13)) [[unlikely]] {
-      fallback_.unlock();
+      g_lock_fallbacks[fallback_].unlock();
       return;
     }
-    flag_.store(false, std::memory_order_release);
+    door.flag.store(false, std::memory_order_release);
   }
+  // Port 1876: lock(), but false if it does not get free within TakeSoon's looks.
+  bool TryLock() {
+    if (!fast_.load(std::memory_order_relaxed) && !::ssasr::host50::On(13)) [[unlikely]]
+      return TakeSoon([this] { return g_lock_fallbacks[fallback_].try_lock(); });
+    return TakeSoon([this] { return !door.flag.load(std::memory_order_relaxed) && !door.flag.exchange(true, std::memory_order_acquire); });
+  }
+
+  // Port 1412: the lock when host50 #13 is known to be on (fast_, or a way that needs it: KeepUsualWay), inline.
+  class FastHold {
+  public:
+    [[gnu::always_inline]] inline explicit FastHold(ChainMutex &m) : m_(m) {
+      if (m_.door.flag.exchange(true, std::memory_order_acquire)) [[unlikely]]
+        m_.LockSlow();
+    }
+    [[gnu::always_inline]] inline ~FastHold() { m_.door.flag.store(false, std::memory_order_release); }
+    FastHold(const FastHold &) = delete;
+    FastHold &operator=(const FastHold &) = delete;
+
+  private:
+    ChainMutex &m_;
+  };
+
+  // Port 1818: FastHold, and the renderer's turn let go with it if a held draw's push has left it taken ('turn', render_thread.h HoldPlain).
+  class HeldHold {
+  public:
+    [[gnu::always_inline]] inline explicit HeldHold(ChainMutex &m) : m_(m) {
+      if (m_.door.flag.exchange(true, std::memory_order_acquire)) [[unlikely]]
+        m_.LockSlow();
+    }
+    [[gnu::always_inline]] inline ~HeldHold() {
+      if (turn) [[likely]] {
+        direct::BeforeRelease();
+        turn->store(0, std::memory_order_relaxed);
+        m_.door.flag.store(false, std::memory_order_relaxed);
+      } else {
+        m_.door.flag.store(false, std::memory_order_release);
+      }
+    }
+    HeldHold(const HeldHold &) = delete;
+    HeldHold &operator=(const HeldHold &) = delete;
+    std::atomic<direct::Key> *turn = nullptr;
+
+  private:
+    ChainMutex &m_;
+  };
+
+  // Port 1871: this lock and the turn, taken with one exchange (Door::TryBoth), until the end of the scope.
+  class BothHold {
+  public:
+    [[gnu::always_inline]] inline explicit BothHold(ChainMutex &m) : m_(m) {}
+    [[gnu::always_inline]] inline ~BothHold() {
+      if (turn_gone) [[unlikely]]
+        m_.door.flag.store(false, std::memory_order_release);
+      else
+        m_.door.LetBothGo();
+    }
+    BothHold(const BothHold &) = delete;
+    BothHold &operator=(const BothHold &) = delete;
+    bool turn_gone = false;  // somebody else gives the turn back, or has
+
+  private:
+    ChainMutex &m_;
+  };
+
+  // Port 1418: lock and unlock in line where fast_ says how (the ways taken at every Begin*Vertices draw).
+  class Hold {
+  public:
+    // Port 1887 ('barriers', known where it is compiled): let go as port 1818 does it, for a hold with a record's lines written under it: what is
+    // read next does not wait for those stores.
+    [[gnu::always_inline]] inline explicit Hold(ChainMutex &m, bool barriers = false)
+        : m_(m), fast_(m.fast_.load(std::memory_order_relaxed)), barriers_(barriers) {
+      if (!fast_) [[unlikely]]
+        m_.lock();
+      else if (m_.door.flag.exchange(true, std::memory_order_acquire)) [[unlikely]]
+        m_.LockSlow();
+    }
+    [[gnu::always_inline]] inline ~Hold() {
+      if (!fast_) [[unlikely]] {
+        m_.unlock();
+      } else if (barriers_) {
+        direct::BeforeRelease();
+        m_.door.flag.store(false, std::memory_order_relaxed);
+      } else {
+        m_.door.flag.store(false, std::memory_order_release);
+      }
+    }
+    Hold(const Hold &) = delete;
+    Hold &operator=(const Hold &) = delete;
+
+  private:
+    ChainMutex &m_;
+    const bool fast_;  // (host50 #13 is fixed for the run: fast_ says it is on, or nothing)
+    const bool barriers_;
+  };
 
 private:
   [[gnu::noinline, gnu::cold]] void LockSlow() {
     for (u32 n = 0;; ++n) {
-      while (flag_.load(std::memory_order_relaxed)) {
+      while (door.flag.load(std::memory_order_relaxed)) {
         if (++n > 64)
           std::this_thread::sleep_for(std::chrono::microseconds(50));
       }
-      if (!flag_.exchange(true, std::memory_order_acquire))
+      if (!door.flag.exchange(true, std::memory_order_acquire))
         return;
     }
   }
-  std::atomic<bool> flag_{false};
-  std::mutex fallback_;
+  const uint8_t fallback_;  // (its std::mutex)
 };
 
 struct DeferredDraw {
@@ -913,57 +1098,39 @@ struct DeferredDraw {
   const u8 *index_scratch = nullptr;
   u32 index_bytes = 0;
 };
-ChainMutex g_deferred_mutex;  // ssasr-nx (2026-11-27, batch 5 H81): one word, as the chain's (H13)
+// The held clears and resolves, and the ring their records go through (port 1634, below). Port 1637 (host code round 2, 2026-12-27): the lock, the
+// counts of what is held and the ring's place, all of which every resolve and clear uses, are on one line (they were on four).
+struct HeldWords {
+  ChainMutex mutex{1};
+  u32 device_va = 0;  // these three: HeldClears below
+  u32 count = 0, copies = 0;
+  u32 records = 0;    // the records queued so far (DrawStreamOf::Done's numbers)
+};
+using ResolveStream = renut::gpu::DrawStreamOf<1024, 0, HeldWords>;
+constinit ResolveStream g_resolve_stream;  // under its lock; its reader is the render thread
+constexpr ChainMutex &g_held_clears_mutex = g_resolve_stream.owner.mutex;
+constinit ChainMutex g_deferred_mutex{2};  // ssasr-nx (2026-11-27, batch 5 H81): one word, as the chain's (H13)
 // ssasr-nx (2026-11-26, batch 4 #31, ssasr_renut_host50): the waiting draws by device as a short vector (a device or two
 // wait at once), not an unordered_map, which made and freed a node at every Begin*Vertices draw (the hash table's
-// functions and the allocator on the game thread's profile). The map's interface as QueueDeferredDraw and
-// FlushDeferredVertices use it (find / end / erase / count / [] / size); the same entries either way.
+// functions and the allocator on the game thread's profile). The same entries either way.
+// Port 1418: the two things done with it, each one search, with the counts every hook reads (below); the map out of line.
 class DeferredMap {
 public:
+  DeferredMap() { entries_.reserve(16); }
+  // Both under g_deferred_mutex. Take: the device's waiting draw out of it (false: none waits). Put: the device's draw into
+  // it; true: it replaced one that waited ('old', with its capture). (A draw in the image ring waits in its record: WaitingImage.)
+  bool Take(u32 key, DeferredDraw &out);
+  bool Put(u32 key, const DeferredDraw &draw, DeferredDraw &old);
+
+private:
   struct Entry {
     u32 first = 0;
     DeferredDraw second;
   };
-  DeferredMap() { entries_.reserve(16); }
-  Entry *find(u32 key) {
-    if (!::ssasr::host50::On(31))
-      return MapFind(key);
-    for (Entry &e : entries_)
-      if (e.first == key)
-        return &e;
-    return nullptr;
-  }
-  Entry *end() { return nullptr; }
-  void erase(Entry *e) {
-    if (!::ssasr::host50::On(31)) {
-      map_.erase(e->first);
-      return;
-    }
-    *e = entries_.back();
-    entries_.pop_back();
-  }
-  size_t count(u32 key) { return find(key) ? 1 : 0; }
-  DeferredDraw &operator[](u32 key) {
-    if (!::ssasr::host50::On(31))
-      return map_[key];
-    if (Entry *e = find(key))
-      return e->second;
-    entries_.push_back({key, {}});
-    return entries_.back().second;
-  }
-  size_t size() const { return ::ssasr::host50::On(31) ? entries_.size() : map_.size(); }
-
-private:
-  Entry *MapFind(u32 key) {
-    const auto it = map_.find(key);
-    if (it == map_.end())
-      return nullptr;
-    map_entry_ = {it->first, it->second};
-    return &map_entry_;
-  }
+  bool MapTake(u32 key, DeferredDraw &out);
+  bool MapPut(u32 key, const DeferredDraw &draw, DeferredDraw &old);
   std::vector<Entry> entries_;
   std::unordered_map<u32, DeferredDraw> map_;  // item 31 off: as before
-  Entry map_entry_;
 };
 DeferredMap g_deferred;
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_callbacks_fast): g_deferred.size, kept under g_deferred_mutex and read without it
@@ -974,11 +1141,70 @@ std::atomic<size_t> g_deferred_count{0};
 // only sends a hook through the locks), so one device's hooks are not sent through the chain's lock and the deferred
 // map's by another device's Begin*Vertices draw. Changed under g_deferred_mutex with the map; read without it by the
 // thread that flushes its own device, as the count above.
-constexpr u32 kDeferredSlots = 64;
-std::atomic<u32> g_deferred_by_device[kDeferredSlots];
-inline std::atomic<u32> &DeferredOf(u32 device_va) { return g_deferred_by_device[(device_va * 2654435761u) >> 26]; }
+// Port 1412 (host code round, 2026-12-27): beside the recorded vertices' count of the same hash (command_buffers.h
+// g_vertices_waiting), which every hook looks at with it.
+inline std::atomic<u16> &DeferredOf(u32 device_va) { return g_vertices_waiting[VerticesWaitingSlot(device_va)].deferred; }
+// Port 1418: every change of the counts is made under g_deferred_mutex and nobody reads one with acquire (a count other than
+// zero leads to the lock): plain loads and stores, where the count of a device was an exclusive pair with both orders.
+[[gnu::always_inline]] inline void DeferredCounted(u32 key, u32 by, size_t size) {
+  std::atomic<u16> &of = DeferredOf(key);
+  of.store(u16(of.load(std::memory_order_relaxed) + by), std::memory_order_relaxed);
+  g_deferred_count.store(size, std::memory_order_relaxed);
+}
+[[gnu::cold, gnu::noinline]] bool DeferredMap::MapTake(u32 key, DeferredDraw &out) {
+  const auto it = map_.find(key);
+  if (it == map_.end())
+    return false;
+  out = it->second;
+  map_.erase(it);
+  DeferredCounted(key, ~0u, map_.size());
+  return true;
+}
+[[gnu::cold, gnu::noinline]] bool DeferredMap::MapPut(u32 key, const DeferredDraw &draw, DeferredDraw &old) {
+  const auto [it, added] = map_.try_emplace(key);
+  old = it->second;
+  it->second = draw;
+  DeferredCounted(key, added ? 1u : 0u, map_.size());
+  return !added;
+}
+inline bool DeferredMap::Take(u32 key, DeferredDraw &out) {
+  if (!::ssasr::host50::On(31)) [[unlikely]]
+    return MapTake(key, out);
+  for (Entry &e : entries_) {
+    if (e.first != key)
+      continue;
+    out = e.second;
+    e = entries_.back();
+    entries_.pop_back();
+    DeferredCounted(key, ~0u, entries_.size());
+    return true;
+  }
+  return false;
+}
+inline bool DeferredMap::Put(u32 key, const DeferredDraw &draw, DeferredDraw &old) {
+  if (!::ssasr::host50::On(31)) [[unlikely]]
+    return MapPut(key, draw, old);
+  for (Entry &e : entries_) {
+    if (e.first != key)
+      continue;
+    old = e.second;
+    e.second = draw;
+    return true;
+  }
+  entries_.push_back({key, draw});
+  DeferredCounted(key, 1, entries_.size());
+  return false;
+}
 // blur-nx (2026-11-13, #52's census): FlushDeferredVertices' copies, for the snapshot report.
 std::atomic<uint64_t> g_deferred_vertex_bytes{0}, g_deferred_vertex_draws{0};
+std::atomic<bool> g_join_marks_failed{false};  // port 1638: a whole compare found what the marks had missed
+std::atomic<uint64_t> g_joined_by_marks{0}, g_joins_checked{0};  // port 1638: of the next one's, and those compared whole besides
+std::atomic<uint64_t> g_immediate_joined{0};  // port 1760: written by the waiting image's owner, read by the report
+// Port 1891: of those joined by the marks, those whose image was made between the Swap and the frame's first plain draw; and why the others that
+// found one waiting were not told by them (JoinRefused).
+std::atomic<uint64_t> g_joined_early{0};
+enum JoinRefusal : u32 { kJoinNoMarks, kJoinOwnDeclaration, kJoinCallbacks, kJoinOtherWait, kJoinImageUnmarked, kJoinRefusals };
+std::atomic<u32> g_joins_refused[kJoinRefusals] = {};
 
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_snapshot_deltas): the delta chain's layout. Of the device's first kDeviceSnapshotSize
 // bytes, the float constants (VertexShaderF, PixelShaderF: 8 KB, two thirds) go by the groups m_Pending marks dirty
@@ -1061,9 +1287,22 @@ constexpr u32 kChunkFieldMulti = 1u << 31;
 struct ChunkFieldOneTable {
   u32 e[kDeltaChunks];
 };
+// (Port 1872: kChunkFieldMixedTable's, below.)
+constexpr u32 ChunkFieldTurn(u32 fields) {  // the least turn that brings all of them into the low sixteen bits (32: none does)
+  u32 turn = 0;
+  while (turn < 32 && (std::rotl(fields, int(turn)) >> 16) != 0)
+    ++turn;
+  return turn;
+}
+constexpr u32 ChunkFieldsOf(const ChunkFieldParts &p) {
+  u32 fields = 0;
+  for (u32 k = 0; k < p.n; ++k)
+    fields |= p.field[k];
+  return fields;
+}
 constexpr ChunkFieldOneTable MakeChunkFieldOneTable() {
   ChunkFieldOneTable t{};
-  for (u32 c = 0; c < kDeltaChunks; ++c) {
+  for (u32 c = 0, mixed = 0; c < kDeltaChunks; ++c) {
     const ChunkFieldParts &p = kChunkFieldTable.c[c];
     if (p.n == 1 && p.field[0] && (p.field[0] & (p.field[0] - 1)) == 0) {
       u32 bit = 0;
@@ -1071,19 +1310,60 @@ constexpr ChunkFieldOneTable MakeChunkFieldOneTable() {
         ++bit;
       t.e[c] = u32(p.mask[0]) | bit << 16;
     } else if (p.n != 0) {
-      t.e[c] = kChunkFieldMulti;
+      t.e[c] = kChunkFieldMulti | (ChunkFieldTurn(ChunkFieldsOf(p)) & 31u) << 16 | mixed++;  // (port 1872)
     }
   }
   return t;
 }
 alignas(64) constexpr ChunkFieldOneTable kChunkFieldOneTable = MakeChunkFieldOneTable();
+// Port 1872 (host code round, 2026-12-28): a chunk of several fields (kChunkFieldMulti: the declaration's, which every draw names, the shaders', the
+// streams' and targets') had a loop over its parts with a jump for each: one in five of RunHeldDraw's samples stood behind those jumps (console,
+// 46 of 221). Here every field bit has a lane: the words it stands for and the bit itself, moved into sixteen bits ('turn'), so all are
+// looked at together. The word of kChunkFieldOneTable says which entry: kChunkFieldMulti | turn << 16 | entry.
+constexpr u32 kChunkFieldMixed = 16;  // the chunks of several fields, at most
+struct ChunkFieldMixed {
+  uint16_t mask[8] = {};   // the chunk's words of each field bit (0: a lane with none)
+  uint16_t field[8] = {};  // that bit, 'turn' places up, round the word's end
+};
+struct ChunkFieldMixedTable {
+  ChunkFieldMixed c[kChunkFieldMixed];
+  u32 n = 0;
+  bool fits = true;
+};
+constexpr ChunkFieldMixedTable MakeChunkFieldMixedTable() {
+  ChunkFieldMixedTable t{};
+  for (u32 c = 0; c < kDeltaChunks; ++c) {
+    if (!(kChunkFieldOneTable.e[c] & kChunkFieldMulti))
+      continue;
+    const ChunkFieldParts &p = kChunkFieldTable.c[c];
+    const u32 fields = ChunkFieldsOf(p), turn = ChunkFieldTurn(fields);
+    if (t.n == kChunkFieldMixed || (kChunkFieldOneTable.e[c] & 0xFFFFu) != t.n || ((kChunkFieldOneTable.e[c] >> 16) & 31u) != turn || turn > 31 ||
+        std::popcount(fields) > 8) {
+      t.fits = false;
+      break;
+    }
+    ChunkFieldMixed &to = t.c[t.n++];
+    u32 lane = 0;
+    for (u32 bits = fields; bits; bits &= bits - 1, ++lane) {
+      const u32 bit = bits & (0u - bits);
+      to.field[lane] = uint16_t(std::rotl(bit, int(turn)));
+      for (u32 k = 0; k < p.n; ++k)
+        if (p.field[k] & bit)
+          to.mask[lane] |= p.mask[k];
+    }
+  }
+  return t;
+}
+alignas(64) constexpr ChunkFieldMixedTable kChunkFieldMixedTable = MakeChunkFieldMixedTable();
+static_assert(kChunkFieldMixedTable.fits, "more chunks of several fields than kChunkFieldMixed, or one whose fields lie too far apart");
 REXCVAR_DEFINE_BOOL(renut_chunk_field_one, true, "Renut",
                     "Renut's renderer, with renut_chain_word_fields: a delta chunk whose words are of one field "
                     "answers from a 512-byte table, not the 5 KB parts table. Exact. In-run A/B 573")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 RENUT_SWITCH_HOT(ChunkFieldOneOn, ::banjo::renut_gpu::kDsChunkFieldOne)  // pgr4-nx (A/B 573)
 bool ChunkFieldOneOn_slow_() {
-  static const bool on = REXCVAR_GET(renut_chunk_field_one);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_chunk_field_one)); });
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChunkFieldOne,
                                             on && banjo::renut_gpu::g_ab_off_plain != 573);
 }
@@ -1107,10 +1387,23 @@ REXCVAR_DEFINE_BOOL(renut_chunk_words_neon, true, "Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 RENUT_SWITCH_HOT(ChunkWordsNeonOn, ::banjo::renut_gpu::kDsChunkWordsNeon)  // pgr4-nx (2026-12-09, the inlining pass)
 bool ChunkWordsNeonOn_slow_() {
-  static const bool on = REXCVAR_GET(renut_chunk_words_neon);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_chunk_words_neon)); });
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChunkWordsNeon, on && banjo::renut_gpu::g_ab_off_plain != 517);
 }
 #if defined(__aarch64__)
+// Port 1814 (2026-12-27): one constant for both masks below (four, on two lines, before): a draw between two pieces of game code finds
+// none of them in the L1.
+alignas(16) constexpr uint16_t kWordBits[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+// Port 1416 (host code round, 2026-12-27): the mask of sixteen words' equal lanes (all ones where equal): a set bit where
+// a word differs. Each lane as 16 bits with a bit of its own, so that one sum across gives the mask (it was narrowed to
+// bytes by six instructions and summed in two halves). The same mask.
+[[gnu::always_inline]] inline u32 WordsMask16(uint32x4_t e0, uint32x4_t e1, uint32x4_t e2, uint32x4_t e3) {
+  const uint16x8_t low = vld1q_u16(kWordBits);
+  const uint16x8_t a = vuzp1q_u16(vreinterpretq_u16_u32(e0), vreinterpretq_u16_u32(e1));
+  const uint16x8_t b = vuzp1q_u16(vreinterpretq_u16_u32(e2), vreinterpretq_u16_u32(e3));
+  return vaddvq_u16(vorrq_u16(vbicq_u16(low, a), vbicq_u16(vshlq_n_u16(low, 8), b)));
+}
 [[gnu::always_inline]] inline u32 ChunkWordsDiffer16(const u8 *old, const u8 *now) {
   const auto *o = reinterpret_cast<const uint32_t *>(old);
   const auto *n = reinterpret_cast<const uint32_t *>(now);
@@ -1118,25 +1411,66 @@ bool ChunkWordsNeonOn_slow_() {
   const uint32x4_t e1 = vceqq_u32(vld1q_u32(o + 4), vld1q_u32(n + 4));
   const uint32x4_t e2 = vceqq_u32(vld1q_u32(o + 8), vld1q_u32(n + 8));
   const uint32x4_t e3 = vceqq_u32(vld1q_u32(o + 12), vld1q_u32(n + 12));
-  // Each word's lane, 0xFF when equal, in word order: bytes 0-7 words 0-7, bytes 8-15 words 8-15.
-  const uint8x16_t eq = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(e0), vmovn_u32(e1))),
-                                    vmovn_u16(vcombine_u16(vmovn_u32(e2), vmovn_u32(e3))));
-  static const uint8_t kWeights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-  const uint8x16_t ne = vandq_u8(vmvnq_u8(eq), vld1q_u8(kWeights));
-  return u32(vaddv_u8(vget_low_u8(ne))) | u32(vaddv_u8(vget_high_u8(ne))) << 8;
+  return WordsMask16(e0, e1, e2, e3);
+}
+// Port 1416: and the new bytes put in the old ones' place, each read once.
+[[gnu::always_inline]] inline u32 ChunkWordsDiffer16Copy(u8 *old, const u8 *now) {
+  auto *o = reinterpret_cast<uint32_t *>(old);
+  const auto *n = reinterpret_cast<const uint32_t *>(now);
+  const uint32x4_t n0 = vld1q_u32(n), n1 = vld1q_u32(n + 4), n2 = vld1q_u32(n + 8), n3 = vld1q_u32(n + 12);
+  const uint32x4_t e0 = vceqq_u32(vld1q_u32(o), n0), e1 = vceqq_u32(vld1q_u32(o + 4), n1);
+  const uint32x4_t e2 = vceqq_u32(vld1q_u32(o + 8), n2), e3 = vceqq_u32(vld1q_u32(o + 12), n3);
+  vst1q_u32(o, n0);
+  vst1q_u32(o + 4, n1);
+  vst1q_u32(o + 8, n2);
+  vst1q_u32(o + 12, n3);
+  return WordsMask16(e0, e1, e2, e3);
+}
+// Port 1814: the same for eight words (the device's last read chunk).
+[[gnu::always_inline]] inline u32 ChunkWordsDiffer8Copy(u8 *old, const u8 *now) {
+  auto *o = reinterpret_cast<uint32_t *>(old);
+  const auto *n = reinterpret_cast<const uint32_t *>(now);
+  const uint32x4_t n0 = vld1q_u32(n), n1 = vld1q_u32(n + 4);
+  const uint32x4_t e0 = vceqq_u32(vld1q_u32(o), n0), e1 = vceqq_u32(vld1q_u32(o + 4), n1);
+  vst1q_u32(o, n0);
+  vst1q_u32(o + 4, n1);
+  return vaddvq_u16(vbicq_u16(vld1q_u16(kWordBits), vuzp1q_u16(vreinterpretq_u16_u32(e0), vreinterpretq_u16_u32(e1))));
 }
 #endif
+// Port 1416: the scalar compare's mask, under the deltas' verify. Out of line with 'diff' by value: the log line took its
+// address, and so every changed chunk's mask went through the stack.
+[[gnu::cold, gnu::noinline]] void ChunkMaskVerify(u32 c, const u8 *old, const u8 *now, u32 diff) {
+  static uint32_t logged = 0;
+  const u32 scalar = ChunkWordsDiffer(DeltaChunkSize(c) / 4, old, now);
+  if (diff != scalar && logged++ < 8)
+    RGPU_WARN("[renut] renut_chunk_words_neon: chunk {} mask {:04X}, the scalar compare's {:04X}", c, diff, scalar);
+}
+// The fields of chunk 'c' whose words differ, by their mask (port 1416: a function of its own).
+[[gnu::always_inline]] inline u32 ChunkMaskFieldsParts(u32 c, u32 diff) {
+  const ChunkFieldParts &p = kChunkFieldTable.c[c];
+  u32 fields = 0;
+  for (u32 k = 0; k < p.n; ++k)
+    if (diff & p.mask[k])
+      fields |= p.field[k];
+  return fields;
+}
+// Port 1872: the same for a chunk of several fields, 'e' its word of kChunkFieldOneTable, without a jump.
+[[gnu::always_inline]] inline u32 ChunkMixedFields([[maybe_unused]] u32 c, [[maybe_unused]] u32 e, u32 diff) {
+#if defined(__aarch64__) || defined(RENUT_DELTA_WRITE_NEON)
+  const ChunkFieldMixed &m = kChunkFieldMixedTable.c[e & (kChunkFieldMixed - 1)];
+  const uint16x8_t differ = vtstq_u16(vdupq_n_u16(uint16_t(diff)), vld1q_u16(m.mask));
+  return std::rotr(u32(vaddvq_u16(vandq_u16(differ, vld1q_u16(m.field)))), int((e >> 16) & 31u));  // (each lane another bit: the sum is their union)
+#else
+  return ChunkMaskFieldsParts(c, diff);
+#endif
+}
 // The fields of chunk 'c' whose words differ between 'old' and 'now' (its DeltaChunkSize bytes).
 [[gnu::always_inline]] inline u32 ChunkChangedFields(u32 c, const u8 *old, const u8 *now) {
   const u32 words = DeltaChunkSize(c) / 4;
 #if defined(__aarch64__)
   const u32 diff = words == 16 && ChunkWordsNeonOn() ? ChunkWordsDiffer16(old, now) : ChunkWordsDiffer(words, old, now);
-  if (words == 16 && DeltasVerifyOn()) [[unlikely]] {  // (the scalar compare's mask, under the deltas' verify)
-    static uint32_t logged = 0;
-    const u32 scalar = ChunkWordsDiffer(words, old, now);
-    if (diff != scalar && logged++ < 8)
-      RGPU_WARN("[renut] renut_chunk_words_neon: chunk {} mask {:04X}, the scalar compare's {:04X}", c, diff, scalar);
-  }
+  if (words == 16 && DeltasVerifyOn()) [[unlikely]]
+    ChunkMaskVerify(c, old, now, diff);
 #else
   const u32 diff = ChunkWordsDiffer(words, old, now);
 #endif
@@ -1144,13 +1478,9 @@ bool ChunkWordsNeonOn_slow_() {
     const u32 e = kChunkFieldOneTable.e[c];
     if (!(e & kChunkFieldMulti))
       return (diff & e & 0xFFFFu) ? 1u << (e >> 16) : 0u;
+    return ChunkMixedFields(c, e, diff);
   }
-  const ChunkFieldParts &p = kChunkFieldTable.c[c];
-  u32 fields = 0;
-  for (u32 k = 0; k < p.n; ++k)
-    if (diff & p.mask[k])
-      fields |= p.field[k];
-  return fields;
+  return ChunkMaskFieldsParts(c, diff);
 }
 std::atomic<uint64_t> g_word_fields_deltas{0}, g_word_fields_narrowed{0};  // the 10 s line's
 // pgr4-nx (2026-12-07, renut_word_census, off): how often each device word outside the float constants changed from a
@@ -1162,7 +1492,8 @@ REXCVAR_DEFINE_BOOL(renut_word_census, false, "Renut/Diagnostics",
                     "field. Diagnostics")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool WordCensusOn() {
-  static const bool on = REXCVAR_GET(renut_word_census);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_word_census)); });
   return on;
 }
 std::mutex g_word_census_mutex;  // the render thread counts, the 10 s line reads
@@ -1199,7 +1530,8 @@ std::string WordCensusReport() {
 }
 RENUT_SWITCH_HOT(ChainWordFieldsOn, ::banjo::renut_gpu::kDsChainWordFields)  // pgr4-nx (2026-12-09, the inlining pass)
 bool ChainWordFieldsOn_slow_() {
-  static const bool on = REXCVAR_GET(renut_chain_word_fields);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_chain_word_fields)); });
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainWordFields, on && banjo::renut_gpu::g_ab_off_plain != 485);  // A/B 485
 }
 // pgr4-nx (2026-12-09, renut_chain_fields_skip, A/B 583): see DeviceForDraw.
@@ -1210,7 +1542,8 @@ REXCVAR_DEFINE_BOOL(renut_chain_fields_skip, true, "Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 RENUT_SWITCH_HOT(ChainFieldsSkipOn, ::banjo::renut_gpu::kDsChainFieldsSkip)  // pgr4-nx (A/B 583)
 bool ChainFieldsSkipOn_slow_() {
-  static const bool on = REXCVAR_GET(renut_chain_fields_skip);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_chain_fields_skip)); });
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainFieldsSkip,
                                             on && banjo::renut_gpu::g_ab_off_plain != 583);
 }
@@ -1246,15 +1579,8 @@ constexpr ImmediatePacketWords MakeImmediatePacketWords() {
   return t;
 }
 constexpr ImmediatePacketWords kImmediatePacketWords = MakeImmediatePacketWords();
-#if defined(NFSMW_MOTOR_BASE)
-// nfsmw-nx (2026-12-09): and NFSMW's vertex shader slot in the first chunk (d3d_nfsmw.h), which the delta's VS
-// adds to the delta's chunks when it changes (DeviceOf).
-static_assert((kImmediatePacketWords.chunks[0] & ((uint64_t(1) << kDeltaHeadChunks) - 1)) == 1,
-              "the packet words are all after the float constants (the chain's tail) but the VS slot");
-#else
 static_assert((kImmediatePacketWords.chunks[0] & ((uint64_t(1) << kDeltaHeadChunks) - 1)) == 0,
               "the packet words are all after the float constants (the chain's tail)");
-#endif
 
 // A chunk's part of the key: its packet words (the others as zeros), hashed with its number.
 inline uint64_t ImmediatePacketPart(const u8 *device, u32 c) {
@@ -1380,7 +1706,8 @@ REXCVAR_DEFINE_BOOL(renut_material_census, false, "Renut/Diagnostics",
                     "how 2-way pools of 64, 128 and 256 materials would hold the materials met again. Diagnostics")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool MaterialKeyOn() {
-  static const bool on = REXCVAR_GET(renut_material_census);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_material_census)); });
   return on;
 }
 void RebuildMaterialKey(const u8 *device) {
@@ -1532,7 +1859,8 @@ REXCVAR_DEFINE_BOOL(renut_material_classes, false, "Renut/Diagnostics",
                     "and of the shaders' alone: whether it was met this frame or the frame before). Diagnostics")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool MaterialClassesOn() {
-  static const bool on = REXCVAR_GET(renut_material_classes);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_material_classes)); });
   return on;
 }
 inline uint64_t MaterialClassPart(const u8 *chunk, u32 c, u32 f, u16 words) {
@@ -1682,14 +2010,8 @@ constexpr u32 kDeltaUnreadEnd = kDeltaVertexF - 0x300;  // 0x480: the fetch cons
 // chunk before the one holding the vertex declaration). SA2: 11008-12224.
 // katamari-nx: a 64-byte chunk boundary, not a field: 11776 is still the last boundary before Beautiful Katamari's
 // vertex declaration (+11812), and the words between are private ones the render thread does not read.
-#if defined(NFSMW_MOTOR_BASE)
-// nfsmw-nx (2026-12-09): NFSMW's private words between the integer constants and its packets (0x2820-0x2CC0, d3d_nfsmw.h):
-// the fences (+10376..+10400) and the blocks byte (+10432, ZPass and tiling) in the chunk from 0x2880, read; from 0x2900
-// to the chunk before the vertex declaration's (+11408), unread.
-constexpr u32 kDeltaPrivateUnreadBegin = 10496, kDeltaPrivateUnreadEnd = 11392;
-#else
-constexpr u32 kDeltaPrivateUnreadBegin = 10880, kDeltaPrivateUnreadEnd = 11776;
-#endif
+// Port 1099: d3d.h's kDeviceUnreadBegin / End (10880 and 11776 here).
+constexpr u32 kDeltaPrivateUnreadBegin = d3d::kDeviceUnreadBegin, kDeltaPrivateUnreadEnd = d3d::kDeviceUnreadEnd;
 constexpr bool DeltaChunkRead(u32 i) {
   const u32 at = DeltaChunkOffset(i);
   return !(at < kDeltaUnreadEnd || (at >= kDeltaPrivateUnreadBegin && at + 64 <= kDeltaPrivateUnreadEnd));
@@ -1838,12 +2160,24 @@ bool DeltaChunkDiffers(const u8 *a, const u8 *b) {
 }
 
 // The game threads' side of the chain.
+constexpr u32 kNoUsualDevice = ~0u;  // port 1412: DeltaChain::usual_va with no device (never one's address)
+// Port 1637 (host code round 2, 2026-12-27): the chain's lock and the groups that follow, on the line of the draw stream's place: a usual draw
+// reads the four of them and nothing else of the chain's first line, so that line is not touched by it any more.
+struct ChainWords {
+  ChainMutex mutex{0};      // the chain's draws are made and queued in one order
+  uint64_t vs = 0, ps = 0;  // groups whole captures consumed since the chain's last draw: they follow
+};
+DrawStreamWith<ChainWords> g_draw_stream;  // written under the chain's lock (port 1630, below)
+#if defined(__SWITCH__)
+static_assert(sizeof(ChainWords) == 32 && sizeof(HeldWords) == 32);  // (what the ring's line has free)
+static_assert(sizeof(g_draw_stream) == 192);  // (port 1639: the writer's words are one line)
+#endif
 struct DeltaChain {
-  ChainMutex mutex;                     // the chain's draws are made and queued in one order
+  static constexpr ChainMutex &mutex = g_draw_stream.owner.mutex;
   // The device it follows; none: the next draw rebases. banjo-nx (2026-10-26): atomic so ForgetSnapshotDeltas can
   // tell without the lock that a recorded op's device is not the chain's; written under the lock only.
   std::atomic<const d3d::Device *> device{nullptr};
-  uint64_t vs = 0, ps = 0;              // groups whole captures consumed since its last draw: they follow
+  static constexpr uint64_t &vs = g_draw_stream.owner.vs, &ps = g_draw_stream.owner.ps;
   // pgr4-nx (2026-12-10, renut_marks_learn): the chunks compared at every marked delta though nothing marked them, and
   // whether a missed one joins them (the key's answer), both set at the rebase: on this line, which every delta reads
   // anyway (e144's MarksLearnOn static guard was 0.45 % of the main game thread, on a line of its own).
@@ -1869,7 +2203,52 @@ struct DeltaChain {
   std::atomic<int8_t> skip_twin{0};      // A/B 713: tile twins off (TakeTwinCapture only returns)
   std::atomic<int8_t> deltas_on{-1};     // A/B 715: DeltasOn's answer (-1: ask it)
   std::atomic<int8_t> ready_inline{0};   // A/B 716: QueueDraw looks at the waiting callbacks' count itself
-  uint64_t deltas = 0, rebases = 0, bytes = 0, chunks = 0, groups = 0;  // the 10 s report's
+  // Port 1412 (host code round, 2026-12-27): the chain's second line, all a usual draw reads or counts of the chain
+  // besides its lock, its device and its groups: the 10 s report's counts, the shadow's place (it had a line of its
+  // own), and the usual way's word. 'usual_va' is the device whose draws need none of the switches above looked at: set
+  // at the rebase when every one of them has the value the defaults give it (KeepUsualWay), for the frame at most, and
+  // taken back wherever one of them changes (DropUsualWay). Written under the chain's lock (and by the Swap's
+  // RefreshDrawHot); a draw looks at it before the lock and again under it.
+  // Port 1633 (host code round 2, 2026-12-27): a draw by the stream (port 1630) counts two things, not six: itself, and its sizes in one
+  // word: from the low half on its bytes, from the high half on those before its constant groups, both in units of 32 (every
+  // part of a delta is a multiple). The 10 s report works the four figures out of them (TakeStreamSizes).
+  // Port 1811: without a render thread there is no stream: the word is the constant groups (both stages' in one mask) that g_delta_device has
+  // and the shadow has not (with any, 'stale' is not 0): StaleGroups. (Port 1814: a union with an aligned member is as long as its alignment:
+  // it had put everything below on another line than this word, in both modes. All of it lies on one: OneDrawLine.)
+  alignas(64) uint64_t stream_sizes = 0;
+  [[gnu::always_inline]] uint64_t &StaleGroups() { return stream_sizes; }
+  u32 stream_draws = 0;         // (never set back: the report keeps what it has told)
+  u32 check_at = 0;             // the count at which the sparse check of the marks is due
+  // Port 1633: the chunks whose last bytes sent are not in the shadow but noted there ('sent': where in the stream they lie). Whoever
+  // reads or rewrites the shadow fetches them first (SettleShadow), and so does whoever lets the stream go on over its older bytes.
+  uint64_t stale = 0;
+  u8 *shadow = shadow_storage;  // (see shadow_storage)
+  uint64_t always = 0;          // the touch bits every usual delta compares (KeepAlwaysBits)
+  // Port 1419: 'usual_va' again, for the draws whose hook has nothing to look at either (QueuePlainDraw): none while the
+  // game keeps vertex declarations of its own, copies indices at the draw, or is shutting down (NoPlainDraws).
+  // Port 1633: with the slot of the device's waiting vertices in the high half (PlainWord): one load gives both, always a pair.
+  std::atomic<uint64_t> plain{kNoUsualDevice};
+  std::atomic<u32> usual_va{kNoUsualDevice};
+  u32 own_word = 0;             // the declaration word (guest order) that KeepAlwaysBits still waits for
+  // What keeps a draw out of QueuePlainDraw's own way, read as one word (PlainLooks), set at the rebase.
+  bool guard_look = false;      // the layout guard has not retired: a look at each usual draw
+  bool stream_verify = false;   // port 1630: renut_draw_stream_verify
+  bool shadow_copied = false;   // port 1633: A/B 1133's off half (the shadow written at every draw)
+  bool direct_verify = false;   // port 1800: renut_direct_verify, with 'direct'
+  // Port 1638: a Begin*Vertices draw may join the one that waits by the marks (JoinByMarks), set at the rebase. Port 1891: kJoinMarks and kJoinKept
+  std::atomic<u8> joins{0};
+  bool direct = false;          // port 1800: no render thread: 'stale' names what g_delta_device has and the shadow has not
+  // Port 1800, 1811: 'plain' without a render thread: whether the draws of 'usual_va' have nothing to look at in their hook either.
+  std::atomic<bool> direct_plain{false};
+  bool holds = false;           // port 1815: 'direct', and the draws are held as records (HeldMarksOn): g_delta_device has them once those are run
+  alignas(64) uint64_t deltas = 0;  // these four: the 10 s report's, with 'rebases' (port 1633: a line of their own, the pool's draws')
+  uint64_t bytes = 0, chunks = 0, groups = 0;
+  uint64_t rebases = 0;
+  // Port 1568, the 10 s report's: the rebases that kept the usual way, the marked deltas that went the general one, and
+  // what the last rebase without it was missing (bit i: kUsualNames[i]).
+  uint64_t usual_kept = 0, general = 0, usual_missing = 0;
+  uint64_t setters_kept = 0;  // port 1569: the same of the setters' short way (SetterHot::plain)
+  u32 setters_missing = 0;
   uint64_t whole = 0;  // banjo-nx (from sa2-nx): whole captures outside the chain (Begin*Vertices draws), under the lock too
   uint64_t narrowed = 0, narrowed_bytes = 0;  // blur-nx (2026-11-13, #13): of those, narrowed, and the bytes they copied
   uint64_t narrowed_prefix_bytes = 0;         // ... what #13's prefixes alone would have copied (#53 / #54's census)
@@ -1880,16 +2259,298 @@ struct DeltaChain {
   // 'cross': the draws made whole that way (the 10 s report's).
   u32 deferred_device = 0;
   uint64_t cross = 0;
+  uint64_t direct_later = 0;  // port 1800, the 10 s report's (the draws themselves: 'stream_draws')
+  uint64_t held_from = 0;     // port 1815: where in the stream the records of 'holds' begin that the report has not counted
+  u32 stream_told = 0, stream_shorts = 0;  // port 1633: 'stream_draws' at the last report; the short chunks sent since
+  alignas(64) u32 sent[64] = {};           // port 1633: for each touch bit in 'stale' the place of its last bytes (DrawStream::Written)
   // The device at its last draw (the chunks). ssasr-nx (2026-11-27, batch 5 H32): a pointer into a buffer 16 KB
   // longer, placed at each rebase (PlaceDeltaShadow) so that its line of each offset falls in another L1 set than the
   // device's own (the A57's L1 data cache: 32 KB, two ways of 16 KB): the compare loads both lines of an offset.
   alignas(64) u8 shadow_storage[d3d::kDeviceSnapshotSize + 16384];
-  u8 *shadow = shadow_storage;
   // bangaio-nx (2026-10-29, banjo_renut_small_captures): each delta is written here, then copied into its capture at its
   // size. The same lines every draw: they stay in the game thread's cache.
   alignas(64) u8 scratch[kDeltaMaxBytes];
 };
 DeltaChain g_delta;
+// Port 1814: what a usual draw reads and counts of the chain, 'stream_sizes' to 'direct_plain', is on one line.
+constexpr bool OneDrawLine() {
+#if defined(__GNUC__)
+  return __builtin_offsetof(DeltaChain, stream_sizes) % 64 == 0 &&
+         __builtin_offsetof(DeltaChain, holds) / 64 == __builtin_offsetof(DeltaChain, stream_sizes) / 64;
+#else
+  return true;
+#endif
+}
+static_assert(OneDrawLine());
+// Port 1891 (2026-12-28, DeltaChain::joins): the usual way holds and the joins' keys are on: the marks of the drawing device (SetterHot::dev_va) say
+// what has changed since an image of it. And: they go on saying so behind the Swap (renut_join_marks_kept).
+constexpr u8 kJoinMarks = 1, kJoinKept = 2;
+// Port 1412: the draws look at every switch again, until the chain's next rebase.
+inline void DropUsualDraws() {  // (port 1891: the plain draws' part alone: a frame's end)
+  g_delta.usual_va.store(kNoUsualDevice, std::memory_order_relaxed);
+  g_delta.plain.store(kNoUsualDevice, std::memory_order_relaxed);
+  g_delta.direct_plain.store(false, std::memory_order_relaxed);  // port 1800
+}
+inline void DropUsualWay() {
+  DropUsualDraws();
+  g_delta.joins.store(0, std::memory_order_relaxed);
+}
+// Port 1633: DeltaChain::plain for a device; and the four looks behind 'guard_look' at once (0: none asks for the other way).
+constexpr uint64_t PlainWord(u32 device_va, u32 waiting_slot) { return device_va | uint64_t(waiting_slot) << 32; }
+[[gnu::always_inline]] inline u32 PlainLooks(const DeltaChain &c) {
+  u32 word;
+  static_assert(offsetof(DeltaChain, direct_verify) == offsetof(DeltaChain, guard_look) + 3 && sizeof(bool) == 1);
+  std::memcpy(&word, &c.guard_look, sizeof(word));
+  return word;
+}
+// Port 1871: all of a held plain draw's looks at that line in one load: 'holds' and 'direct_plain' set, none of PlainLooks.
+[[gnu::always_inline]] inline bool HeldLooks(const DeltaChain &c) {
+  static_assert(offsetof(DeltaChain, guard_look) % 8 == 0 && offsetof(DeltaChain, direct_plain) == offsetof(DeltaChain, guard_look) + 6 &&
+                offsetof(DeltaChain, holds) == offsetof(DeltaChain, guard_look) + 7 && sizeof(c.direct_plain) == 1);
+#if defined(__GNUC__) || defined(__clang__)
+  typedef uint64_t __attribute__((may_alias)) Eight;
+  return (*reinterpret_cast<const volatile Eight *>(&c.guard_look) & 0xFFFF0000'FFFFFFFFull) == 0x01010000'00000000ull;
+#else
+  return c.holds && LoadWord(c.direct_plain) && !PlainLooks(c);
+#endif
+}
+std::atomic<bool> g_no_plain_draws{false};  // port 1419: NoPlainDraws
+[[gnu::always_inline]] inline bool RecordsNow(const u8 *bytes) {  // (IsRecordingCommandBuffer, the device's bytes from the setters' line)
+  u32 word;
+  std::memcpy(&word, bytes + d3d::kDeviceOffsetCommandBuffer, 4);
+  return d3d::kDeviceOffsetCommandBuffer != 0 && word != 0;
+}
+// Port 1800 (render_thread.cpp has renut_direct itself)
+REXCVAR_DEFINE_BOOL(renut_direct_verify, false, "Renut/Diagnostics",
+                    "With renut_direct: after each draw's one pass the renderer's copy of the device is compared with the device, and the "
+                    "chunks and fields it named with those that differ from the draw's before. A difference is counted and logged. Off by "
+                    "default: a check")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1831 (render/ask_ahead.h)
+REXCVAR_DEFINE_BOOL(renut_direct_ask_ahead, true, "Renut",
+                    "With renut_direct: the setters that bring another shader, vertex declaration, texture or index buffer ask for the memory "
+                    "the next draw looks them up in, and a draw for its mesh object before it starts (the render thread's look at the next "
+                    "draw in its ring does that otherwise). Prefetches only. In-run A/B 1260")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool DirectVerifyOn() {
+  static std::atomic<int8_t> on_slot{0};
+  return ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_direct_verify)); });
+}
+bool DirectAskAheadOn() {
+  static std::atomic<int8_t> on_slot{0};
+  return ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_direct_ask_ahead)); });
+}
+std::atomic<uint64_t> g_direct_checked{0}, g_direct_differ{0};
+// Port 1815 (2026-12-27)
+REXCVAR_DEFINE_BOOL(renut_direct_held_marks, true, "Renut",
+                    "With renut_direct and renut_direct_batch: a held draw's record has what the game's calls have marked as it is, and only the "
+                    "renderer's copy of the device is compared with it, when the draw is made. The drawing side keeps no copy of its own then, and a "
+                    "frame's first draw is made from the device. The same draws. In-run A/B 1230. false: the records a render thread gets")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// A capture (seldom: a target on the guest's stack, a tessellated draw) needs the drawing side's copy, for which all that is held has to be run first
+// and the copy fetched. A game with many of those among its held draws goes the other way for a while: more than kHeldSettlesMost in a frame.
+constexpr u32 kHeldSettlesMost = 8, kHeldRestFrames = 600;
+u32 g_held_settles = 0, g_held_rest = 0;  // under the chain's lock: this frame's, and the frames for which the other way is taken
+uint64_t g_held_settled = 0;              // the 10 s report's
+// The chain has no device: its next draw rebases. Under the chain's lock.
+inline void ForgetChainDevice() {
+  DropUsualWay();
+  g_delta.device.store(nullptr, std::memory_order_relaxed);
+}
+
+// Port 1630 (host code round 2, 2026-12-27; draw_stream.h): a usual draw as a record of the stream: its call, its bind and,
+// behind them, its delta (DeltaHeader, the chunks, the groups), byte for byte what a pooled capture's 'state' holds.
+// Port 1632: and behind the delta, each on a line's start, the vertices and indices a Draw*UP draw brings (call.up_vertices and
+// up_indices are their addresses in the record).
+REXCVAR_DEFINE_BOOL(renut_draw_stream, true, "Renut",
+                    "Port 1630: the usual draws go from the drawing thread to the render thread in one ring of bytes, one behind "
+                    "the other, not in captures from a pool with a buffer each. The same draws in the same order. In-run A/B 1130. "
+                    "false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(renut_draw_stream_kb, 2048, "Renut",
+                     "With renut_draw_stream: the ring's size in KB (a power of two; about 0.5 KB a draw that waits for the render "
+                     "thread). A draw that finds it full takes a capture from the pool as before")
+    .range(128, 65536)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_draw_stream_verify, false, "Renut/Diagnostics",
+                    "With renut_draw_stream: each record carries a hash of its bytes, looked at by the render thread before it "
+                    "reads the record and again after the draw; a difference is counted and logged. Off by default: a check")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1817 (2026-12-27, renut_direct; draw_stream.h): with no render thread the held draws' records are read a row at a time, by the thread that
+// writes them. Behind a row each ring goes on at its first byte. In-run A/B 1231. Exact: a new lap only where every record has been read.
+REXCVAR_DEFINE_BOOL(renut_direct_ring_rows, true, "Renut",
+                    "Port 1817, with renut_direct and renut_direct_batch: the rings that hold the records of draws, Begin*Vertices images, clears and "
+                    "resolves begin at their start again behind every row that has been run, so that the records stay in a few KB which the caches "
+                    "have. Exact. In-run A/B 1231. false: a new lap about every 110 KB (the images: 50 KB and more), as with a render thread")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1870 (host code round, 2026-12-28; draw_stream.h, StreamReadyWhen::kNone): "dc zva" of 1 KB in front of each held draw's record and of each
+// line of an image spared the trip to memory of a line that another core or nobody had. Rows that begin at the ring's start again have the lines of
+// the row before, in this core's caches and its own: there it was sixteen store slots' work a line's worth ahead of the stores themselves, and the
+// loads behind the loop waited for it (24 of a level's 168 samples in QueuePlainHeld). Exact: the bytes of a record are all written, whatever was there.
+REXCVAR_DEFINE_BOOL(renut_direct_warm_rows, true, "Renut",
+                    "Port 1870, with renut_direct_ring_rows: the lines of a held draw's record and of a Begin*Vertices image are written as they are, "
+                    "not zeroed ahead first: they are this core's from the row before. Exact. In-run A/B 1280. false: zeroed ahead, as with a render thread")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1872 (host code round, 2026-12-28): with nothing made ready ahead (port 1870) a held draw's lines are asked for at the two places that use them: for
+// writing as its record begins (draw_stream.h AskLines), and the record's bytes behind the first half KB, which the draw before asks for
+// (render_thread.cpp AskHeld), as it is run. Hints: no value depends on them.
+REXCVAR_DEFINE_BOOL(renut_direct_held_lines, true, "Renut",
+                    "Port 1872, with renut_direct_warm_rows: the lines of a held draw's record are asked for where the record is begun and where it is "
+                    "run, before they are used. Exact. In-run A/B 1282. false: each line when its first byte is written or read")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool HeldLinesOn() {
+  static const bool on = REXCVAR_GET(renut_direct_held_lines);
+  return on && banjo::renut_gpu::g_ab_off_plain != 1282;
+}
+// Port 1874 (host code round, 2026-12-28): see CopyImageAsked.
+REXCVAR_DEFINE_BOOL(renut_direct_image_lines, true, "Renut",
+                    "Port 1874, with renut_direct_warm_rows: a Begin*Vertices draw's image is copied with the lines to come, the device's and the "
+                    "image's own, asked for four ahead. Exact. In-run A/B 1283. false: each line when it is read or written")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool ImageLinesOn() {
+  static const bool on = REXCVAR_GET(renut_direct_image_lines);
+  return on && banjo::renut_gpu::g_ab_off_plain != 1283;
+}
+// tabletennis-nx (2026-12-29): see QueueBeginHeld.
+REXCVAR_DEFINE_BOOL(tt_begin_held, true, "Tabletennis",
+                    "With renut_direct and held draws: a Begin*Vertices draw is written down as the other draws are, by what the game's calls have "
+                    "marked as changed, not with a copy of the whole device. The same draws in the same order. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(tt_begin_held_verify, false, "Tabletennis",
+                    "With tt_begin_held: the whole device is kept at each such Begin and compared when the draw is made, and when another draw "
+                    "joins it. A difference is counted and logged (renut_direct_verify's line). Off by default: a check")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool BeginHeldVerifyOn() {
+  static std::atomic<int8_t> latch{0};
+  return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(tt_begin_held_verify)); });
+}
+struct {  // the 10 s report's, under the chain's lock
+  u32 draws = 0, joined = 0;
+  uint64_t bytes = 0;
+} g_begun_told;  // (QueueBeginHeld)
+std::atomic<bool> g_ring_rows{false};  // this frame's (KeepDrawStream, under the chain's lock; read by whoever runs a row)
+bool RingRowsOn() {
+  static const bool on = REXCVAR_GET(renut_direct_ring_rows);
+  return on && render_thread::DirectOn() && render_thread::HoldsDraws() && banjo::renut_gpu::g_ab_off_plain != 1231;
+}
+bool WarmRowsOn() {  // (with RingRowsOn)
+  static const bool on = REXCVAR_GET(renut_direct_warm_rows);
+  return on && banjo::renut_gpu::g_ab_off_plain != 1280;
+}
+bool HeldMarksOn() {
+  static const bool on = REXCVAR_GET(renut_direct_held_marks) && REXCVAR_GET(renut_draw_stream);
+  return on && !g_held_rest && g_held_settles <= kHeldSettlesMost && banjo::renut_gpu::g_ab_off_plain != 1230 &&
+         banjo::renut_gpu::g_ab_off_plain != 1130;
+}
+struct StreamDraw {
+  DrawCall call;
+  uint64_t end;  // the stream's position behind the record; bit 0 (kHashed) with renut_draw_stream_verify
+  u32 binding;   // DrawCapture::binding
+  u32 number;    // port 1633: DeltaChain::stream_draws, this one counted (DrawStream::Done)
+};
+static_assert(sizeof(StreamDraw) == 80 && sizeof(StreamDraw) % 16 == 0);
+static_assert(sizeof(StreamDraw) + kDeltaMaxBytes + 16 <= DrawStream::kMost, "a record holds the largest delta and its hash");
+// Port 1632: the most bytes of vertices and indices together that fit behind the largest delta (two starts on a line, the hash).
+constexpr u32 kStreamOwnMost = u32(DrawStream::kMost - sizeof(StreamDraw) - kDeltaMaxBytes - 2 * DrawStream::kLine - 16);
+static_assert(kStreamOwnMost >= 16 * 1024);
+std::atomic<uint64_t> g_stream_checked{0}, g_stream_differ{0};
+// The ring's item is a pooled capture's or, with this bit, a record's address: one function for both, so that a ring run of
+// draws (render_thread.cpp) goes on over either.
+constexpr uintptr_t kStreamTag = 1;
+static_assert(alignof(DrawCapture) > kStreamTag && DrawStream::kLine > kStreamTag);
+constexpr uint64_t kHashed = 1;  // (StreamDraw::end, ImageDraw::end: a position is a line's)
+// Port 1815 (renut_direct_verify): a held draw's device as it was at its call, by the record's number (more than are ever held), to be looked at when the
+// draw is made; the bit in StreamDraw::end says that it is there.
+constexpr uint64_t kHeldVerified = 2;
+constexpr u32 kHeldDevices = 1024;
+std::vector<u8> g_held_devices;  // made at a frame's rebase, before its first record
+inline u8 *HeldDeviceOf(u32 number) { return &g_held_devices[size_t(number % kHeldDevices) * d3d::kDeviceSnapshotSize]; }
+// (renut_draw_stream_verify) A record's hash and the bytes it is of, by the record's number: as many as the ring holds records.
+struct StreamHashed {
+  uint64_t hash;
+  u32 bytes;
+};
+std::vector<StreamHashed> g_stream_hashed;  // made with the ring, before its first record
+[[gnu::cold, gnu::noinline]] uint64_t StreamHash(const StreamDraw &draw, u32 bytes) { return banjo::renut_gpu::ContentHash64(&draw, bytes); }
+
+// Port 1631 (host code round 2, 2026-12-27; draw_stream.h): a Begin*Vertices draw's narrowed device image (CaptureDeferred) in a ring
+// of its own, at the device's own offsets as before, not in a pooled capture's buffer. Its head lies in the bytes before the fetch
+// constants, which no such image holds and no draw reads (kDeltaUnreadEnd), its vertices and indices behind the image. The image is
+// made at the game's Begin, the rest of the record at the flush: one is in the making at a time (g_waiting_image, from the image to
+// behind its push), so the ring's order is the pushes' order; a Begin that meets another device's takes a capture from the pool.
+REXCVAR_DEFINE_BOOL(renut_image_stream, true, "Renut",
+                    "Port 1631: a Begin*Vertices draw's device image and its vertices go to the render thread in one ring of bytes, "
+                    "not in a pooled capture with three buffers. The same image, the same order. In-run A/B 1131. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(renut_image_stream_kb, 2048, "Renut",
+                     "With renut_image_stream: the ring's size in KB (a power of two; about 13 KB a draw that waits for the render "
+                     "thread, 3 KB of them touched). A draw that finds it full takes a capture from the pool as before")
+    .range(128, 65536)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// The bytes of the device that every image holds (the rest: the constants its shaders read).
+constexpr size_t kImageAlways = (kDeltaVertexF - kDeltaUnreadEnd) + (kDeltaPrivateUnreadBegin - kDeltaTailBegin) +
+                                (d3d::kDeviceSnapshotSize - kDeltaPrivateUnreadEnd);
+struct ImageDraw {
+  DrawCall call;
+  uint64_t end;                      // the ring's position behind the record; bit 0: 'hash' is set
+  const ShaderCacheEntry *vs, *ps;   // DrawCapture::narrow_vs, narrow_ps
+  uint64_t vs_groups, ps_groups;     // the constant groups the image holds (bit g: registers 4g to 4g + 3)
+  uint64_t hash;                     // with renut_draw_stream_verify: of the image's read bytes and what is behind it; until the flush: kByMarks
+  u32 up_bytes;                      // the bytes behind the image; port 1635: until its flush the vertices' alone, 'call' has where they are,
+  u32 number;                        // and here are the indices' (then as StreamDraw::number: WaitingImage::number)
+};
+static_assert(sizeof(ImageDraw) <= 128 && offsetof(ImageDraw, ps) + 8 <= 128, "the two lines the ring asks for ahead");
+static_assert(sizeof(ImageDraw) <= kDeltaUnreadEnd, "the head lies where no draw reads");
+constexpr u32 kImageUpAt = (d3d::kDeviceSnapshotSize + 63u) & ~63u;  // where the vertices begin, the indices behind them
+static_assert(kImageUpAt + 8192 <= ImageStream::kMost);
+constexpr u32 kImageUpMost = u32(ImageStream::kMost) - kImageUpAt - 64;  // the most of both together (64: the indices' own start)
+// Port 1635 (host code round 2, 2026-12-27): the draw whose image is in the making waits in its record, and this line says for which device:
+// not in the map of waiting draws, behind a lock of its own. That lock, taken right behind the image's 2.6 KB of stores and the chain's
+// unlock, had to wait until all of them were done (a load-acquire waits for the store-release before it): most of QueueDeferredDraw's time
+// on the console. 'device' is 0 (none in the making), the device's address (it waits; stored with a release when the record is whole), or
+// kImageQueued (whoever changed the address to this one queues it, and then stores the 0, with a release).
+constexpr u32 kImageQueued = ~0u;  // (never a device's address)
+// Port 1638: ImageDraw::hash of a draw that waits: the device's marks since its image are in its touch slot (TouchSlot::before), and in the low
+// half how many draws have joined it by them.
+constexpr uint64_t kByMarks = uint64_t(1) << 32;
+constexpr uint64_t kEarlyImage = uint64_t(1) << 33;  // port 1891, for the 10 s report: and it was made before the frame's first plain draw
+// Port 1637 (host code round 2, 2026-12-27): on the line of the ring's place, which the same draw reads and writes; the record that waits is the one
+// begun last (ImageStream::Begun), the report's counts are half as wide, 'verify' is the ring's 'marked'.
+struct WaitingImage {
+  std::atomic<u32> device{0};
+  u32 number = 0;  // the images queued (the queueing thread's, as 'bytes' and the ring's end)
+  // Port 1636 (host code round 2, 2026-12-27): the device whose BeginVertices go from their words alone (low half) and its scratch memory, 0: none
+  // (KeepBeginWay). The hook asked for the size of the scratch, its address, a step without its picture, the renderer being ready, the
+  // game ending, a declaration of its own and every switch of BeginImage's, a line each; now for one word on the line of the draw itself.
+  std::atomic<uint64_t> way{0};
+  std::atomic<u32> scratch_bytes{0};  // the most vertices such a draw may have (stored once, before the first 'way')
+  u32 bytes = 0;                      // the images' vertices' and indices' (the 10 s report's, as the two below; never set back)
+  u32 constants = 0, registers = 0;   // under the chain's lock: the constants in the images, in groups; the registers up to each shader's last one
+};
+static_assert(sizeof(WaitingImage) == 32);
+constinit ImageStreamWith<WaitingImage> g_image_stream;  // begun under the chain's lock while no image is busy, committed by the thread that queues it
+constexpr WaitingImage &g_waiting_image = g_image_stream.owner;
+struct {  // the 10 s report's: 'number' and 'bytes' as it last told them (port 1636: on no line that a draw reads)
+  u32 number = 0, bytes = 0;
+  u32 reads_made = 0;  // port 1639, under the chain's lock: how often a shader's registers were worked out (KeptReadsOf) since the last report
+  u32 asked = 0;  // port 1842, the same: the images made by the general way (BeginImage<false>)
+} g_images_told;
+constexpr uintptr_t kImageTag = 2;  // (as kStreamTag, for an image record's address)
+static_assert(alignof(DrawCapture) > kImageTag && ImageStream::kLine > (kImageTag | kStreamTag));
+[[gnu::cold, gnu::noinline]] uint64_t ImageHash(const ImageDraw &draw) {
+  const u8 *const image = reinterpret_cast<const u8 *>(&draw);
+  const auto part = [image](u32 from, u32 to) { return banjo::renut_gpu::ContentHash64(image + from, to - from); };
+  uint64_t h = part(0, offsetof(ImageDraw, hash));  // ('end' with its bit)
+  h = h * 31 + part(kDeltaUnreadEnd, kDeltaVertexF);
+  h = h * 31 + part(kDeltaTailBegin, kDeltaPrivateUnreadBegin);
+  h = h * 31 + part(kDeltaPrivateUnreadEnd, d3d::kDeviceSnapshotSize);
+  for (u32 stage = 0; stage < 2; ++stage)
+    for (uint64_t left = stage ? draw.ps_groups : draw.vs_groups; left; left &= left - 1) {
+      const u32 at = (stage ? kDeltaPixelF : kDeltaVertexF) + u32(std::countr_zero(left)) * kDeltaUnitBytes;
+      h = h * 31 + part(at, at + kDeltaUnitBytes);
+    }
+  return draw.up_bytes ? h * 31 + part(kImageUpAt, kImageUpAt + draw.up_bytes) : h;
+}
 
 // The render thread's side: the device the chain's draws rebuild.
 alignas(64) u8 g_delta_device[d3d::kDeviceSnapshotSize];
@@ -1967,12 +2628,26 @@ std::string DrawerCensus() {
 struct alignas(64) RenderChainState {
   uint64_t id = 0, count = 0;
   uint64_t vs_dirty = ~uint64_t(0), ps_dirty = ~uint64_t(0);
-  uint64_t seq = 0;
+  // Port 1416 (host code round, 2026-12-27): what the chain's draws are drawn with (every constant is the rebuilt device's:
+  // no running device), kept here: it was built on the stack at each of them, seven words of which only the chain's
+  // number ever changes (at a rebase, SetChainId).
+  alignas(64) ReplayConstants constants;
 };
-RenderChainState g_render_chain;
+RenderChainState g_render_chain{
+    .constants = {nullptr, ~uint64_t(0), ~uint64_t(0), &g_render_chain.vs_dirty, &g_render_chain.ps_dirty, 0}};
 uint64_t &g_chain_id = g_render_chain.id, &g_chain_count = g_render_chain.count;
 uint64_t &g_chain_vs_dirty = g_render_chain.vs_dirty, &g_chain_ps_dirty = g_render_chain.ps_dirty;
-uint64_t &g_chain_seq = g_render_chain.seq;
+constexpr uint64_t &g_chain_seq = g_draw_side.chain_seq;  // port 1814
+inline void SetChainId(uint64_t id) { g_chain_id = g_render_chain.constants.replay = id; }
+// Port 1416: g_chain_hint as a new ChainHint is (only for the draw itself), field by field. As an assignment it was made on
+// the stack in 8-byte pieces and copied from there in 16-byte ones, which wait until the pieces have left the store queue.
+[[gnu::always_inline]] inline void ClearChainHint() {
+  g_chain_hint.seq = 0;
+  g_chain_hint.changed[0] = g_chain_hint.changed[1] = 0;
+  g_chain_hint.fields = kFieldsAll;
+  g_chain_hint.packet_key = 0;
+  g_chain_hint.census_material_changed = g_chain_hint.census_material_met = false;
+}
 
 // ssasr-nx (2026-11-27, loads batch L107): latched without a guarded static (latched_switch.h), as bangaio-nx did for
 // the others below
@@ -1998,7 +2673,8 @@ REXCVAR_DEFINE_BOOL(renut_capture_give_batch_128, true, "Renut",
                     "32 (a quarter of the pool lock's trips between the game thread's core and its own). In-run A/B 592")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool GiveBatchBigOn() {
-  static const bool on = REXCVAR_GET(renut_capture_give_batch_128);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_capture_give_batch_128)); });
   return on && banjo::renut_gpu::g_ab_off_plain != 592;
 }
 bool SmallCapturesOn() {
@@ -2078,19 +2754,13 @@ void MarkUnmarkedGroups(d3d::Device *device) {
 // The original draw calls consume the device's dirty masks as they write
 // their packets; a snapshot taken after this has them clear, as the command
 // buffer ops' do.
-#if defined(NFSMW_MOTOR_BASE)
-void NoteWholeCaptureGroups(uint64_t vs, uint64_t ps);  // (defined before CaptureDelta)
-#endif
 void ClearPending(d3d::Device *device, u32 device_va) {
   // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas): the dirty constant groups a whole capture consumes go with the chain's next
   // delta (its callers hold g_delta.mutex when the deltas are on).
   if (device == g_delta.device.load(std::memory_order_relaxed)) {
     MarkUnmarkedGroups(device);  // port 834 (pes13-nx)
-    g_delta.vs |= uint64_t(device->m_Pending[0]);
-    g_delta.ps |= uint64_t(device->m_Pending[1]);
-#if defined(NFSMW_MOTOR_BASE)
-    NoteWholeCaptureGroups(g_delta.vs, g_delta.ps);  // nfsmw-nx: past CaptureDelta's compare
-#endif
+    g_delta.vs |= d3d::PendingVertexGroups(device);
+    g_delta.ps |= d3d::PendingPixelGroups(device);
   }
   // ssasr-nx (2026-11-26, batch 4 #2, the PC verify race's 4 misses of chunk +0x4C0): the dirty tags it clears stay
   // marked in the device's slot, so the chain's next delta (MarkedDelta) still compares what they stood for: the
@@ -2100,14 +2770,14 @@ void ClearPending(d3d::Device *device, u32 device_va) {
   if (::ssasr::host50::On(2) && device_va) {
     const u32 slot = native::TouchSlotOf(device_va);
     const uint64_t bits =
-        native::TagChunks(uint64_t(device->m_Pending[2]), uint64_t(device->m_Pending[3]), uint64_t(device->m_Pending[4]));
+        native::TagChunks(d3d::PendingMask(device, 2), d3d::PendingMask(device, 3), d3d::PendingMask(device, 4));
     native::g_touch[slot].chunks |= bits;
     if (slot == native::g_log_slot) [[unlikely]]
       native::g_log_raw |= bits;
   }
   // Port 391: the marks this whole capture consumes still count for the layout guard's window on this device.
-  g_layout_guard.Fold(device, uint64_t(device->m_Pending[0]), uint64_t(device->m_Pending[1]));
-  native::ClearDeviceMasks(device);  // nfsmw-nx: none cleared in NFSMW
+  g_layout_guard.Fold(device, d3d::PendingVertexGroups(device), d3d::PendingPixelGroups(device));
+  native::ClearDeviceMasks(device);
 }
 
 // pgr4-nx (2026-12-09, the 20 ms goal; renut_chain_resume, A/B 541): a whole copy between two of the chain's draws (a
@@ -2133,7 +2803,8 @@ REXCVAR_DEFINE_BOOL(renut_chain_resume, false, "Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 RENUT_SWITCH_HOT(ChainResumeOn, ::banjo::renut_gpu::kDsChainResume)  // pgr4-nx (2026-12-09, the inlining pass)
 bool ChainResumeOn_slow_() {
-  static const bool on = REXCVAR_GET(renut_chain_resume);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_chain_resume)); });
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainResume, on && banjo::renut_gpu::g_ab_off_plain != 541);
 }
 struct ChainResume {
@@ -2181,33 +2852,70 @@ void WholeAgainstChain(const u8 *whole, const u8 *chain, uint64_t chunks[2], u32
   }
 }
 
-// banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas), on the render thread: the device a queued draw reads.
-const u8 *DeviceForDraw(const DrawCapture &capture) {
-  // pgr4-nx (2026-12-08): the diagnostics' switches (fixed at start) read once a call, not one call each (in the chunks'
-  // loop, the word census's) at every draw.
-  struct Switches {
-    bool word_census, material_key, material_classes;
-  };
-  // pgr4-nx (2026-12-09, A/B 564): the three from one byte of the switch table (the static's guard and its line were
-  // read at every draw), the static only when this half has none.
-  Switches sw;
-  if (const uint8_t b = ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsHandOverCensus]) {
-    sw = Switches{(b & 2) != 0, (b & 4) != 0, (b & 8) != 0};
-  } else {
-    static const Switches sw_slow{WordCensusOn(), MaterialKeyOn(), MaterialClassesOn()};
-    sw = sw_slow;
-    if (::banjo::renut_gpu::DrawSwitchAllowed(::banjo::renut_gpu::kDsHandOverCensus) &&
-        banjo::renut_gpu::g_ab_off_plain != 564)
-      ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsHandOverCensus] =
-          u8(1u | u32(sw.word_census) << 1 | u32(sw.material_key) << 2 | u32(sw.material_classes) << 3);
-  }
-  if (capture.snapshot == SnapshotKind::Whole) {
+[[gnu::cold, gnu::noinline]] void ResumeVerifyWhole(const u8 *whole, bool after_whole) {
+  // Against the draw before's device: the last whole copy's when this follows one, else the chain's.
+  ResumeVerify(after_whole && g_resume_verify_have ? g_resume_verify_copy : g_delta_device, whole,
+               after_whole ? "a whole copy after a whole copy:" : "a whole copy after the chain's draw:");
+  std::memcpy(g_resume_verify_copy, whole, d3d::kDeviceSnapshotSize);
+  g_resume_verify_have = true;
+}
+
+REXCVAR_DEFINE_BOOL(renut_index_header_early, true, "Renut",
+                    "Renut's renderer (port 1589): the game's index buffer header is asked for as soon as a queued draw brings another "
+                    "one, not right before it is read. A hint. In-run A/B 645. Off: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr4-nx (2026-12-08): the diagnostics' switches (fixed at start) read once a call, not one call each (in the chunks'
+// loop, the word census's) at every draw. pgr4-nx (2026-12-09, A/B 564): the three from one byte of the switch table, the
+// static only when this half has none.
+// Port 1416 (host code round, 2026-12-27): and with them whether every switch a chain draw asks on the render thread has
+// the value the usual way (RunCaptureItem) is written for: its delta's, the packet key's, the give-back's and the
+// verify's were a load and a branch each at every draw. All of them are fixed within an A/B half, and the half's change
+// clears the byte with theirs (ResetDrawSwitches); in 564's off half no byte is kept, and the draws go the general way.
+// (deadpool_delta_copies by its key alone: the layout guard's trip turns it off too, but the copies are the same bytes.)
+enum HandOverBits : u8 {
+  kHandOverKnown = 1,
+  kHandOverWordCensus = 2,
+  kHandOverMaterialKey = 4,
+  kHandOverMaterialClasses = 8,
+  kHandOverUsual = 16,
+  kHandOverAskIndex = 32,  // port 1589
+  kHandOverHeldLines = 64,  // port 1872
+};
+[[gnu::cold, gnu::noinline]] u8 HandOverSwitchesAsk() {
+  static const u8 census = u8((WordCensusOn() ? kHandOverWordCensus : 0) | (MaterialKeyOn() ? kHandOverMaterialKey : 0) |
+                              (MaterialClassesOn() ? kHandOverMaterialClasses : 0));
+  u8 b = u8(kHandOverKnown | census);
+  if (!::banjo::renut_gpu::DrawSwitchAllowed(::banjo::renut_gpu::kDsHandOverCensus) ||
+      banjo::renut_gpu::g_ab_off_plain == 564)
+    return b;
+  if (!census && ChainWordFieldsOn() && ChainFieldsSkipOn() && ChunkWordsNeonOn() && ChunkFieldOneOn() &&
+      REXCVAR_GET(deadpool_delta_copies) && ChainConstantsOn() && GiveReadonlyOn() && BindingResetOn() &&
+      ::banjo::renut_gpu::DrawRound3KeepsOn() && banjo::renut_gpu::g_ab_off_plain != 570 && !DeltasVerifyOn() &&
+      !ChainResumeOn() && !ImmediatePacketKeysOn())
+    b |= kHandOverUsual;
+  if (REXCVAR_GET(renut_index_header_early) && banjo::renut_gpu::g_ab_off_plain != 645)
+    b |= kHandOverAskIndex;
+  if (HeldLinesOn())
+    b |= kHandOverHeldLines;
+  g_draw_side.hand_over = b;
+  return b;
+}
+[[gnu::always_inline]] inline u8 HandOverSwitches() {
+  const u8 b = g_draw_side.hand_over;  // (port 1814: not in the table of switches)
+  return b ? b : HandOverSwitchesAsk();
+}
+[[gnu::cold, gnu::noinline]] void DeltaDeviceVerify(const DrawCapture &capture);
+[[gnu::noinline]] void RebaseForDraw(const u8 *whole);  // (once a frame)
+[[gnu::noinline]] void DeltaForDraw(const u8 *delta);
+
+// (port 1631: a whole copy's half of DeviceForDraw, for an image of the ring too)
+[[gnu::noinline]] void WholeForDraw(const u8 *whole) {
+  {
     // banjo-nx (2026-10-28, per-draw night, A/B 62): a number of its own, every chunk and field changed (as a replay's
     // first draw): the fast path may take it after the draw before it. The chain's own number stays (its next delta
     // draw is not consecutive with it: every chunk then too). Off half: not a chain draw, as before.
-    const u8 *whole = capture.narrowed ? capture.narrow.get() : capture.state.data();  // blur-nx (2026-11-13, #13)
     if (banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) == 62) {
-      g_chain_hint = {};  // not a chain draw (banjo_renut_chain_reuse)
+      ClearChainHint();  // not a chain draw (banjo_renut_chain_reuse)
       g_chain_resume.valid = false;
       g_chain_resume.last_seq = 0;
       g_resume_verify_have = false;
@@ -2228,13 +2936,8 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         g_chain_resume.fields = fields;
         g_chain_resume.valid = true;
         g_resume_wholes.store(g_resume_wholes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        if (DeltasVerifyOn()) [[unlikely]] {
-          // Against the draw before's device: the last whole copy's when this follows one, else the chain's.
-          ResumeVerify(after_whole && g_resume_verify_have ? g_resume_verify_copy : g_delta_device, whole,
-                       after_whole ? "a whole copy after a whole copy:" : "a whole copy after the chain's draw:");
-          std::memcpy(g_resume_verify_copy, whole, d3d::kDeviceSnapshotSize);
-          g_resume_verify_have = true;
-        }
+        if (DeltasVerifyOn()) [[unlikely]]
+          ResumeVerifyWhole(whole, after_whole);
       } else {
         g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);
         g_chain_hint.fields = kFieldsAll;
@@ -2243,11 +2946,36 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       }
       g_chain_resume.last_seq = seq;
     }
+  }
+}
+// banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas), on the render thread: the device a queued draw reads.
+const u8 *DeviceForDraw(const DrawCapture &capture) {
+  // Port 1416: the whole copies here; a rebase and the deltas RunCaptureItem does not take itself, each a function.
+  if (capture.snapshot == SnapshotKind::Whole) {
+    const u8 *whole = capture.narrowed ? capture.narrow.get() : capture.state.data();  // blur-nx (2026-11-13, #13)
+    WholeForDraw(whole);
     return whole;
   }
-  if (capture.snapshot == SnapshotKind::Rebase) {
-    std::memcpy(g_delta_device, capture.state.data(), d3d::kDeviceSnapshotSize);
-    g_chain_id = (uint64_t(1) << 63) | ++g_chain_count;  // its first draw compares every group
+  if (capture.snapshot == SnapshotKind::Rebase)
+    RebaseForDraw(capture.state.data());
+  else
+    DeltaForDraw(capture.state.data());
+  if (DeltasVerifyOn()) [[unlikely]]
+    DeltaDeviceVerify(capture);
+  return g_delta_device;
+}
+struct HandOverCensus {
+  bool word_census, material_key, material_classes;
+  static HandOverCensus Now() {
+    const u8 b = HandOverSwitches();
+    return {(b & kHandOverWordCensus) != 0, (b & kHandOverMaterialKey) != 0, (b & kHandOverMaterialClasses) != 0};
+  }
+};
+void RebaseForDraw(const u8 *whole) {  // (port 1812: a capture's, or the game's own device)
+  {
+    const HandOverCensus sw = HandOverCensus::Now();
+    std::memcpy(g_delta_device, whole, d3d::kDeviceSnapshotSize);
+    SetChainId((uint64_t(1) << 63) | ++g_chain_count);  // its first draw compares every group
     g_chain_vs_dirty = g_chain_ps_dirty = ~uint64_t(0);
     g_chain_hint.seq = g_chain_seq = NextChainSeq();
     g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);  // a whole copy: every chunk
@@ -2263,8 +2991,12 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     }
     if (sw.material_classes) [[unlikely]]  // pgr4-nx (2026-12-07, renut_material_classes): a frame's first draw
       MaterialClassesNote(g_delta_device, nullptr);
-  } else {
-    const u8 *from = capture.state.data();
+  }
+}
+void DeltaForDraw(const u8 *delta) {  // (port 1630: a capture's or a stream record's)
+  {
+    const HandOverCensus sw = HandOverCensus::Now();
+    const u8 *from = delta;
     DeltaHeader h;
     std::memcpy(&h, from, sizeof(h));
     from += sizeof(h);
@@ -2314,16 +3046,6 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         from += size;
       }
     }
-#if defined(NFSMW_MOTOR_BASE)
-    // nfsmw-nx (2026-12-09): the vertex shader, which no chunk carries (DrawCapture::vertex_shader).
-    if (std::memcmp(g_delta_device + d3d::kDeviceOffsetVertexShader, &capture.vertex_shader, 4) != 0) {
-      std::memcpy(g_delta_device + d3d::kDeviceOffsetVertexShader, &capture.vertex_shader, 4);
-      changed_fields |= kFieldShaders;
-      g_chain_hint.fields |= kFieldShaders;
-      g_chain_hint.changed[0] |= 1;  // its chunk
-      h.chunks[0] |= 1;              // and so for the packet and material keys below
-    }
-#endif
     if (consecutive && sw.word_census) [[unlikely]] {
       std::lock_guard lock(g_word_census_mutex);
       ++g_word_census_deltas;
@@ -2368,7 +3090,10 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       ResumeVerify(g_resume_verify_copy, g_delta_device, "the chain's draw after a whole copy:");
     g_resume_verify_have = false;
   }
-  if (DeltasVerifyOn() && ImmediateKeysFirst() && g_immediate_key.valid && ImmediatePacketKeysOn()) {
+}
+// Port 1416: DeviceForDraw's two checks under banjo_renut_snapshot_deltas_verify, out of line.
+void DeltaDeviceVerify(const DrawCapture &capture) {
+  if (ImmediateKeysFirst() && g_immediate_key.valid && ImmediatePacketKeysOn()) {
     // pgr4-nx (2026-12-07): the key kept a delta at a time against every packet chunk hashed again.
     uint64_t whole = 0;
     for (u32 w = 0; w < 2; ++w)
@@ -2386,7 +3111,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       }
     }
   }
-  if (DeltasVerifyOn() && !capture.verify.empty()) {  // M7: the switch first (a latched flag), then the record's line
+  if (!capture.verify.empty()) {
     g_delta_verified.fetch_add(1, std::memory_order_relaxed);
     // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas_narrow): the bytes the render thread reads; with the narrow compare off, all.
     bool same;
@@ -2414,7 +3139,6 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       }
     }
   }
-  return g_delta_device;
 }
 
 // blur-nx (2026-11-13, #13's fix): a narrowed capture's shaders as the render thread finds them for its draw. One whose
@@ -2422,93 +3146,249 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
 // queued draw uses) reads registers the capture may have left out: counted, and reported every 10 s.
 std::atomic<uint64_t> g_narrow_checked{0}, g_narrow_differ{0};
 
-void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
+// Port 1603 (host code speed round, 2026-12-27): behind the draw, whose own look-ups they are (LastDrawShadersLocked); it looked both up
+// again, right before the draw did.
+void NarrowCheckLocked(const ShaderCacheEntry *narrow_vs, const ShaderCacheEntry *narrow_ps, const u8 *device) {
   auto word = [device](u32 offset) {
     u32 v;
     std::memcpy(&v, device + offset, 4);
     return __builtin_bswap32(v);
   };
-  const ShaderRecord *vs = FindShaderLocked(word(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
-  const ShaderRecord *ps = FindShaderLocked(word(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  const ShaderRecord *vs = nullptr, *ps = nullptr;
+  if (!LastDrawShadersLocked(vs, ps)) [[unlikely]] {
+    vs = FindShaderLocked(word(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+    ps = FindShaderLocked(word(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  }
   // A shader the draw cannot use (none found, or no cache entry: GetHostShader gives none) reads no register.
-  const bool vs_differs = vs && vs->entry && vs->entry != capture.narrow_vs;
-  const bool ps_differs = ps && ps->entry && ps->entry != capture.narrow_ps;
-  g_narrow_checked.fetch_add(1, std::memory_order_relaxed);
-  if (vs_differs || ps_differs)
+  const bool vs_differs = vs && vs->entry && vs->entry != narrow_vs;
+  const bool ps_differs = ps && ps->entry && ps->entry != narrow_ps;
+  // Port 1418: (one writer, the render thread under its state's lock: a load and a store, as H38's; a report's reset may miss one)
+  g_narrow_checked.store(g_narrow_checked.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  if (vs_differs || ps_differs) [[unlikely]]
     g_narrow_differ.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Port 1416 (host code round, 2026-12-27): a whole chunk of a delta: its bytes put into the chain's device, and the fields of
+// the words that differ from the ones it takes the place of (ChunkChangedFields and the copy, each byte read once).
+[[gnu::always_inline]] inline u32 TakeWholeChunk(u32 c, u8 *device_chunk, const u8 *from) {
+#if defined(__aarch64__)
+  const u32 diff = ChunkWordsDiffer16Copy(device_chunk, from);
+#else
+  const u32 diff = ChunkWordsDiffer(16, device_chunk, from);
+  std::memcpy(device_chunk, from, kDeltaUnitBytes);
+#endif
+  const u32 e = kChunkFieldOneTable.e[c];
+  if (e & kChunkFieldMulti)
+    return ChunkMixedFields(c, e, diff);
+  return u32((diff & e) != 0) << (e >> 16);  // ('diff' has the words' 16 bits alone)
+}
+// The groups of 'mask' (bit 63 - group), each 64 bytes, from the delta into the device's constants. Returns behind them.
+[[gnu::always_inline]] inline const u8 *TakeGroups(uint64_t mask, u8 *constants, const u8 *from) {
+  while (mask) {
+    const u32 group = u32(std::countl_zero(mask));
+    std::memcpy(constants + group * kDeltaUnitBytes, from, kDeltaUnitBytes);
+    from += kDeltaUnitBytes;
+    mask &= ~((uint64_t(1) << 63) >> group);
+  }
+  return from;
+}
+// Port 1416: a delta into the chain's device: DeviceForDraw's steps with the switches HandOverSwitchesAsk looked at
+// (kHandOverUsual), in its order. 'kNext': nothing was drawn since the chain's draw before it ('seq' is that one's + 1, so no
+// whole copy has taken a number since: g_chain_resume.valid is false already). Else a whole copy or a replay was: every
+// chunk and field is marked, and no word is compared.
+template <bool kNext>
+[[gnu::always_inline]] inline void TakeDelta(const u8 *from, uint64_t seq) {
+  constexpr u32 kLast = kDeltaChunks - 1, kLastBytes = DeltaChunkSize(kLast);
+  constexpr bool kLastShort = kLastBytes != kDeltaUnitBytes;  // (the last chunk: every other one is whole)
+  constexpr uint64_t kLastBit = uint64_t(1) << (kLast % 64);
+  static_assert(kLast >= 64 && kDeltaHeadChunks < 64);
+  // (Its four words into registers one by one: the whole header went by way of the stack.)
+  static_assert(sizeof(DeltaHeader) == 32 && offsetof(DeltaHeader, chunks) == 0 && offsetof(DeltaHeader, vs) == 16 &&
+                offsetof(DeltaHeader, ps) == 24);
+  const auto word = [from](size_t i) {
+    uint64_t v;
+    std::memcpy(&v, from + i * 8, 8);
+    return v;
+  };
+  const uint64_t chunks0 = word(0), chunks1 = word(1), vs = word(2), ps = word(3);
+  from += sizeof(DeltaHeader);
+  if constexpr (!kNext)
+    g_chain_resume.valid = false;
+  g_chain_resume.last_seq = seq;
+  g_chain_hint.seq = g_chain_seq = seq;
+  g_chain_hint.changed[0] = kNext ? chunks0 : ~uint64_t(0);
+  g_chain_hint.changed[1] = kNext ? chunks1 : ~uint64_t(0);
+  g_chain_vs_dirty |= vs;
+  g_chain_ps_dirty |= ps;
+  u32 fields = 0;
+  uint64_t bits = chunks0;
+  for (u32 base = 0;; base = 64, bits = kLastShort ? chunks1 & ~kLastBit : chunks1) {
+    for (; bits; bits &= bits - 1) {
+      const u32 c = base + u32(std::countr_zero(bits));
+      u8 *const at = g_delta_device + DeltaChunkOffset(c);
+      if constexpr (kNext)
+        fields |= TakeWholeChunk(c, at, from);
+      else
+        std::memcpy(at, from, kDeltaUnitBytes);
+      from += kDeltaUnitBytes;
+    }
+    if (base)
+      break;
+  }
+  if constexpr (kLastShort) {
+    if (chunks1 & kLastBit) {
+      u8 *const at = g_delta_device + DeltaChunkOffset(kLast);
+      if constexpr (kNext)
+        fields |= ChunkMaskFieldsParts(kLast, ChunkWordsDiffer(kLastBytes / 4, at, from));
+      ShortChunkCopy(at, from, kLastBytes);
+      from += kLastBytes;
+    }
+  }
+  if constexpr (kNext)  // (one writer: a plain load and store; the 10 s line may lose a count to a reset)
+    g_word_fields_deltas.store(g_word_fields_deltas.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  g_chain_hint.fields = kNext ? fields : u32(kFieldsAll);
+  from = TakeGroups(vs, g_delta_device + kDeltaVertexF, from);
+  TakeGroups(ps, g_delta_device + kDeltaPixelF, from);
+}
+[[gnu::noinline]] void TakeLaterDelta(const u8 *from, uint64_t seq) { TakeDelta<false>(from, seq); }
+
+// Port 1589 (memory round 3, 2026-12-27; renut_index_header_early, A/B 645): the guest's index buffer header, both its ends, asked for as
+// soon as the chain's device has another one. WholeGeometryTry reads three of its words, and asked two instructions before it did (A/B 578):
+// the whole trip was waited for there (console, Katamari's hub, HC14 and HC15: 17 of 2,569 samples at the first load, 7.7 us a frame). From here
+// the shaders, the targets and the textures come first. The same header as the draw's before: its line is still near.
+[[gnu::always_inline]] inline void AskIndexHeader(const u8 *device, u32 fields) {
+  if (!(fields & kFieldIndex))
+    return;
+  u32 word;
+  std::memcpy(&word, device + d3d::kDeviceOffsetIndexBuffer, 4);
+  if (const auto *ib = GuestPtr<const char>(__builtin_bswap32(word))) {
+    __builtin_prefetch(ib);
+    __builtin_prefetch(ib + sizeof(d3d::IndexBuffer) - 1);
+  }
+}
+
+void RunAnyCapture(void *arg);
+// Port 1630: the draw itself, for a capture's delta and a stream record's.
+[[gnu::always_inline]] inline void DrawUsualDelta(const u8 *delta, const DrawCall &call, u32 binding, u32 switches) {
+  const uint64_t seq = NextChainSeq();
+  if (seq == g_chain_seq + 1) [[likely]]
+    TakeDelta<true>(delta, seq);
+  else
+    TakeLaterDelta(delta, seq);
+  if ((switches & kHandOverAskIndex) && call.indexed)
+    AskIndexHeader(g_delta_device, g_chain_hint.fields);
+  CountImmediateDraw();
+  // (Port 1814: no SetReplayStackHeaders(nullptr), a store to a line of its own: whoever sets it to anything else sets it back behind its draw.)
+  if (binding)  // (left for Fresh to clear)
+    ApplyBindingLocked(binding);
+  DrawStateLocked(g_delta_device, call, &g_render_chain.constants);
+  ClearChainHint();
+}
+[[gnu::hot, gnu::noinline]] void RunStreamDraw(const StreamDraw &draw);
+[[gnu::noinline]] void RunImageDraw(const ImageDraw &draw);  // port 1631
+
 // ssasr-nx (2026-11-26, batch 4 #1): the render thread's item for a queued draw, a plain function (QueuePrefetchedPlain).
-// nfsmw-nx (2026-12-09): its body, for ZPass's two passes too ('give': the capture back to the pool after the draw;
-// 'chainless': drawn with no chain hint, so nothing kept from another draw is taken: ZPass's depth-only pass).
-void DrawCaptureItem(DrawCapture *capture, bool give, bool chainless);
-#if defined(NFSMW_MOTOR_BASE)
-REXCVAR_DEFINE_BOOL(nfsmw_zpass, true, "NFSMW-NX",
-                    "The block between BeginZPass and EndZPass is drawn twice, as on the Xbox 360: depth only, then "
-                    "normally against the finished depth (less shading of what ends up hidden; more render-thread CPU)")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// nfsmw-nx (2026-12-09, Deko3D-NFSMW's of 2026-10-19). Between BeginZPass and EndZPass the 360 runs the block twice:
-// depth only (but the draws with alpha test, kill or exported depth, drawn normally) and then normally, against the
-// finished depth. Here the block's draws are recorded on the render thread (each as a whole copy of its device: the
-// chain's deltas are applied as they come) and drawn so at EndZPass, or before any other work (render_thread.h,
-// SetBeforeOtherWork). Render thread only.
-bool g_zpass_grabando = false;
-std::vector<DrawCapture *> g_zpass;
-bool ZPassPendiente() {
-  return !g_zpass.empty();
-}
-void VaciarZPassLocked() {
-  if (g_zpass.empty())
-    return;
-  static uint64_t vaciados = 0, dibujos = 0;
-  ++vaciados;
-  dibujos += g_zpass.size();
-  static auto ultimo = std::chrono::steady_clock::now();
-  if (const auto ahora = std::chrono::steady_clock::now(); ahora - ultimo >= std::chrono::seconds(10)) {
-    ultimo = ahora;
-    RGPU_INFO("[nfsmw] ZPass: {} blocks and {} draws drawn twice (depth only, then normally)", vaciados, dibujos);
-  }
-  SetZPassFirstPassLocked(true);
-  for (DrawCapture *capture : g_zpass)
-    DrawCaptureItem(capture, false, true);
-  SetZPassFirstPassLocked(false);
-  for (DrawCapture *capture : g_zpass)
-    DrawCaptureItem(capture, true, false);
-  g_zpass.clear();
-}
-// A draw of the block, recorded: its device as it is now (the chain's delta applied), a whole copy of its own.
-void GrabarZPass(DrawCapture *capture) {
-  const u8 *device = DeviceForDraw(*capture);
-  if (capture->snapshot != SnapshotKind::Whole || capture->narrowed) {
-    capture->state.assign(device, device + d3d::kDeviceSnapshotSize);
-    capture->snapshot = SnapshotKind::Whole;
-    capture->narrowed = false;
-  }
-  g_chain_hint = {};  // drawn twice and in another order: outside the chain
-  g_zpass.push_back(capture);
-}
-#endif
-
+// Port 1416 (host code round, 2026-12-27): here the usual draw's alone: a delta with nothing else in its capture (its kind
+// says so: the capture's third line, with its vectors and the stack headers' count, stays with the game thread) with every
+// switch as usual. Its call is read where it lies: the copy on the stack was there for the pointers to a capture's own
+// vertices. Any other draw: RunAnyCapture, from the start.
 [[gnu::hot]] void RunCaptureItem(void *arg) {
-  DrawCapture *capture = static_cast<DrawCapture *>(arg);
-#if defined(NFSMW_MOTOR_BASE)
-  if (g_zpass_grabando) [[unlikely]] {
-    GrabarZPass(capture);
-    return;
-  }
-#endif
-  DrawCaptureItem(capture, true, false);
+  if (reinterpret_cast<uintptr_t>(arg) & kStreamTag) [[likely]]
+    return RunStreamDraw(*reinterpret_cast<const StreamDraw *>(reinterpret_cast<uintptr_t>(arg) & ~kStreamTag));
+  if (reinterpret_cast<uintptr_t>(arg) & kImageTag)
+    return RunImageDraw(*reinterpret_cast<const ImageDraw *>(reinterpret_cast<uintptr_t>(arg) & ~kImageTag));
+  DrawCapture *const capture = static_cast<DrawCapture *>(arg);
+  const u32 switches = g_draw_side.hand_over;
+  if (capture->snapshot != SnapshotKind::DeltaAlone || !(switches & kHandOverUsual)) [[unlikely]]
+    return RunAnyCapture(arg);
+  const GiveHint give_hint{capture->held, capture->measured, capture->big};  // pgr4-nx (A/B 570): see GiveHint
+  DrawUsualDelta(capture->state.data(), capture->call, capture->binding, switches);
+  g_capture_pool.Give(capture, true, &give_hint);
 }
 
-void DrawCaptureItem(DrawCapture *capture, bool give, bool chainless) {
+// Port 1630: a stream record's draw with a switch not as usual: RunAnyCapture's steps for a delta with nothing of its own.
+// (port 1812: its second half by itself, for a frame's first draw without a capture)
+[[gnu::noinline]] void DrawChainOther(const DrawCall &call, u32 binding) {
+  if (ImmediateKeysFirst() && g_chain_hint.seq && g_immediate_key.valid && ImmediatePacketKeysOn() &&
+      banjo::renut_gpu::g_ab_off_plain != 478) {
+    g_chain_hint.packet_key = ImmediatePacketKeyOf(g_immediate_key.state, call);
+    PrefetchHostPacket(g_chain_hint.packet_key);
+  }
+  CountImmediateDraw();
+  SetReplayStackHeaders(nullptr);
+  if (binding)
+    ApplyBindingLocked(binding);
+  DrawStateLocked(g_delta_device, call, ChainConstantsOn() ? &g_render_chain.constants : nullptr);
+  ClearChainHint();
+}
+[[gnu::noinline]] void RunStreamOther(const StreamDraw &draw) {
+  DeltaForDraw(reinterpret_cast<const u8 *>(&draw + 1));
+  DrawChainOther(draw.call, draw.binding);
+}
+[[gnu::cold, gnu::noinline]] void StreamVerify(const StreamDraw &draw, const char *when) {
+  g_stream_checked.fetch_add(1, std::memory_order_relaxed);
+  const StreamHashed &kept = g_stream_hashed[draw.number % g_stream_hashed.size()];
+  if (kept.bytes <= DrawStream::kMost && StreamHash(draw, kept.bytes) == kept.hash)
+    return;
+  if (g_stream_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+    RGPU_WARN("[renut] renut_draw_stream_verify: a draw's record is not what the drawing thread wrote ({} the draw, {} bytes, "
+              "ending at {:X})", when, kept.bytes, draw.end);
+}
+void RunStreamDraw(const StreamDraw &draw) {
+  const bool verify = (draw.end & kHashed) != 0;
+  if (verify) [[unlikely]]
+    StreamVerify(draw, "before");
+  const u32 switches = g_draw_side.hand_over;
+  if (switches & kHandOverUsual) [[likely]]
+    DrawUsualDelta(reinterpret_cast<const u8 *>(&draw + 1), draw.call, draw.binding, switches);
+  else
+    RunStreamOther(draw);
+  if (verify) [[unlikely]]
+    StreamVerify(draw, "after");
+  g_draw_stream.Done(draw.number, draw.end & ~kHashed);  // (its bytes are the drawing thread's again)
+}
+[[gnu::cold, gnu::noinline]] void ImageVerify(const ImageDraw &draw, const char *when) {
+  g_stream_checked.fetch_add(1, std::memory_order_relaxed);
+  if (draw.up_bytes <= kImageUpMost + 64 && ImageHash(draw) == draw.hash)
+    return;
+  if (g_stream_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+    RGPU_WARN("[renut] renut_draw_stream_verify: a Begin*Vertices draw's image is not what the drawing thread wrote ({} the draw, "
+              "ending at {:X})", when, draw.end);
+}
+// Port 1631: RunAnyCapture's steps for a narrowed whole image without stack headers and without a bind of its own, in their order.
+void RunImageDraw(const ImageDraw &draw) {
+  if (draw.end & kHashed) [[unlikely]]
+    ImageVerify(draw, "before");
+  if (draw.call.up_vertices && render_thread::RingNarrowLinesOn()) {
+    __builtin_prefetch(draw.call.up_vertices, 0, 2);
+    __builtin_prefetch(draw.call.up_vertices + 64, 0, 2);
+  }
+  const u8 *const device = reinterpret_cast<const u8 *>(&draw);
+  WholeForDraw(device);
+  CountImmediateDraw();
+  SetReplayStackHeaders(nullptr);
+  DrawStateLocked(device, draw.call, nullptr);
+  NarrowCheckLocked(draw.vs, draw.ps, device);  // (port 1603: behind the draw, with its look-ups; the image is given back below)
+  ClearChainHint();
+  if (draw.end & kHashed) [[unlikely]]
+    ImageVerify(draw, "after");
+  g_image_stream.Done(draw.number, draw.end & ~kHashed);
+}
+
+// Every other queued draw, and the usual one when a switch is not as usual.
+[[gnu::noinline]] void RunAnyCapture(void *arg) {
+  DrawCapture *capture = static_cast<DrawCapture *>(arg);
   DrawCall call = capture->call;
   if (!capture->vertices.empty())
     call.up_vertices = capture->vertices.data();
   if (!capture->indices.empty())
     call.up_indices = capture->indices.data();
+  // Port 1283 (renut_ring_narrow_lines): a Begin*Vertices draw's vertices, written a frame ago too, are read ~5,000 cycles on.
+  if (capture->narrowed && call.up_vertices && render_thread::RingNarrowLinesOn()) {
+    __builtin_prefetch(call.up_vertices, 0, 2);
+    __builtin_prefetch(static_cast<const u8 *>(call.up_vertices) + 64, 0, 2);
+  }
   const u8 *device = DeviceForDraw(*capture);
-  if (chainless) [[unlikely]]
-    g_chain_hint = {};  // nfsmw-nx (ZPass's depth-only pass): no chain hint, no packet key, nothing kept taken
   // pgr4-nx (2026-12-07, renut_immediate_packet_keys / A/B 478): a chain draw's packet key (its device is the chain's,
   // whose key DeviceForDraw kept), and its packet's lines asked for while the draw's other lines come.
   if (capture->snapshot != SnapshotKind::Whole && ImmediateKeysFirst() && g_chain_hint.seq &&  // (A/B 564)
@@ -2517,30 +3397,23 @@ void DrawCaptureItem(DrawCapture *capture, bool give, bool chainless) {
     PrefetchHostPacket(g_chain_hint.packet_key);
   }
   const GiveHint give_hint{capture->held, capture->measured, capture->big};  // pgr4-nx (A/B 570): see GiveHint
-  if (capture->narrowed)  // blur-nx (2026-11-13, #13's fix)
-    NarrowCheckLocked(*capture, device);
-  banjo::renut_gpu::CountDrawSource(0);
+  CountImmediateDraw();
   // blur-nx (2026-11-10, port 76; its key 215)
   SetReplayStackHeaders(capture->stack_headers.count ? &capture->stack_headers : nullptr);
   if (capture->binding) {  // halo3-nx (2026-11-03): after a replay's, this draw's own
     ApplyBindingLocked(capture->binding);
     // pgr4-nx (A/B 520): left for Fresh to clear when the capture is taken again (the item reads it no more), not a
-    // store into the game thread's line at every draw. nfsmw-nx: kept for ZPass's second pass (give false).
-    if (give && !(GiveReadonlyOn() && BindingResetOn()))
+    // store into the game thread's line at every draw.
+    if (!(GiveReadonlyOn() && BindingResetOn()))
       capture->binding = 0;
   }
-  if (capture->snapshot != SnapshotKind::Whole && ChainConstantsOn()) {
-    // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas_constants): every constant is the rebuilt device's (no running device).
-    const ReplayConstants chain{nullptr, ~uint64_t(0), ~uint64_t(0), &g_chain_vs_dirty, &g_chain_ps_dirty,
-                                g_chain_id};
-    DrawStateLocked(device, call, &chain);
-  } else {
-    DrawStateLocked(device, call);
-  }
-  g_chain_hint = {};  // banjo-nx (from sa2-nx): only for the draw itself
+  // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas_constants): every constant is the rebuilt device's (no running device).
+  DrawStateLocked(device, call,
+                  capture->snapshot != SnapshotKind::Whole && ChainConstantsOn() ? &g_render_chain.constants : nullptr);
+  if (capture->narrowed)  // blur-nx (2026-11-13, #13's fix)
+    NarrowCheckLocked(capture->narrow_vs, capture->narrow_ps, device);
+  ClearChainHint();  // banjo-nx (from sa2-nx): only for the draw itself
   SetReplayStackHeaders(nullptr);  // blur-nx (2026-11-10, port 76; its key 215)
-  if (!give)  // nfsmw-nx (ZPass's first pass): drawn again in the second
-    return;
   g_capture_pool.Give(capture, true,  // (port 659: renut_draw_round3_keeps)
                       banjo::renut_gpu::g_ab_off_plain != 570 && ::banjo::renut_gpu::DrawRound3KeepsOn() ? &give_hint : nullptr);
 }
@@ -2548,6 +3421,7 @@ void DrawCaptureItem(DrawCapture *capture, bool give, bool chainless) {
 void FinishStagedCapture(void *arg);  // ssasr-nx (2026-11-27, the thread batch T1): below, with CaptureDelta
 bool StagingOn();                    // (the same)
 
+static_assert(d3d::kDeviceSnapshotSize < size_t(render_thread::kNarrowedImageLines - 1) * 64, "kNarrowedImageLines is no delta's length");
 [[gnu::hot]] void QueueCapture(DrawCapture *capture) {
   // ssasr-nx (2026-11-27, the thread batch T1): a staged capture is finished on the submit worker first.
   if (capture->staged) {
@@ -2560,7 +3434,8 @@ bool StagingOn();                    // (the same)
   // are fetched into the render thread's cache while it does the item before this one.
   render_thread::QueuePrefetchedPlain(capture, capture->narrowed ? capture->narrow.get() : capture->state.data(),
                                       &RunCaptureItem, capture,
-                                      !capture->narrowed && capture->snapshot == SnapshotKind::Delta
+                                      capture->narrowed ? render_thread::kNarrowedImageBytes  // renut_ring_narrow_lines
+                                      : IsDelta(capture->snapshot)
                                           ? capture->delta_bytes
                                           : 0u);  // pgr4-nx (A/B 519)
 }
@@ -2577,7 +3452,7 @@ bool StagingOn();                    // (the same)
   CapturePool::Measure(*capture);  // pgr4-nx (2026-12-05)
   // pgr4-nx (A/B 519): a delta's length with it, for the render thread's prefetch of the whole delta.
   render_thread::QueuePrefetchedPlain(capture, capture->state.data(), &RunCaptureItem, capture,
-                                      capture->snapshot == SnapshotKind::Delta ? capture->delta_bytes : 0u);
+                                      IsDelta(capture->snapshot) ? capture->delta_bytes : 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -2596,7 +3471,8 @@ struct HeldTwin {
 };
 std::mutex g_twin_mutex;
 HeldTwin g_twin_held;                    // under g_twin_mutex
-std::atomic<bool> g_twin_holding{false};  // a capture is held (the hook's check without the lock)
+// a capture is held (the hook's check without the lock; port 1413: in the word every push looks at)
+std::atomic<bool> &g_twin_holding = render_thread::g_push_look.twin_held;
 thread_local bool t_twin_queueing = false;  // this thread queues under g_twin_mutex: its hook call has nothing to do
 std::atomic<uint64_t> g_twin_pairs_queued{0};
 // banjo-nx (2026-11-23, the first console run): the holds and how each ended (the 10 s twin line, TwinQueueCensus).
@@ -2632,33 +3508,28 @@ void QueueTwinPair(DrawCapture *a, DrawCapture *b) {
     static std::array<u8, d3d::kDeviceSnapshotSize> image;  // render thread
     const u8 *device_a = DeviceForDraw(*a);
     if (a->narrowed)
-      NarrowCheckLocked(*a, device_a);
+      NarrowCheckLocked(a->narrow_vs, a->narrow_ps, device_a);
     std::memcpy(image.data(), device_a, image.size());
     const u8 *device_b = DeviceForDraw(*b);
     if (b->narrowed)
-      NarrowCheckLocked(*b, device_b);
-    banjo::renut_gpu::CountDrawSource(0);
-    banjo::renut_gpu::CountDrawSource(0);
+      NarrowCheckLocked(b->narrow_vs, b->narrow_ps, device_b);
+    CountImmediateDraw();
+    CountImmediateDraw();
     const auto draw = [](DrawCapture *c, const u8 *device) {
       // No chain hint: the second's delta is in the chain's device already, so the first is not the next of the chain's
       // draws, and the second's draw follows a draw of another device image (the reuses then make everything again).
-      g_chain_hint = {};
+      ClearChainHint();
       SetReplayStackHeaders(c->stack_headers.count ? &c->stack_headers : nullptr);
       if (c->binding) {
         ApplyBindingLocked(c->binding);
         c->binding = 0;
       }
-      if (c->snapshot != SnapshotKind::Whole && ChainConstantsOn()) {
-        const ReplayConstants chain{nullptr, ~uint64_t(0), ~uint64_t(0), &g_chain_vs_dirty, &g_chain_ps_dirty,
-                                    g_chain_id};
-        DrawStateLocked(device, c->call, &chain);
-      } else {
-        DrawStateLocked(device, c->call);
-      }
+      DrawStateLocked(device, c->call,
+                      c->snapshot != SnapshotKind::Whole && ChainConstantsOn() ? &g_render_chain.constants : nullptr);
       // The constant uploads compare every group at the next draw: the first's draw took the groups the second's delta
       // wrote with the first's values.
       g_chain_vs_dirty = g_chain_ps_dirty = ~uint64_t(0);
-      g_chain_hint = {};
+      ClearChainHint();
       SetReplayStackHeaders(nullptr);
     };
     g_tile_twin.device_b = device_b;
@@ -2739,7 +3610,8 @@ bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) 
     const DrawCall &c = held->call;
     if (tile >= 0 && h.device_va == device_va && h.tile != tile && c.primitive == call.primitive &&
         c.indexed == call.indexed && c.start_vertex == call.start_vertex && c.count == call.count &&
-        c.base_vertex == call.base_vertex && c.start_index == call.start_index && c.tessellation) {
+        c.base_vertex == call.base_vertex && c.start_index == call.start_index && c.tessellation &&
+        c.own_declaration == call.own_declaration) {  // (port 1183)
       QueueTwinPair(held, capture);
       t_twin_queueing = false;
       return true;
@@ -2772,7 +3644,6 @@ bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) 
   const auto *bytes = reinterpret_cast<const u8 *>(device);
   NoteGrow(kGrowWhole, capture->state.capacity(), d3d::kDeviceSnapshotSize);  // ssasr-nx (the malloc census)
   capture->state.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
-  PlaceVertexShader(capture->state.data(), bytes);  // nfsmw-nx
   capture->snapshot = SnapshotKind::Whole;  // banjo-nx (from sa2-nx)
   CaptureStackHeaders(bytes, capture->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
   if (DeltasVerifyOn())  // M7: off, never assigned this run
@@ -2781,154 +3652,6 @@ bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) 
   SasrtNoteKickStreams(bytes);  // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies; nothing when off)
   capture->call.up_vertices = nullptr;
   capture->call.up_indices = nullptr;
-  return capture;
-}
-
-// blur-nx (2026-11-13, #13, banjo_renut_deferred_narrow): the float constant registers the bound shader at 'offset' reads,
-// as a count from register 0 (its highest one + 1); false when it is neither a renderer record of 'kind' nor an in-place
-// shader of 'kind' (FindShaderLocked's order: the record registry, then the in-place shaders), or has no cache entry.
-// 'none_ok': a null shader reads none (the pixel shader: the render thread then uses kNoRegisters). 'out': the entry.
-bool ShaderRegisters(const u8 *device, u32 offset, RecordKind kind, bool none_ok, u32 &count, uint64_t &groups,
-                     const ShaderCacheEntry *&out) {
-  const u32 va = (u32(device[offset]) << 24) | (u32(device[offset + 1]) << 16) | (u32(device[offset + 2]) << 8) |
-                 u32(device[offset + 3]);
-  groups = 0;
-  out = nullptr;
-  if (!va) {
-    count = 0;
-    return none_ok;
-  }
-  RecordKind found;
-  const ShaderCacheEntry *entry = nullptr;
-  if (records::Lookup(va, &found) && found == kind) {
-    const auto *record = GuestPtr<const ShaderRecord>(va);
-    if (!record)
-      return false;
-    entry = record->entry;
-  } else if (!InPlaceShaderEntry(va, kind, &entry)) {  // blur-nx (2026-11-13, #13's fix): Blur's shaders
-    return false;
-  }
-  if (!entry)
-    return false;
-  out = entry;
-  // ssasr-nx (2026-11-27, batch 5 H10): the count and groups kept for the last entry of each kind, with its read mask
-  // (recomputed when either differs): two lookups a Begin*Vertices draw, the same shaders draw after draw (0.08-0.09 ms
-  // a frame in the console tables). Under the chain's lock (CaptureDeferred's callers hold it when the deltas are on).
-  struct Memo {
-    const ShaderCacheEntry *entry = nullptr;
-    uint32_t mask[8] = {};
-    u32 count = 0;
-    uint64_t groups = 0;
-  };
-  static Memo memo[2];
-  const bool memo_on = ::ssasr::host50::On(::ssasr::host50::H(10)) && DeltasOn();
-  Memo &m = memo[kind == RecordKind::PixelShader ? 1 : 0];
-  if (memo_on && m.entry == entry && std::memcmp(m.mask, entry->floatConstants, sizeof(m.mask)) == 0) {
-    count = m.count;
-    groups = m.groups;
-    return true;
-  }
-  count = 0;
-  for (int w = 7; w >= 0; --w) {
-    if (const u32 bits = entry->floatConstants[w]) {
-      count = u32(w) * 32 + 32 - u32(__builtin_clz(bits));
-      break;
-    }
-  }
-  // blur-nx (2026-11-13, #53): the 64-byte groups (four registers) holding a register it reads.
-  for (u32 w = 0; w < 8; ++w) {
-    const u32 bits = entry->floatConstants[w];
-    for (u32 g = 0; g < 8; ++g)
-      if ((bits >> (4 * g)) & 0xFu) groups |= uint64_t(1) << (w * 8 + g);
-  }
-  if (memo_on) {  // H10
-    m.entry = entry;
-    std::memcpy(m.mask, entry->floatConstants, sizeof(m.mask));
-    m.count = count;
-    m.groups = groups;
-  }
-  return true;
-}
-
-// blur-nx (2026-11-13, #53): the groups of 'groups' (bit g = registers 4g..4g+3, 64 bytes) copied in runs; the bytes.
-size_t CopyGroups(u8 *out, const u8 *bytes, u32 base, uint64_t groups) {
-  size_t copied = 0;
-  while (groups) {
-    const u32 first = u32(__builtin_ctzll(groups));
-    const uint64_t rest = groups >> first;
-    const u32 run = rest == ~uint64_t(0) >> first ? 64 - first : u32(__builtin_ctzll(~rest));
-    std::memcpy(out + base + first * 64, bytes + base + first * 64, size_t(run) * 64);
-    copied += size_t(run) * 64;
-    groups = first + run >= 64 ? 0 : groups & ~((uint64_t(1) << (first + run)) - 1);
-  }
-  return copied;
-}
-
-// The capture of a Begin*Vertices draw: Capture's, with only the float constant registers its shaders read (the
-// rest of the device whole); Capture itself when a shader's registers are not known.
-DrawCapture *CaptureDeferred(u32 device_va, const DrawCall &call) {
-  static std::atomic<int8_t> narrow_on_latch{0};  // port 459: latched without a guard
-  const bool narrow_on = ::rex::LatchedFlag(narrow_on_latch, [&] { return bool(REXCVAR_GET(banjo_renut_deferred_narrow)); });
-  if (!narrow_on)
-    return Capture(device_va, call);
-  auto *device = GuestPtr<d3d::Device>(device_va);
-  if (!device)
-    return nullptr;
-  const auto *bytes = reinterpret_cast<const u8 *>(device);
-  u32 vs_regs = 0, ps_regs = 0;
-  uint64_t vs_groups = 0, ps_groups = 0;
-  const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;
-  if (!ShaderRegisters(bytes, d3d::kDeviceOffsetVertexShaderLive, RecordKind::VertexShader, false, vs_regs, vs_groups,
-                       vs_entry) ||
-      !ShaderRegisters(bytes, d3d::kDeviceOffsetPixelShader, RecordKind::PixelShader, true, ps_regs, ps_groups,
-                       ps_entry))
-    return Capture(device_va, call);
-  ClearPending(device, device_va);
-  DrawCapture *capture = g_capture_pool.TakeBig();  // ssasr-nx (batch 5 N23): its narrow buffer kept
-  capture->narrow_vs = vs_entry;  // blur-nx (2026-11-13, #13's fix): checked on the render thread (NarrowCheckLocked)
-  capture->narrow_ps = ps_entry;
-  if (!capture->narrow)
-    capture->narrow.reset(new u8[d3d::kDeviceSnapshotSize]);
-  u8 *out = capture->narrow.get();
-  static std::atomic<int8_t> poison_latch{0};  // port 459: latched without a guard
-  const bool poison = ::rex::LatchedFlag(poison_latch, [&] { return bool(REXCVAR_GET(banjo_renut_deferred_narrow_poison)); });
-  if (poison)  // NaNs (0xFF bytes) in every byte left out
-    std::memset(out, 0xFF, d3d::kDeviceSnapshotSize);
-  // blur-nx (2026-11-13, #54): the device's never-read ranges left out too (the delta chain's narrow map, which
-  // banjo_renut_snapshot_deltas_verify checks: the dirty masks, ring pointers and call tables before the fetch
-  // constants, the private words 10880-11775); banjo_renut_deferred_narrow_groups: #53's groups, else the prefixes.
-  static std::atomic<int8_t> groups_on_latch{0};  // port 459: latched without a guard
-  const bool groups_on = ::rex::LatchedFlag(groups_on_latch, [&] { return bool(REXCVAR_GET(banjo_renut_deferred_narrow_groups)); });
-  size_t copied = 0;
-  std::memcpy(out + kDeltaUnreadEnd, bytes + kDeltaUnreadEnd, kDeltaVertexF - kDeltaUnreadEnd);
-  copied += kDeltaVertexF - kDeltaUnreadEnd;
-  if (groups_on) {
-    copied += CopyGroups(out, bytes, kDeltaVertexF, vs_groups);
-    copied += CopyGroups(out, bytes, kDeltaPixelF, ps_groups);
-  } else {
-    std::memcpy(out + kDeltaVertexF, bytes + kDeltaVertexF, size_t(vs_regs) * 16);
-    std::memcpy(out + kDeltaPixelF, bytes + kDeltaPixelF, size_t(ps_regs) * 16);
-    copied += size_t(vs_regs + ps_regs) * 16;
-  }
-  std::memcpy(out + kDeltaTailBegin, bytes + kDeltaTailBegin, kDeltaPrivateUnreadBegin - kDeltaTailBegin);
-  std::memcpy(out + kDeltaPrivateUnreadEnd, bytes + kDeltaPrivateUnreadEnd,
-              d3d::kDeviceSnapshotSize - kDeltaPrivateUnreadEnd);
-  copied += (kDeltaPrivateUnreadBegin - kDeltaTailBegin) + (d3d::kDeviceSnapshotSize - kDeltaPrivateUnreadEnd);
-  PlaceVertexShader(out, bytes);  // nfsmw-nx
-  capture->narrowed = true;
-  capture->snapshot = SnapshotKind::Whole;
-  CaptureStackHeaders(bytes, capture->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
-  if (DeltasVerifyOn())  // M7: off, never assigned this run
-    capture->verify.clear();
-  capture->call = call;
-  SasrtNoteKickStreams(bytes);  // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies; nothing when off)
-  capture->call.up_vertices = nullptr;
-  capture->call.up_indices = nullptr;
-  if (DeltasOn()) {  // (the caller holds g_delta.mutex then)
-    ++g_delta.narrowed;
-    g_delta.narrowed_bytes += copied;
-    g_delta.narrowed_prefix_bytes += d3d::kDeviceSnapshotSize - size_t(512 - vs_regs - ps_regs) * 16;  // #13's alone
-  }
   return capture;
 }
 
@@ -2972,32 +3695,20 @@ constexpr uint64_t kReadTouchBits = MakeReadTouchBits();
 static_assert(std::popcount(kReadTouchBits) == kDeltaReadChunks.count);  // every read chunk has its bit
 u32 g_marked_deltas = 0;  // under the chain's lock: the sparse check's count
 
-inline uint64_t &DeltaMarksOf(u32 device_va) {
-  return native::g_touch[native::TouchSlotOf(device_va)].chunks;
-}
+inline native::TouchSlot &DeltaMarksOf(u32 device_va) { return native::g_touch[native::TouchSlotOf(device_va)]; }
 // A device of the chain whose marks are a sink (no slot of its own: NewOp takes a slot's).
 inline bool DeltaMarksSink(u32 device_va) {
   return native::TouchSlotOf(device_va) >= native::kTouchSlots;
 }
 // ssasr-nx (2026-11-27, batch 5 H6): inline (a call twice a draw: 0.05-0.09 ms a frame in the console tables).
 [[gnu::always_inline]] inline bool MarkedDeltasOn(u32 device_va) {
-#if defined(NFSMW_MOTOR_BASE)
-  // nfsmw-nx (2026-12-09): the base's TagChunks is Katamari's (its m_Pending bits); NFSMW's own map is MarkedDelta's
-  // (NfsmwTagChunks, from the tags its FlushState cleared: NoteFlushedTags). nfsmw_deltas_marcados off: compare all.
-  // (12/12/2026: a plain byte read once, not a local static: its guard was an ldar at every call.)
-  static int8_t nfsmw_on = -1;
-  if (nfsmw_on < 0) [[unlikely]]
-    nfsmw_on = REXCVAR_GET(nfsmw_deltas_marcados) ? 1 : 0;
-  if (!nfsmw_on)
-    return false;
-#endif
   return ::ssasr::host50::On(2) && DeltasNarrowOn() &&
          !::ssasr::host50::g_marks_failed.load(std::memory_order_relaxed) &&
          !g_layout_mismatch.load(std::memory_order_relaxed) && DeltaMarksSink(device_va);  // port 391
 }
 void TakeDeltaMarks(u32 device_va) {
   if (::ssasr::host50::On(2) && DeltaMarksSink(device_va))
-    DeltaMarksOf(device_va) = 0;
+    (void)native::TakeMarks(DeltaMarksOf(device_va));  // (port 1638: with those from before the last image)
 }
 // pgr4-nx (2026-12-11, the main game thread's host code; renut_draw_hot_line, A/B 606): the switches every draw read
 // were each a load from a line of their own, mostly gone from the L1 by the next draw (the game's ~5.5 us of code
@@ -3068,7 +3779,8 @@ REXCVAR_DEFINE_BOOL(renut_stack_headers_fast, true, "Renut",
                     "before. In-run A/B 609")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool StackHeadersFastKey() {
-  static const bool on = REXCVAR_GET(renut_stack_headers_fast);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_stack_headers_fast)); });
   return on;
 }
 // renut-ultimate (2026-12-18, Katamari's draw thread, its host code; each exact, each its in-run A/B):
@@ -3109,10 +3821,48 @@ REXCVAR_DEFINE_BOOL(renut_host_round4, true, "Renut",
 REXCVAR_DEFINE_BOOL(renut_drawer_note_hot, true, "Renut",
                     "Renut's renderer: the drawer census's last device kept on the draw line. Exact. In-run A/B 714")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_draw_lookups_ahead, true, "Renut",
+                    "Renut's renderer (port 1591): what the drawing thread looks up for a draw is asked for ahead: a Begin*Vertices draw's "
+                    "shaders and capture at its start (in-run A/B 646), a vertex shader's bind when the game sets it (647). Hints. Off: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// CaptureDeferred's switches, fixed for the run, in one byte (port 1418; 0: not asked yet).
+enum : u8 { kNarrowKnown = 1, kNarrowOn = 2, kNarrowPoison = 4, kNarrowGroups = 8, kNarrowKept = 16 };
+constinit std::atomic<u8> g_narrow_how{0};
+[[gnu::cold, gnu::noinline]] u8 NarrowHowAsk() {
+  const u8 how = u8(kNarrowKnown | (REXCVAR_GET(banjo_renut_deferred_narrow) ? kNarrowOn : 0) |
+                    (REXCVAR_GET(banjo_renut_deferred_narrow_poison) ? kNarrowPoison : 0) |
+                    (REXCVAR_GET(banjo_renut_deferred_narrow_groups) ? kNarrowGroups : 0) |
+                    (::ssasr::host50::On(::ssasr::host50::H(10)) ? kNarrowKept : 0));
+  g_narrow_how.store(how, std::memory_order_relaxed);
+  return how;
+}
+// Port 1635 (host code round 2, 2026-12-27): whether every switch a Begin*Vertices draw asks has the value BeginImage is written for: once a frame
+// (RefreshDrawHot, whose own answers these are), not at every such draw, about 20 loads from as many as nine lines.
+bool BeginsUsual() {
+  namespace h50 = ::ssasr::host50;
+  const DrawHot &h = g_draw_hot;
+  const HostRoundFlags &r = g_host_round;
+  const DeltaChain &c = g_delta;
+  const auto set = [](const auto &flag) { return flag.load(std::memory_order_relaxed) > 0; };
+  u8 how = g_narrow_how.load(std::memory_order_relaxed);
+  if (!how)
+    how = NarrowHowAsk();
+  return h.inline_ok && h.note_fast && h.stack_fast && r.inline_rc && set(c.ready_inline) && set(c.mutex.fast_) && set(c.skip_unmarked) &&
+         c.staging.load(std::memory_order_relaxed) == 0 && r.tags_off && h50::On(2) && DeltasOn() && !DeferredChainOn() &&
+         !SasrtKickNotesOn() && how == (kNarrowKnown | kNarrowOn | kNarrowGroups | kNarrowKept);
+}
+[[gnu::always_inline]] inline void DropUnusualBeginWay() {  // port 1636
+  if (!g_host_round.begins_usual || banjo::renut_gpu::g_ab_off_plain == 1134) [[unlikely]] {
+    std::atomic_thread_fence(std::memory_order_seq_cst);  // (KeepBeginWay)
+    g_waiting_image.way.store(0, std::memory_order_relaxed);
+  }
+}
 [[gnu::cold, gnu::noinline]] void RefreshDrawHot() {
   namespace h50 = ::ssasr::host50;
-  static const bool key = REXCVAR_GET(renut_draw_hot_line);
+  static std::atomic<int8_t> key_slot{0};  // port 1178
+  const bool key = ::rex::LatchedFlag(key_slot, [] { return bool(REXCVAR_GET(renut_draw_hot_line)); });
   DrawHot &h = g_draw_hot;
+  DropUsualWay();  // port 1412: the switches are read again here, the usual way decided from them at the next rebase
   h.on = key && banjo::renut_gpu::g_ab_off_plain != 606;
   h.fast15 = h50::On(15) && HookFastPathsOn();
   h.marked = h50::On(2) && DeltasNarrowOn() && !h50::g_marks_failed.load(std::memory_order_relaxed) &&
@@ -3122,7 +3872,8 @@ REXCVAR_DEFINE_BOOL(renut_drawer_note_hot, true, "Renut",
   h.verify = h50::VerifyOn();
   h.mark_check = h50::MarkCheckEvery();
   h.inline_ok = h.on && h.fast15;
-  static const bool bind4_key = REXCVAR_GET(renut_binding_cache4);
+  static std::atomic<int8_t> bind4_key_slot{0};  // port 1178
+  const bool bind4_key = ::rex::LatchedFlag(bind4_key_slot, [] { return bool(REXCVAR_GET(renut_binding_cache4)); });
   h.bind4 = bind4_key && !banjo::renut_gpu::H30AbOff(banjo::renut_gpu::g_ab_off_plain, 700);
   {  // renut-ultimate (2026-12-18): 706-716
     const int ab = banjo::renut_gpu::g_ab_off_plain;
@@ -3131,11 +3882,14 @@ REXCVAR_DEFINE_BOOL(renut_drawer_note_hot, true, "Renut",
                       note_key = REXCVAR_GET(renut_drawer_note_hot);
     g_host_round.chain_ahead = ahead_key && !::banjo::renut_gpu::H30AbOff(ab, 706);
     g_host_round.copy_ahead = copy_key && !::banjo::renut_gpu::H30AbOff(ab, 707);
-    static const bool probes_key = REXCVAR_GET(renut_binding_probes_relaxed);
+    static std::atomic<int8_t> probes_key_slot{0};  // port 1178
+    const bool probes_key =
+        ::rex::LatchedFlag(probes_key_slot, [] { return bool(REXCVAR_GET(renut_binding_probes_relaxed)); });
     g_host_round.probes_relaxed = probes_key && !::banjo::renut_gpu::H30AbOff(ab, 705);
     const bool fast13 = mutex_key && !::banjo::renut_gpu::H30AbOff(ab, 708) && h50::On(13);
     g_delta.mutex.fast_.store(fast13, std::memory_order_relaxed);
     g_deferred_mutex.fast_.store(fast13, std::memory_order_relaxed);
+    g_held_clears_mutex.fast_.store(fast13, std::memory_order_relaxed);  // port 1634
     DeltaChain &c = g_delta;
     c.skip_unmarked.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 710) && !UnmarkedAnyLatched() ? 1 : 0, std::memory_order_relaxed);
     c.staging.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 711) ? int8_t(StagingOn() ? 1 : 0) : int8_t(-1), std::memory_order_relaxed);
@@ -3147,16 +3901,17 @@ REXCVAR_DEFINE_BOOL(renut_drawer_note_hot, true, "Renut",
     c.ready_inline.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 716) && h.on && h.fast15 ? 1 : 0, std::memory_order_relaxed);
     h.note_fast = note_key && !::banjo::renut_gpu::H30AbOff(ab, 714) && h50::On(22);
     // renut-ultimate (2026-12-18): the second round, 720-734 (one key, an A/B number each)
-    static const bool r2 = REXCVAR_GET(renut_host_round2);
+    static std::atomic<int8_t> r2_slot{0};  // port 1178
+    const bool r2 = ::rex::LatchedFlag(r2_slot, [] { return bool(REXCVAR_GET(renut_host_round2)); });
     HostRoundFlags &r = g_host_round;
     r.binding_known = r2 && !::banjo::renut_gpu::H30AbOff(ab, 724) ? BindingSwitchesNow() : int8_t(-1);
     r.marks_slot = r2 && !::banjo::renut_gpu::H30AbOff(ab, 726);
     r.tags_off = r2 && !::banjo::renut_gpu::H30AbOff(ab, 728) && !native::g_tags_narrow;
-    r.stack_first = r2 && !::banjo::renut_gpu::H30AbOff(ab, 730);
     r.dev_from_line = r2 && !::banjo::renut_gpu::H30AbOff(ab, 732);
     r.cap_line = r2 && !::banjo::renut_gpu::H30AbOff(ab, 733);
     // renut-ultimate (2026-12-18): the third round, 735-749
-    static const bool r3 = REXCVAR_GET(renut_host_round3);
+    static std::atomic<int8_t> r3_slot{0};  // port 1178
+    const bool r3 = ::rex::LatchedFlag(r3_slot, [] { return bool(REXCVAR_GET(renut_host_round3)); });
     r.dev_capture = r3 && !::banjo::renut_gpu::H30AbOff(ab, 737);
     r.measure_line = r3 && !::banjo::renut_gpu::H30AbOff(ab, 738);
     r.measure_skip = ab == 245;
@@ -3173,17 +3928,129 @@ REXCVAR_DEFINE_BOOL(renut_drawer_note_hot, true, "Renut",
                                           (r3 && !::banjo::renut_gpu::H30AbOff(ab, 742) ? native::kRound3SurfaceInfo : 0) |
                                           (r3 && !::banjo::renut_gpu::H30AbOff(ab, 743) ? native::kRound3Predication : 0) |
                                           (r3 && !::banjo::renut_gpu::H30AbOff(ab, 744) ? native::kRound3StreamWords : 0));
-    rex::kernel::g_kernel_fast.off.store((r3 ? 0u : 3u) | (::banjo::renut_gpu::H30AbOff(ab, 745) ? 1u : 0u) | (::banjo::renut_gpu::H30AbOff(ab, 746) ? 2u : 0u),
-                                         std::memory_order_relaxed);
+    rex::kernel::SetKernelFastOff((r3 ? 0u : 3u) | (::banjo::renut_gpu::H30AbOff(ab, 745) ? 1u : 0u) | (::banjo::renut_gpu::H30AbOff(ab, 746) ? 2u : 0u) |
+                                  (ab == 1000 ? 4u : 0u) | (ab == 1001 ? 8u : 0u) |  // port 1171
+                                  (ab == 1170   ? uint32_t(rex::kernel::kKernelOffHandleWords)
+                                   : ab == 1171 ? uint32_t(rex::kernel::kKernelOffEventWords)
+                                   : ab == 1172 ? uint32_t(rex::kernel::kKernelOffWordWaits)
+                                   : ab == 1173 ? uint32_t(rex::kernel::kKernelOffWaitLists)
+                                   : ab == 1174 ? uint32_t(rex::kernel::kKernelOffSemaphoreSleeps)
+                                                : 0u));  // ports 1670, 1672, 1674, 1675, 1677
     // renut-ultimate (2026-12-18): the fourth round, 750-764
-    static const bool r4 = REXCVAR_GET(renut_host_round4);
+    static std::atomic<int8_t> r4_slot{0};  // port 1178
+    const bool r4 = ::rex::LatchedFlag(r4_slot, [] { return bool(REXCVAR_GET(renut_host_round4)); });
     r.index_ahead = r4 && !::banjo::renut_gpu::H30AbOff(ab, 753);
-    native::g_setter_hot.round4 = uint8_t(r4 && !::banjo::renut_gpu::H30AbOff(ab, 758) ? native::kRound4ListLines : 0);
+    static std::atomic<int8_t> ahead_slot{0};  // port 1591
+    const bool ahead = ::rex::LatchedFlag(ahead_slot, [] { return bool(REXCVAR_GET(renut_draw_lookups_ahead)); });
+    r.next_ahead = ahead && ab != 646;
+    native::g_setter_hot.round4 = uint8_t((r4 && !::banjo::renut_gpu::H30AbOff(ab, 758) ? native::kRound4ListLines : 0) |
+                                          (ahead && ab != 646 ? native::kRound4AskDraw : 0) | (ahead && ab != 647 ? native::kRound4AskBinding : 0) |
+                                          (render_thread::DirectOn() && ab != 1260 && DirectAskAheadOn() ? native::kRound4AskRecords : 0) |
+                                          (ab != 1271 ? native::kRound4AskStream : 0) | (ab != 1272 ? native::kRound4AskGroups : 0));  // port 1841
   }
   render_thread::RefreshPushHot();  // pgr4-nx (2026-12-11, A/B 611): the push's line, at the same time
   h.stack_fast = StackHeadersFastKey() && banjo::renut_gpu::g_ab_off_plain != 609 && h50::On(17) &&
                  StackHeaderModeNow() == 2 && banjo::renut_gpu::g_ab_off_plain != 215;
   h.ready = true;
+  g_host_round.begins_usual = BeginsUsual();
+  DropUnusualBeginWay();
+}
+
+// Port 1840 (host code round 2, 2026-12-27; in-run A/B 1270): RefreshDrawHot at the Swap only when something it reads has changed. It is some 1200
+// instructions, run once a frame, so none of them is in the first cache by then, and it asks some forty switches on as many lines, each for the
+// answer it gave the frame before: they are latched. What can change while a game runs is the in-run A/B's two words, the two failure flags,
+// the layout guard's set-up and period, and the narrow tags' switch (RefreshSees). Of what it sets, two are also changed elsewhere, and are looked
+// at here as well: 'marked' (a failure) and 'skip_guard' (ForgetSnapshotDeltas: the guard is to look again). What is done in every frame whatever
+// the switches say stays so: the usual way dropped, the push's line made, the Begin way dropped where it is not the usual one. Every 64th frame it
+// is all read again. tools/tests/switches_kept_test.py holds the list: a name new to RefreshDrawHot fails there until it is said what it is.
+REXCVAR_DEFINE_BOOL(renut_switches_kept, true, "Renut",
+                    "Port 1840: the drawing thread's switches are read again at a frame's end only when one of the few that can change while a game "
+                    "runs has changed, and at every 64th frame. Off: all of them at every frame, as before. With renut_draw_stream_verify they are "
+                    "read at every frame and compared. In-run A/B 1270")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kSwitchesKeptFor = 63;  // frames
+struct SwitchesKept {
+  int ab = 0, ab_off = 0;
+  u32 sees = 0;
+  u32 left = 0;         // for so many frames more (0: read them)
+  bool failed = false;  // (the verify found a difference: never kept again)
+};
+constinit std::atomic<u32> g_switches_read{0};  // port 1842: the frames' ends that read them all, for the 10 s report (the Swap's thread alone adds)
+constinit SwitchesKept g_switches_kept;  // the Swap's thread's
+[[gnu::always_inline]] inline u32 RefreshSees() {
+  const DeltaChain &c = g_delta;
+  return u32(::ssasr::host50::g_marks_failed.load(std::memory_order_relaxed)) | u32(g_layout_mismatch.load(std::memory_order_relaxed)) << 1 |
+         u32(c.guard_ready) << 2 | u32(g_layout_guard.period == 0) << 3 | u32(native::g_tags_narrow) << 4;
+}
+[[gnu::always_inline]] inline u32 RefreshLeft() {
+  return u32(g_draw_hot.marked) << 5 | u32(uint8_t(g_delta.skip_guard.load(std::memory_order_relaxed))) << 8;
+}
+struct SwitchesSet {  // all that RefreshDrawHot sets, for the verify
+  uint8_t bytes[sizeof(HostRoundFlags) + 32];
+};
+[[gnu::cold, gnu::noinline]] SwitchesSet SwitchesNow() {
+  SwitchesSet to{};
+  const DrawHot &h = g_draw_hot;
+  const DeltaChain &c = g_delta;
+  HostRoundFlags r = g_host_round;
+  r.kick_draws = 0, r.cap = 0;  // (the first draw's)
+  std::memcpy(to.bytes, &r, sizeof(r));
+  const auto now = [](const auto &flag) { return uint8_t(flag.load(std::memory_order_relaxed)); };
+  const uint8_t rest[] = {h.ready,     h.on,         h.fast15,     h.marked,         h.delta_prefetch,      h.h9,           h.verify,
+                          h.inline_ok, h.stack_fast, h.bind4,      h.note_fast,      now(c.mutex.fast_),    now(g_deferred_mutex.fast_),
+                          now(g_held_clears_mutex.fast_),          now(c.skip_unmarked), now(c.staging),    now(c.skip_guard),
+                          now(c.skip_twin), now(c.deltas_on),      now(c.ready_inline), native::g_setter_hot.round3, native::g_setter_hot.round4};
+  const uint32_t words[] = {uint32_t(h.mark_check), rex::kernel::g_kernel_fast.off.load(std::memory_order_relaxed)};
+  static_assert(sizeof(rest) <= 24 && sizeof(words) == 8);
+  std::memcpy(to.bytes + sizeof(r), rest, sizeof(rest));
+  std::memcpy(to.bytes + sizeof(r) + 24, words, sizeof(words));
+  return to;
+}
+[[gnu::cold, gnu::noinline]] void CheckKeptSwitches(u32 sees) {  // (renut_draw_stream_verify)
+  const SwitchesSet was = SwitchesNow();
+  RefreshDrawHot();
+  const SwitchesSet now = SwitchesNow();
+  g_stream_checked.fetch_add(1, std::memory_order_relaxed);
+  if (!std::memcmp(&was, &now, sizeof(was)) || sees != RefreshSees())
+    return;
+  g_switches_kept.failed = true;
+  g_switches_kept.left = 0;
+  g_stream_differ.fetch_add(1, std::memory_order_relaxed);
+  size_t at = 0;
+  while (was.bytes[at] == now.bytes[at])
+    ++at;
+  RGPU_WARN("[renut] renut_draw_stream_verify: a switch kept over a frame (renut_switches_kept) has changed: byte {}, {} then {}; read at every "
+            "frame from now on", at, was.bytes[at], now.bytes[at]);
+}
+[[gnu::always_inline]] inline void RefreshAtSwap() {
+  SwitchesKept &k = g_switches_kept;
+  // (read before the refresh: what changes in the middle of it is another word at the next frame, and all is read again)
+  const int ab = banjo::renut_gpu::g_ab_off_plain, ab_off = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
+  const u32 sees = RefreshSees();
+  if (k.left && k.ab == ab && k.ab_off == ab_off && k.sees == (sees | RefreshLeft())) [[likely]] {
+    --k.left;
+    static const bool verify = REXCVAR_GET(renut_draw_stream_verify);
+    // Port 1891: nothing that the joins by the marks go by has changed: they stay (the chain's device is forgotten, not what is marked).
+    const u8 joins = LoadWord(g_delta.joins);
+    if (verify) [[unlikely]] {
+      CheckKeptSwitches(sees);  // (drops them with the rest)
+      if ((joins & kJoinKept) && !k.failed && sees == RefreshSees())
+        g_delta.joins.store(joins, std::memory_order_relaxed);
+      return;
+    }
+    if (joins & kJoinKept) [[likely]]
+      DropUsualDraws();
+    else
+      DropUsualWay();
+    render_thread::RefreshPushHot();
+    DropUnusualBeginWay();
+    return;
+  }
+  RefreshDrawHot();
+  g_switches_read.store(g_switches_read.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  static const bool key = REXCVAR_GET(renut_switches_kept);
+  k.ab = ab, k.ab_off = ab_off, k.sees = sees | RefreshLeft();
+  k.left = key && !k.failed && ab != 1270 ? kSwitchesKeptFor : 0;
 }
 [[gnu::always_inline]] inline const DrawHot &DrawHotNow() {
   if (!g_draw_hot.ready) [[unlikely]]
@@ -3196,8 +4063,10 @@ REXCVAR_DEFINE_BOOL(renut_drawer_note_hot, true, "Renut",
 }
 // A marks' failure flag was set: MarkedDeltasOn is false from now on, and so is the line's copy.
 [[gnu::always_inline]] inline void DrawHotMarksFailed() {
-  if (::ssasr::host50::g_marks_failed.load(std::memory_order_relaxed))
+  if (::ssasr::host50::g_marks_failed.load(std::memory_order_relaxed)) {
     g_draw_hot.marked = false;
+    DropUsualWay();  // port 1412
+  }
 }
 // pgr4-nx (2026-12-10, the game thread's host code; renut_marks_learn, A/B 593): PGR4 changes device chunk +0x2F80 at
 // its first frame with no mark (D3D's device set-up, which nothing hooked marks), so the first sparse check turned the
@@ -3211,20 +4080,28 @@ REXCVAR_DEFINE_BOOL(renut_drawer_note_hot, true, "Renut",
 // a chunk changed with no mark is found only at the next sparse check, so each newly learned one may be a few deltas
 // behind first. A chunk a game is known to write unmarked is listed instead in ssasr_renut_host50_always_compare
 // (compared at every delta from the start: PGR4's "0x2F80"); pgr4-nx's 0x2F80 is not built in here.
-#if defined(NFSMW_MOTOR_BASE)
-// nfsmw-nx (2026-12-11): on in NFSMW (its known unmarked chunks are kNfsmwUnmarkedBits): a new one is compared from its
-// sparse check on rather than turning the marked compare off for the run.
-REXCVAR_DEFINE_BOOL(renut_marks_learn, true, "Renut",
-#else
-REXCVAR_DEFINE_BOOL(renut_marks_learn, false, "Renut",
-#endif
+// (nfsmw-nx, 2026-12-11: on in Most Wanted; its known unmarked chunks are NFSMW_ALWAYS_COMPARE's.)
+REXCVAR_DEFINE_BOOL(renut_marks_learn, false,
+                    "Renut",
                     "Renut's renderer: a chunk the marks' sparse check finds changed with no mark is compared at every "
                     "delta from then on, so the marked compare (ssasr_renut_host50 #2) stays on (past "
                     "renut_marks_learn_most such chunks it goes off as before). Off: one change with no mark turns the marked compare off for the run, as "
                     "before; a game's known unmarked chunks go in ssasr_renut_host50_always_compare. In-run A/B 593")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#if defined(NFSMW_MOTOR_BASE)
+REXCVAR_DEFINE_BOOL(nfsmw_marks_learn, false, "NFSMW", "renut_marks_learn, for finding more of the game's unmarked device chunks (the log names them)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#endif
 bool MarksLearnOn() {
-  static const bool on = REXCVAR_GET(renut_marks_learn);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] {
+#if defined(NFSMW_MOTOR_BASE)  // nfsmw-nx (2026-12-29): older nfsmw.toml files have renut_marks_learn on, which keeps every draw off the
+                               // usual way (port 1412); all the chunks it found are named, so it takes a key of its own to look for more
+    return bool(REXCVAR_GET(nfsmw_marks_learn));
+#else
+    return bool(REXCVAR_GET(renut_marks_learn));
+#endif
+  });
   return on;
 }
 // pgr4-nx (2026-12-10, the game thread's host code; A/B 594): MarkedDelta's first act (ssasr's N16) fetched the
@@ -3237,7 +4114,8 @@ REXCVAR_DEFINE_BOOL(renut_delta_out_prefetch_off, true, "Renut",
                     "compared (ssasr_renut_host50 N16's 512 bytes). In-run A/B 594")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool DeltaOutPrefetchOffKey() {
-  static const bool on = REXCVAR_GET(renut_delta_out_prefetch_off);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_delta_out_prefetch_off)); });
   return on;
 }
 // pgr4-nx (2026-12-10, the game thread's host code; the census of e147c on the line, a second: 86,042 deltas, 2.50
@@ -3261,11 +4139,13 @@ REXCVAR_DEFINE_BOOL(renut_groups_uncompared, false, "Renut",
                     "shadow (ssasr_renut_host50 #5 off for the chain). The same pixels. In-run A/B 597")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool MarksBlindTakeKey() {
-  static const bool on = REXCVAR_GET(renut_marks_blind_take);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_marks_blind_take)); });
   return on;
 }
 bool GroupsUncomparedKey() {
-  static const bool on = REXCVAR_GET(renut_groups_uncompared);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_groups_uncompared)); });
   return on;
 }
 // pgr4-nx (2026-12-10, A/B 601): see QueueDraw's end.
@@ -3275,7 +4155,8 @@ REXCVAR_DEFINE_BOOL(renut_next_delta_prefetch, false, "Renut",
                     "writing. A hint only. In-run A/B 601")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool NextDeltaPrefetchKey() {
-  static const bool on = REXCVAR_GET(renut_next_delta_prefetch);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_next_delta_prefetch)); });
   return on;
 }
 // (pgr4-nx pre-learns PGR4's +0x2F80 here; the base learns nothing ahead: ssasr_renut_host50_always_compare names such
@@ -3302,7 +4183,8 @@ REXCVAR_DEFINE_BOOL(renut_fallback_groups_compared, true, "Renut",
                     "every dirty group, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool FallbackGroupsKey() {
-  static const bool on = REXCVAR_GET(renut_fallback_groups_compared);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_fallback_groups_compared)); });
   return on;
 }
 // ssasr-nx (2026-11-27, batch 5): at a rebase (the shadow is about to be the whole device again): H32 the shadow's
@@ -3345,7 +4227,8 @@ REXCVAR_DEFINE_BOOL(renut_setter_shadow_prefetch_off, true, "Renut",
                     "changes the drawing device (ssasr_renut_host50 H31). A hint only. In-run A/B 608")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SetterShadowPrefetchOffNow() {
-  static const bool key = REXCVAR_GET(renut_setter_shadow_prefetch_off);
+  static std::atomic<int8_t> key_slot{0};  // port 1178
+  const bool key = ::rex::LatchedFlag(key_slot, [] { return bool(REXCVAR_GET(renut_setter_shadow_prefetch_off)); });
   return key && banjo::renut_gpu::g_ab_off_plain != 608;
 }
 // 'staged' (the thread batch T1: the submit worker owns the shadow): the setters' slots only; no setter asks for a
@@ -3370,11 +4253,7 @@ void PlaceDeltaShadow(u32 device_va, const u8 *bytes, bool staged = false) {
   native::g_setter_log.count = 0;
   native::g_setter_log.overflow = false;
   native::g_log_raw = 0;
-  native::SyncSetterHot();  // pgr4-nx (2026-12-11, A/B 610): the setter line's copies
-  // pgr4-nx (2026-12-11, A/B 612): the drawing device for DeviceAt (the same slot TouchSlotOf gives it, its bytes)
-  native::g_setter_hot.dev_slot = slot;
-  native::g_setter_hot.dev_bytes = const_cast<u8 *>(bytes);
-  native::g_setter_hot.dev_va = device_va;
+  native::SetDrawingDevice(device_va, slot, const_cast<u8 *>(bytes));  // port 1648: the setter line (A/B 610, 612, port 1401)
 }
 // ssasr-nx (2026-11-26, batch 4, after the console race of 22:50): each touch bit's chunk at compile time (its device
 // offset, its delta index, and which one is the short tail chunk). The first form decided fetch-or-tail and short-or-
@@ -3401,6 +4280,28 @@ constexpr TouchBitTable MakeTouchBitTable() {
 }
 constexpr TouchBitTable kTouchBit = MakeTouchBitTable();
 static_assert(std::popcount(kTouchBit.short_bits & kReadTouchBits) <= 1);
+// Port 1411 (host code round, 2026-12-27): what the marked delta takes as given of the table above, each checked here for
+// this device layout: touch bit b is chunk kTouchFirstChunk + b (the header's bits are the touch bits moved up); a
+// chunk's offset is 64 bytes a bit in two rows; the one short chunk is the device's last, behind every other bit, its
+// size a constant (its copies are inline, not two memcpy calls with every register saved around them).
+constexpr u32 kTouchFirstChunk = TouchBitChunk(0);
+constexpr u32 TouchBitOffset(u32 b) {
+  return b * kDeltaUnitBytes + (b < kTouchFetchBits ? kDeltaUnreadEnd : kDeltaTailBegin - kTouchFetchBits * kDeltaUnitBytes);
+}
+constexpr uint64_t kShortTouchBit = kTouchBit.short_bits & kReadTouchBits;
+constexpr u32 kShortTouchAt = kShortTouchBit ? kTouchBit.at[std::countr_zero(kShortTouchBit)] : 0;
+constexpr u32 kShortTouchBytes = kShortTouchBit ? DeltaChunkSize(kTouchBit.chunk[std::countr_zero(kShortTouchBit)]) : 0;
+constexpr bool TouchBitsInRows() {
+  for (u32 b = 0; b < 64; ++b) {
+    if (!((kReadTouchBits >> b) & 1))
+      continue;
+    if (kTouchBit.chunk[b] != kTouchFirstChunk + b || kTouchBit.at[b] != TouchBitOffset(b))
+      return false;
+  }
+  return kTouchFirstChunk > 0 && kTouchFirstChunk < 64 &&
+         (!kShortTouchBit || (kReadTouchBits & ~kShortTouchBit) < kShortTouchBit);
+}
+static_assert(TouchBitsInRows(), "a marked delta's header and copies count on it (MarkedDelta)");
 
 // Port 594 (Theft4-NX U45, ffaa3ac, its t4_marked_tail_compare; made general): the device chunks a port's game changes
 // with no setter mark or dirty tag, compared at every marked delta. Theft4's GTA IV writes its viewport chunk (0x3140)
@@ -3410,7 +4311,10 @@ static_assert(std::popcount(kTouchBit.short_bits & kReadTouchBits) <= 1);
 // mark") names the offsets to list here. Only read chunks are taken (another offset: a warning, left out).
 static_assert(kReadTouchBits != ~uint64_t(0), "UINT64_MAX marks the always-compare bits as not read yet");
 uint64_t ReadAlwaysCompareBits() {
-  const std::string text = REXCVAR_GET(ssasr_renut_host50_always_compare);
+  std::string text = REXCVAR_GET(ssasr_renut_host50_always_compare);
+#if defined(NFSMW_MOTOR_BASE)  // nfsmw-nx (2026-12-29): a player's nfsmw.toml keeps an older list: the game's own chunks in any case
+  text = text.empty() ? NFSMW_ALWAYS_COMPARE : text + "," NFSMW_ALWAYS_COMPARE;
+#endif
   const uint64_t bits = marked_compare::ParseBits(text, kTouchBit.at, kReadTouchBits, [](const std::string &item) {
     RGPU_WARN("[renut] ssasr_renut_host50_always_compare: \"{}\" is not a read chunk's device offset: left out", item);
   });
@@ -3421,12 +4325,15 @@ uint64_t ReadAlwaysCompareBits() {
 }
 std::atomic<uint64_t> g_always_compare_bits{UINT64_MAX};  // UINT64_MAX: not read yet
 std::atomic<uint64_t> g_learned_compare{0};  // ssasr_renut_host50_learn_chunks (MarkMissed)
+[[gnu::cold, gnu::noinline]] uint64_t LatchAlwaysCompareBits() {  // port 1410: the first read, not in the capture
+  const uint64_t v = ReadAlwaysCompareBits();  // (a late latch on two threads: the same value)
+  g_always_compare_bits.store(v, std::memory_order_relaxed);
+  return v;
+}
 [[gnu::always_inline]] inline uint64_t AlwaysCompareBits() {
   uint64_t v = g_always_compare_bits.load(std::memory_order_relaxed);
-  if (v == UINT64_MAX) [[unlikely]] {
-    v = ReadAlwaysCompareBits();  // (a late latch on two threads: the same value)
-    g_always_compare_bits.store(v, std::memory_order_relaxed);
-  }
+  if (v == UINT64_MAX) [[unlikely]]
+    v = LatchAlwaysCompareBits();
   return v | g_learned_compare.load(std::memory_order_relaxed);
 }
 // Port 601 (kanelynch-nx, 9d5186f, 2026-12-07, its base handoff; renut_marked_deltas_own_declaration): the XDK's
@@ -3469,8 +4376,17 @@ std::atomic<bool> g_own_declaration_seen{false};
 std::atomic<uint64_t> g_own_declaration_learned{0};
 std::atomic<int8_t> g_own_declaration_latch{0};
 [[gnu::always_inline]] inline bool OwnDeclarationOn() {
+#if defined(NFSMW_MOTOR_BASE)
+  return false;  // nfsmw-nx: none inside its device
+#endif
   return ::rex::LatchedFlag(g_own_declaration_latch,
                             [] { return bool(REXCVAR_GET(renut_marked_deltas_own_declaration)); });
+}
+// Port 1410 (host code round, 2026-12-27): once a run, so not in the capture every draw runs.
+[[gnu::cold, gnu::noinline]] void NoteOwnDeclarationSeen() {
+  g_own_declaration_seen.store(true, std::memory_order_relaxed);
+  RGPU_INFO("[renut] marked compare: the device's own vertex declaration (SetFVF's) is in use; its chunks are compared "
+            "at every draw from now on (renut_marked_deltas_own_declaration)");
 }
 // The chunks to count as tagged at this draw.
 [[gnu::always_inline]] inline uint64_t OwnDeclarationBits(const u8 *bytes, u32 device_va) {
@@ -3480,12 +4396,25 @@ std::atomic<int8_t> g_own_declaration_latch{0};
     return kOwnDeclarationBits;
   u32 word;
   std::memcpy(&word, bytes + d3d::kDeviceOffsetVertexDeclaration, 4);
-  if (__builtin_bswap32(word) != device_va + kDeviceOwnDeclarationBegin)
+  if (__builtin_bswap32(word) != device_va + kDeviceOwnDeclarationBegin) [[likely]]
     return 0;
-  g_own_declaration_seen.store(true, std::memory_order_relaxed);
-  RGPU_INFO("[renut] marked compare: the device's own vertex declaration (SetFVF's) is in use; its chunks are compared "
-            "at every draw from now on (renut_marked_deltas_own_declaration)");
+  NoteOwnDeclarationSeen();
   return kOwnDeclarationBits;
+}
+// Port 1412: the chunks every usual delta compares though nothing marked them (AlwaysCompareBits, and the own
+// declaration's once it was seen), in one word of the chain's second line, and the declaration word whose sight adds
+// the latter: 1 (no guest declaration's address) when it is seen already or the key is off. Under the chain's lock: at
+// each rebase, when the word is met and after a check (which may learn chunks).
+[[gnu::noinline]] void KeepAlwaysBits(u32 device_va) {
+  DeltaChain &c = g_delta;
+  const bool on = OwnDeclarationOn(), seen = g_own_declaration_seen.load(std::memory_order_relaxed);
+  c.always = AlwaysCompareBits() | (on && seen ? kOwnDeclarationBits : 0);
+  c.own_word = on && !seen ? __builtin_bswap32(device_va + kDeviceOwnDeclarationBegin) : 1u;
+}
+[[gnu::cold, gnu::noinline]] void OwnDeclarationMet(const u8 *bytes) {
+  const u32 device_va = native::g_setter_hot.dev_va;  // (a usual draw's: QueueDraw's test)
+  (void)OwnDeclarationBits(bytes, device_va);         // (notes it, once)
+  KeepAlwaysBits(device_va);
 }
 // A check's miss in one of those chunks before a draw used it: learnt, not a failure of the marks.
 bool OwnDeclarationLearn(u32 b) {
@@ -3498,14 +4427,30 @@ bool OwnDeclarationLearn(u32 b) {
   return true;
 }
 
+// Port 1272 (MPayne3-nx, maafeu, 2026-12-26): what changed in such a chunk ('now' the device's bytes, 'was' the shadow's),
+// for finding the code that wrote it: at most twice a chunk and 64 lines a run.
+[[gnu::cold, gnu::noinline]] void LogMissedWords(u32 bit, const u8 *now, const u8 *was) {
+  static std::atomic<u8> per_chunk[64] = {};
+  static std::atomic<u32> logged{0};
+  if (bit >= 64 || per_chunk[bit].load(std::memory_order_relaxed) >= 2 || logged.fetch_add(1, std::memory_order_relaxed) >= 64)
+    return;
+  per_chunk[bit].fetch_add(1, std::memory_order_relaxed);
+  const u32 size = ((kTouchBit.short_bits >> bit) & 1) ? DeltaChunkSize(kTouchBit.chunk[bit]) : kDeltaUnitBytes;
+  RGPU_WARN("[renut] device chunk +0x{:X} changed with no mark, its words: {}", kTouchBit.at[bit],
+            marked_compare::ChangedWordsText(now, was, size));
+}
+
 // Port 594 (BigTheftNX-4 beta 1): a chunk the sparse check found changed with no mark (touch bit 'bit'; the delta that
 // found it takes it already). With ssasr_renut_host50_learn_chunks N > 0 it is compared at every delta from now on while
 // at most N are learnt; otherwise (or past N) the marked compare goes off for the run, as before. Port 601's own
 // declaration chunks first: those are learnt whatever N is.
-void MarkMissed(u32 bit, uint64_t marked) {
+void MarkMissed(u32 bit, uint64_t marked, const u8 *now, const u8 *was) {
   if (OwnDeclarationLearn(bit))
     return;
-  static const int32_t learn = REXCVAR_GET(ssasr_renut_host50_learn_chunks);  // (a miss is rare: the guard's cost too)
+  LogMissedWords(bit, now, was);  // port 1272
+  // (a miss is rare: the guard's cost too)
+  static std::atomic<int64_t> learn_slot{std::numeric_limits<int64_t>::min()};  // port 1178
+  const int32_t learn = ::rex::LatchedInt(learn_slot, [] { return REXCVAR_GET(ssasr_renut_host50_learn_chunks); });
   if (learn > 0) {
     const uint64_t b = uint64_t(1) << bit;
     if (marked_compare::LearnFits(g_learned_compare.fetch_or(b, std::memory_order_relaxed), b, learn)) {
@@ -3517,7 +4462,8 @@ void MarkMissed(u32 bit, uint64_t marked) {
 }
 
 // The chunks of 'bits' that differ from the shadow, as touch bits: every line asked for first, then the compares.
-[[gnu::always_inline]] inline uint64_t DifferingChunks(uint64_t bits, const u8 *bytes, const u8 *shadow, bool neon) {
+// Port 1411: one copy, called with bits to compare only (with the marks' blind take most deltas have none).
+[[gnu::noinline]] uint64_t DifferingChunks(uint64_t bits, const u8 *bytes, const u8 *shadow, bool neon) {
   for (uint64_t m = bits; m; m &= m - 1) {
     const u32 at = kTouchBit.at[std::countr_zero(m)];
     __builtin_prefetch(bytes + at);
@@ -3558,178 +4504,13 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   return changed;
 }
 
-#if defined(NFSMW_MOTOR_BASE)
-// nfsmw-nx (2026-12-09 night, the game thread's CaptureDelta at 12 %: 43 chunks compared a draw, 3.5 changed): NFSMW's
-// own tag map for the marked deltas. Its FlushState (825A40C0; nfsmw_d3d_registros_nativo.cpp, Colectar) sends a
-// register only for its dirty bit, so every write the game or a native makes to a register mirror sets that bit; the bit
-// says which mirror bytes may have changed:
-//   +0x20 bits 63-32 fetch constant 63-b (24 bytes at 0x480); bit 31 the booleans (0x2780, 40 words) and FlushState's own
-//         0x2CB0; bits 29-14 group 0x2000 (0x2CC0 + 4 (29-b))
-//   +0x28 bits 63-43 group 0x2100 (0x2D0C), 42-38 0x2180 (0x2D60), 37-26 0x2200 (0x2D74), 25-5 0x2280 (0x2DA4)
-//   +0x30 bits 63-26 group 0x2300 (0x2DF8), 25-18 0x2380 (0x2E90)
-// Any other bit (planes, streams, shader load, unknown) stands for every taggable chunk. A read chunk not wholly inside
-// those mirrors (the private words: shaders, streams, textures, the declaration, the fences; the edges of the bool block
-// and of the packets) is compared at every delta, as before. The sparse check (ssasr_renut_host50_mark_check) still
-// compares everything now and then; a miss there is learnt (ssasr_renut_host50_learn_chunks) or turns this off.
-struct NfsmwTagTables {
-  uint64_t w20[64] = {}, w28[64] = {}, w30[64] = {};
-  uint64_t taggable = 0;  // every chunk wholly inside a mirror (a tag's chunks never leave it)
-};
-constexpr uint64_t NfsmwWholeChunks(u32 begin, u32 end) {  // the touch bits of the 64-byte chunks inside [begin, end)
-  uint64_t bits = 0;
-  for (u32 at = (begin + 63) & ~63u; at + 64 <= end; at += 64)
-    bits |= native::TouchBit(at);
-  return bits;
-}
-constexpr NfsmwTagTables MakeNfsmwTagTables() {
-  NfsmwTagTables t{};
-  t.taggable = (NfsmwWholeChunks(0x480, 0x780) | NfsmwWholeChunks(0x2780, 0x2820) | NfsmwWholeChunks(0x2CC0, 0x2EB0)) &
-               kReadTouchBits;
-  const auto mirror = [](u32 at, u32 size) { return native::TouchBits(at, size); };
-  for (u32 b = 0; b < 64; ++b) {
-    uint64_t c20, c28, c30;
-    if (b >= 32)
-      c20 = mirror(0x480 + (63 - b) * 24, 24);
-    else if (b == 31)
-      c20 = mirror(0x2780, 160) | mirror(0x2CB0, 8);
-    else if (b >= 14 && b <= 29)
-      c20 = mirror(0x2CC0 + (29 - b) * 4, 4);
-    else
-      c20 = t.taggable;
-    if (b >= 43)
-      c28 = mirror(0x2D0C + (63 - b) * 4, 4);
-    else if (b >= 38)
-      c28 = mirror(0x2D60 + (42 - b) * 4, 4);
-    else if (b >= 26)
-      c28 = mirror(0x2D74 + (37 - b) * 4, 4);
-    else if (b >= 5)
-      c28 = mirror(0x2DA4 + (25 - b) * 4, 4);
-    else
-      c28 = t.taggable;
-    if (b >= 26)
-      c30 = mirror(0x2DF8 + (63 - b) * 4, 4);
-    else if (b >= 18)
-      c30 = mirror(0x2E90 + (25 - b) * 4, 4);
-    else
-      c30 = t.taggable;
-    t.w20[b] = c20 & t.taggable;
-    t.w28[b] = c28 & t.taggable;
-    t.w30[b] = c30 & t.taggable;
-  }
-  return t;
-}
-constexpr NfsmwTagTables kNfsmwTags = MakeNfsmwTagTables();
-constexpr uint64_t kNfsmwAlwaysBits = kReadTouchBits & ~kNfsmwTags.taggable;
-static_assert(std::popcount(kNfsmwTags.taggable) >= 15, "the fetch, bool and packet chunks are taggable");
-// nfsmw-nx (2026-12-11 night, the gas station: MarkedDelta 23 % of the game thread, nearly all of it comparing the
-// untaggable chunks with the shadow at every draw, their lines a miss each): NFSMW's layer (nfsmw_motor/nfsmw_d3d.h
-// Dispositivo) now marks the chunks it writes, as the base's setters do. false: the untaggable chunks are compared only
-// when marked, tagged, in ssasr_renut_host50_always_compare or learnt (renut_marks_learn) from the sparse check.
-REXCVAR_DEFINE_BOOL(nfsmw_marcados_siempre, false, "NFSMW",
-                    "NFSMW's marked deltas: the chunks its tag map does not cover compared at every draw (true, as "
-                    "before). false: only when marked by its layer, tagged, listed or learnt (renut_marks_learn), plus "
-                    "the 9 the game writes with no mark, always")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// nfsmw-nx (2026-12-11 morning): the untaggable chunks the game itself writes with no mark (recompiled code and the
-// D3D's own stores: nothing hooked marks them). The night's run with renut_marks_learn learned exactly these 9, all
-// before the race, and its 9th turned the marked compare off for the rest of the run (kMarksLearnedMost is 8), so that
-// run compared the whole device at every draw (Heritage's start 28.1 fps; with these listed, nfsmw_336, 29.0). Compared
-// at every draw from the start instead (as
-// ssasr_renut_host50_always_compare would), with nfsmw_marcados_siempre = false.
-constexpr uint64_t kNfsmwUnmarkedBits = (native::TouchBit(0x2880) | native::TouchBit(0x28C0) | native::TouchBit(0x2C80) |
-                                         native::TouchBit(0x2F40) | native::TouchBit(0x30C0) | native::TouchBit(0x3100) |
-                                         native::TouchBit(0x3180) | native::TouchBit(0x3200) | native::TouchBit(0x3280) |
-                                         native::TouchBit(0x2E80)) &
-                                        kReadTouchBits;
-// (0x2E80: learned at the race's first frame in the morning's run with the 9 listed, nfsmw_336.)
-static_assert(std::popcount(kNfsmwUnmarkedBits) == 10, "NFSMW's unmarked chunks are read touch chunks");
-[[gnu::always_inline]] inline uint64_t NfsmwAlwaysBits() {
-  // (12/12/2026: zero-initialised static, set once: no guard, so no ldar at every marked delta.)
-  static uint64_t bits = 0;
-  if (bits == 0) [[unlikely]]
-    bits = REXCVAR_GET(nfsmw_marcados_siempre) ? kNfsmwAlwaysBits : kNfsmwUnmarkedBits;
-  return bits;
-}
-// The tags NFSMW's FlushState cleared since the last delta (NoteFlushedTags), as NoteFlushedConstantGroups' groups.
-std::atomic<uint64_t> g_flushed_tags[3] = {};
-// nfsmw-nx (2026-12-12): FlushState's notes and the delta that takes them run on the same thread (the game's D3D calls
-// are the main thread's): there a plain load and store, not the exclusive pair (ldxr/stxr) of fetch_or and exchange,
-// five of them a draw (MarkedDelta's hot loop in the gas station's profile). The first thread to come owns them; any
-// other one ever seen turns the exclusive pair back on for the rest of the run.
-std::atomic<const void *> g_flushed_owner{nullptr};
-std::atomic<bool> g_flushed_shared{false};
-[[gnu::always_inline]] inline bool FlushedOneThread() {
-  const void *const me = __builtin_thread_pointer();
-  const void *owner = g_flushed_owner.load(std::memory_order_relaxed);
-  if (owner == me) [[likely]]
-    return !g_flushed_shared.load(std::memory_order_relaxed);
-  if (owner == nullptr && g_flushed_owner.compare_exchange_strong(owner, me, std::memory_order_relaxed))
-    return !g_flushed_shared.load(std::memory_order_relaxed);
-  if (!g_flushed_shared.exchange(true, std::memory_order_relaxed)) {
-    static std::atomic<uint64_t> frames{0};
-    const uint64_t n = frames.fetch_add(1, std::memory_order_relaxed) + 1;
-    if ((n & (n - 1)) == 0)  // 1, 2, 4, 8...
-      RGPU_INFO("[nfsmw] FlushState's notes from a second thread: fetch_or and exchange for the rest of the frame "
-                "({} frames so far)",
-                n);
-  }
-  return false;
-}
-[[gnu::always_inline]] inline uint64_t TakeFlushed(std::atomic<uint64_t> &bits, bool one_thread) {
-  if (one_thread) {
-    const uint64_t v = bits.load(std::memory_order_relaxed);
-    if (v)
-      bits.store(0, std::memory_order_relaxed);
-    return v;
-  }
-  return bits.load(std::memory_order_relaxed) ? bits.exchange(0, std::memory_order_relaxed) : 0;
-}
-[[gnu::always_inline]] inline void AddFlushed(std::atomic<uint64_t> &bits, uint64_t w, bool one_thread) {
-  if (one_thread)
-    bits.store(bits.load(std::memory_order_relaxed) | w, std::memory_order_relaxed);
-  else
-    bits.fetch_or(w, std::memory_order_relaxed);
-}
-// nfsmw-nx (2026-12-11 morning): the bits FlushState (nfsmw_d3d_registros_nativo.cpp, Colectar) flushes as register
-// mirrors: +0x20 63-31 and 29-14, +0x28 63-5, +0x30 63-18. The others (planes, streams, shader loads) name no mirror
-// FlushState sends, and the private words they stand for are outside the taggable chunks (marked, listed in
-// kNfsmwUnmarkedBits or learnt), yet each counted as every taggable chunk (~21) at its delta. With
-// nfsmw_etiquetas_solo_espejos they count for nothing; the sparse check (and renut_marks_learn) still catches a chunk
-// one of them changed.
-REXCVAR_DEFINE_BOOL(nfsmw_etiquetas_solo_espejos, true, "NFSMW",
-                    "NFSMW's marked deltas: only the dirty bits FlushState flushes as register mirrors name chunks; "
-                    "the others (planes, streams, shader loads) no longer stand for every taggable chunk. false: as "
-                    "before")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-constexpr uint64_t kNfsmwMirrors20 = 0xFFFFFFFF80000000ull | 0x3FFFC000ull, kNfsmwMirrors28 = ~uint64_t(0x1F),
-                   kNfsmwMirrors30 = ~uint64_t(0x3FFFF);
-[[gnu::always_inline]] inline uint64_t NfsmwTagChunks(uint64_t w20, uint64_t w28, uint64_t w30) {
-  static int8_t mirrors_only = -1;  // (12/12/2026: a plain byte read once, not a guarded local static)
-  if (mirrors_only < 0) [[unlikely]]
-    mirrors_only = REXCVAR_GET(nfsmw_etiquetas_solo_espejos) ? 1 : 0;
-  if (mirrors_only) {
-    w20 &= kNfsmwMirrors20;
-    w28 &= kNfsmwMirrors28;
-    w30 &= kNfsmwMirrors30;
-  }
-  uint64_t chunks = 0;
-  for (uint64_t m = w20; m; m &= m - 1)
-    chunks |= kNfsmwTags.w20[std::countr_zero(m)];
-  for (uint64_t m = w28; m; m &= m - 1)
-    chunks |= kNfsmwTags.w28[std::countr_zero(m)];
-  for (uint64_t m = w30; m; m &= m - 1)
-    chunks |= kNfsmwTags.w30[std::countr_zero(m)];
-  return chunks;
-}
-uint64_t ChangedConstantGroups(u8 *shadow, const u8 *bytes, u32 base, uint64_t marked, uint64_t forced);
-extern uint64_t g_whole_vs, g_whole_ps;
-#endif
 // pgr4-nx (2026-12-10, renut_marks_learn): a chunk the sparse check found changed with no mark, compared from now on.
 [[gnu::cold, gnu::noinline]] void LearnMarkMiss(u32 bit, uint64_t marks) {
   g_marks_learned |= uint64_t(1) << bit;
   g_delta.learned = g_marks_learned;  // (the chain's copy: under its lock, as this)
   const int learned = std::popcount(g_marks_learned);
-  static const int most = REXCVAR_GET(renut_marks_learn_most);
+  static std::atomic<int64_t> most_slot{std::numeric_limits<int64_t>::min()};  // port 1178
+  const int most = ::rex::LatchedInt(most_slot, [] { return REXCVAR_GET(renut_marks_learn_most); });
   RGPU_WARN("[renut] renut_marks_learn: device chunk +{} (0x{:X}) changed with no mark (marks {:016X}): compared at "
             "every marked delta from now on ({} chunks learned of {}){}. For the game's toml: "
             "ssasr_renut_host50_always_compare = \"{}\"",
@@ -3740,141 +4521,362 @@ extern uint64_t g_whole_vs, g_whole_ps;
     ::ssasr::host50::g_marks_failed.store(true, std::memory_order_relaxed);
 }
 
-[[gnu::hot]] void MarkedDelta(u32 device_va, d3d::Device *device, const u8 *bytes, DrawCapture *capture) {
+// Port 1812 (renut_direct): DeltaChain::stale while the shadow has nothing of the device since the rebase. A draw's chunks are of the read ones
+// alone, so no number of draws makes this value out of another.
+constexpr uint64_t kStaleWhole = ~uint64_t(0);
+static_assert(~kReadTouchBits != 0);
+// ... and the device as it was at the chain's last draw, for who only compares with it: the shadow, or the copy it is behind.
+[[gnu::always_inline]] inline const u8 *LastDevice(const DeltaChain &c) { return c.direct && c.stale ? g_delta_device : c.shadow; }
+
+// Port 1410 (host code round, 2026-12-27): MarkedDelta's sparse check (every 256th delta by default, every one with
+// ssasr_renut_host50_verify), a function of its own: its compares and its reports lay in the middle of the way every
+// draw takes. 'named': the chunks the delta compared or took already; 'marked': the tagged and touched ones, for the
+// report. The missed chunks. The same steps in the same order.
+[[gnu::cold, gnu::noinline]] uint64_t CheckUnmarked(uint64_t named, uint64_t marked, const u8 *bytes, bool neon) {
+  namespace h50 = ::ssasr::host50;
+  const DeltaChain &c = g_delta;
+  if (h50::CensusOn())
+    h50::Add(h50::kMarkChecks);
+  const u8 *const last = LastDevice(c);
+  const uint64_t missed = DifferingChunks(kReadTouchBits & ~named, bytes, last, neon);
+  for (uint64_t m = missed; m; m &= m - 1) {
+    const u32 b = u32(std::countr_zero(m));
+    const u8 *const now = bytes + kTouchBit.at[b], *const was = last + kTouchBit.at[b];  // port 1272
+    if (c.learn && !h50::VerifyOn()) {  // pgr4-nx (2026-12-10): compared from now on, the marks kept on
+      LogMissedWords(b, now, was);
+      LearnMarkMiss(b, marked);
+    } else {
+      MarkMissed(b, marked, now, was);  // port 594 (its own learning, ports 594 / 601)
+    }
+  }
+  if (missed)
+    DrawHotMarksFailed();  // pgr4-nx (A/B 606): LearnMarkMiss or MarksMissed may have turned the marks off
+  return missed;
+}
+
+// Port 1410: a marked delta's buffer to a bigger size (seldom: a pooled capture keeps its buffer).
+// (port 1412: and measured here at once, so that a usual draw needs not know whether it grew)
+[[gnu::cold, gnu::noinline]] void GrowDeltaOut(DrawCapture *capture, u32 size) {
+  std::vector<u8> &out = capture->state;
+  GrowWithRoom(out, size, 2048);
+  // renut-ultimate (A/B 748): to its capacity at once, so later deltas fill no zeros
+  out.resize(g_host_round.lazy_resize ? out.capacity() : size);
+  CapturePool::Measure(*capture);
+}
+
+// Port 1633 (host code round 2, 2026-12-27): the noted chunks among 'bits' into the shadow, from the records they were sent in: those lie
+// unchanged in the stream's memory until it is given out again (DrawStream::More, before which all are fetched). From here on the
+// shadow is what it was when every draw wrote it. With renut_draw_stream_verify it was written too, and the two are compared.
+// Port 1800: in direct mode they are in the renderer's copy of the device: no draw of the chain is waiting while anything is stale (the
+// first one that has to wait settles the shadow for its own compare), so nobody writes the copy now.
+// Port 1815: where the draws are held as records, those are run first.
+[[gnu::cold, gnu::noinline]] void SettleShadowFromCopy() {
+  DeltaChain &c = g_delta;
+  if (!c.stale)
+    return;
+  if (c.holds) {
+    render_thread::FinishHeld();
+    ++g_held_settles;
+    ++g_held_settled;
+  }
+  if (c.stale == kStaleWhole) {  // port 1812: nothing of it since the rebase
+    std::memcpy(c.shadow, g_delta_device, d3d::kDeviceSnapshotSize);
+    c.stale = c.StaleGroups() = 0;
+    return;
+  }
+  for (uint64_t bits = std::exchange(c.stale, 0); bits; bits &= bits - 1) {
+    const uint64_t bit = bits & (0 - bits);
+    const u32 at = TouchBitOffset(u32(std::countr_zero(bits)));
+    std::memcpy(c.shadow + at, g_delta_device + at, bit == kShortTouchBit ? kShortTouchBytes : kDeltaUnitBytes);
+  }
+  for (uint64_t m = std::exchange(c.StaleGroups(), 0); m; m &= m - 1)  // (port 1811: of both stages: the other's is the same bytes or stale too)
+    for (const u32 base : {kDeltaVertexF, kDeltaPixelF}) {
+      const u32 at = base + (63 - u32(std::countr_zero(m))) * kDeltaUnitBytes;
+      std::memcpy(c.shadow + at, g_delta_device + at, kDeltaUnitBytes);
+    }
+}
+[[gnu::noinline]] void SettleShadow(uint64_t bits) {
+  DeltaChain &c = g_delta;
+  if (c.direct) [[likely]]
+    return SettleShadowFromCopy();
+  bits &= c.stale;
+  c.stale &= ~bits;
+  for (; bits; bits &= bits - 1) {
+    const u32 b = u32(std::countr_zero(bits));
+    const u8 *const last = g_draw_stream.Written(c.sent[b]);
+    u8 *const was = c.shadow + TouchBitOffset(b);
+    if (c.stream_verify) [[unlikely]] {
+      g_stream_checked.fetch_add(1, std::memory_order_relaxed);
+      if (std::memcmp(was, last, kDeltaUnitBytes) && g_stream_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+        RGPU_WARN("[renut] renut_draw_stream_verify: device chunk +0x{:X}, noted in the draw stream, is not what was sent", TouchBitOffset(b));
+    }
+    std::memcpy(was, last, kDeltaUnitBytes);
+  }
+}
+
+// Port 1411: a stage's dirty groups that differ from the shadow's, into the delta and the shadow (one copy of the pass
+// for both stages; 'neon': banjo_renut_neon_compare).
+[[gnu::cold, gnu::noinline]] delta_write::Groups TakeChangedGroupsPlain(uint64_t dirty, const u8 *now, u8 *was, u8 *to) {
+  return delta_write::WriteChangedGroups<false>(dirty, now, was, to);
+}
+[[gnu::always_inline]] inline delta_write::Groups TakeChangedGroups(uint64_t dirty, const u8 *now, u8 *was, u8 *to,
+                                                                   bool neon, bool asked = false) {
+  if (!neon) [[unlikely]]
+    return TakeChangedGroupsPlain(dirty, now, was, to);
+  return delta_write::WriteChangedGroups<true>(dirty, now, was, to, asked);
+}
+// ... and all of them, with no compare and no shadow (renut_groups_uncompared, A/B 597).
+[[gnu::noinline]] u8 *CopyDirtyGroups(uint64_t dirty, const u8 *now, u8 *to) {
+  while (dirty) {  // in group order (bit 63 - group: the highest bit first), as ForEachGroupRun gives them
+    const u32 group = u32(std::countl_zero(dirty));
+    std::memcpy(to, now + group * kDeltaUnitBytes, kDeltaUnitBytes);
+    to += kDeltaUnitBytes;
+    dirty &= ~((uint64_t(1) << 63) >> group);
+  }
+  return to;
+}
+
+// Port 1412 (host code round, 2026-12-27): the two stages' changed groups in one call, the vertex shader's first, their
+// masks written into the delta's header there: a call a stage had its caller keep a dozen registers around each.
+// (port 1633: in line in QueuePlainDraw)
+[[gnu::always_inline]] inline u8 *TakeChangedStagesHere(uint64_t vs, uint64_t ps, const u8 *bytes, u8 *shadow, u8 *to,
+                                                        DeltaHeader *header, bool neon, bool asked = false) {
+  if (vs) [[likely]] {
+    const delta_write::Groups g = TakeChangedGroups(vs, bytes + kDeltaVertexF, shadow + kDeltaVertexF, to, neon, asked);
+    to = g.to;
+    vs = g.taken;
+  }
+  if (ps) {
+    const delta_write::Groups g = TakeChangedGroups(ps, bytes + kDeltaPixelF, shadow + kDeltaPixelF, to, neon, asked);
+    to = g.to;
+    ps = g.taken;
+  }
+  header->vs = vs;
+  header->ps = ps;
+  return to;
+}
+[[gnu::noinline]] u8 *TakeChangedStages(uint64_t vs, uint64_t ps, const u8 *bytes, u8 *shadow, u8 *to,
+                                        DeltaHeader *header, bool neon) {
+  return TakeChangedStagesHere(vs, ps, bytes, shadow, to, header, neon);
+}
+
+// Port 1412: the sparse check at a usual delta ('named': tagged or touched). The own declaration's chunks are reported as
+// marked once seen, as the general way has them among the tagged; the check may learn chunks: the kept word anew.
+[[gnu::cold, gnu::noinline]] uint64_t CheckUnmarkedUsual(uint64_t named, uint64_t always, const u8 *bytes) {
+  const u32 device_va = native::g_setter_hot.dev_va;  // (a usual draw's: QueueDraw's test)
+  const uint64_t take = CheckUnmarked(named | always, named | OwnDeclarationBits(bytes, device_va), bytes, true);
+  KeepAlwaysBits(device_va);
+  return take;
+}
+// Port 1633: the same when the stream's count of its draws says it is due, and when it is due next.
+[[gnu::cold, gnu::noinline]] uint64_t CheckUnmarkedStream(uint64_t named, uint64_t always, const u8 *bytes) {
+  if (!g_delta.direct)  // port 1812: (there the check reads the copy that has them: LastDevice)
+    SettleShadow(~uint64_t(0));
+  else if (g_delta.holds)  // port 1815
+    render_thread::FinishHeld();
+  g_delta.check_at = g_delta.stream_draws + u32(g_draw_hot.mark_check);
+  return CheckUnmarkedUsual(named, always, bytes);
+}
+
+// Port 1630: where the delta goes: a pooled capture's buffer, grown when it is too small for the most it may take, or the
+// stream's record, which has room for the largest. Returns its bytes.
+struct CapturePlace {
+  static constexpr bool kStream = false;
+  DrawCapture *capture;
+  [[gnu::always_inline]] inline u8 *Begin(uint64_t take, uint64_t vs, uint64_t ps) const {
+    const u32 room = u32(sizeof(DeltaHeader)) + delta_write::PopCount3(take, vs, ps) * kDeltaUnitBytes;
+    auto &out = capture->state;
+    NoteGrow(kGrowMarked, out.capacity(), room);  // ssasr-nx (the malloc census)
+    if (out.size() < room) [[unlikely]]  // (a capacity below 'room' is a size below it too)
+      GrowDeltaOut(capture, room);
+    return out.data();
+  }
+};
+// Port 1633: 'kPlain': QueuePlainDraw's, which holds that PlainLooks has nothing (the chunks always noted, the constants' pass in line).
+template <bool kPlainDraw>
+struct StreamPlace {
+  static constexpr bool kStream = true, kPlain = kPlainDraw;
+  u8 *at;
+  [[gnu::always_inline]] inline u8 *Begin(uint64_t, uint64_t, uint64_t) const { return at; }
+};
+
+// Port 1633: the stream's other two forms of the chunks: written to the shadow as well, for the verify (noted besides) or for the off
+// half of its A/B (not noted).
+[[gnu::cold, gnu::noinline]] u8 *CopyAndNote(DeltaChain &c, uint64_t bits, const u8 *bytes, u8 *to) {
+  u8 *const end = delta_write::WriteChunks(bits, bytes, c.shadow, to, [](u32 b) { return TouchBitOffset(b); });
+  for (; bits; bits &= bits - 1, to += kDeltaUnitBytes)
+    c.sent[std::countr_zero(bits)] = u32(reinterpret_cast<uintptr_t>(to));
+  return end;
+}
+// ... and its counts since the last report, added to the pool's.
+void TakeStreamSizes(DeltaChain &c, uint64_t &draws) {
+  draws = c.stream_draws - c.stream_told;
+  if (c.direct) {  // port 1811: they went by no stream, and the word is another: a delta with nothing copied but its header each
+    c.stream_told = c.stream_draws;
+    c.deltas += draws;
+    c.bytes += draws * sizeof(DeltaHeader);
+    if (c.holds) {  // port 1815: (what their records took of the stream, less each one's head)
+      const uint64_t from = std::exchange(c.held_from, g_draw_stream.head());
+      c.bytes += std::max(c.held_from - from, draws * (sizeof(StreamDraw) + sizeof(DeltaHeader))) - draws * (sizeof(StreamDraw) + sizeof(DeltaHeader));
+    }
+    return;
+  }
+  const uint64_t all = u32(c.stream_sizes), before_groups = c.stream_sizes >> 32;  // (units of 32 bytes; the header is one)
+  c.deltas += draws;
+  c.bytes += all * 32;
+  c.chunks += (before_groups - draws + c.stream_shorts) / 2;
+  c.groups += (all - before_groups) / 2;
+  c.stream_told = c.stream_draws;
+  c.stream_sizes = 0;
+  c.stream_shorts = 0;
+}
+
+// Port 1412 (host code round, 2026-12-27): 'kUsual': the chain's usual way holds (DeltaChain::usual_va, KeepUsualWay's
+// conditions), so none of its switches is read here: each has the value named beside it. The same steps in the same
+// order.
+template <bool kUsual, typename Place>
+[[gnu::always_inline]] inline u32 MarkedDelta(u32 device_va, d3d::Device *device, const u8 *bytes, const Place place) {
   namespace h50 = ::ssasr::host50;
   // ssasr-nx (2026-11-27, batch 5 N16): the delta's buffer (grown only: the pooled capture's last delta and more) fetched
   // for writing while the chunks are compared: the render thread read it last, on another core, and the push's release
   // (stlr) waits for every store before it, these misses among them. Up to 512 bytes (a delta is ~460 on average).
-  if (g_delta.out_prefetch) {  // pgr4-nx (2026-12-10, A/B 594): N16, decided at the chain's rebase
-    const u8 *const out_data = capture->state.data();
-    const size_t ahead = std::min<size_t>(capture->state.capacity(), 512);
-    for (size_t k = 0; k < ahead; k += 64)
-      __builtin_prefetch(out_data + k, 1);
+  if constexpr (!kUsual) {
+    if (g_delta.out_prefetch) {  // pgr4-nx (2026-12-10, A/B 594): N16, decided at the chain's rebase
+      const u8 *const out_data = place.capture->state.data();
+      const size_t ahead = std::min<size_t>(place.capture->state.capacity(), 512);
+      for (size_t k = 0; k < ahead; k += 64)
+        __builtin_prefetch(out_data + k, 1);
+    }
   }
   DeltaChain &c = g_delta;
-  const bool neon = NeonCompareOn();
+  const bool neon = kUsual || NeonCompareOn();
   // renut-ultimate (A/B 726): the drawing device's touch slot from the setter line (PlaceDeltaShadow's, cleared when a
   // device is made at its address), not the touch map's lookup: the same slot.
   const native::SetterHot &sh = native::g_setter_hot;
-  uint64_t &marks = g_host_round.marks_slot && device_va && device_va == sh.dev_va ? native::g_touch[sh.dev_slot].chunks
-                                                                                  : DeltaMarksOf(device_va);
-  const uint64_t touched = marks & kReadTouchBits;
-  marks = 0;
-#if defined(NFSMW_MOTOR_BASE)
-  // nfsmw-nx: the tags its FlushState cleared since the last delta and those still pending, through NFSMW's map; the
-  // chunks no tag covers, always.
-  const bool one_thread = FlushedOneThread();
-  const uint64_t tag_states = TakeFlushed(g_flushed_tags[0], one_thread) | uint64_t(device->m_Pending[2]),
-                 tag_fetch = TakeFlushed(g_flushed_tags[1], one_thread) | uint64_t(device->m_Pending[3]),
-                 tag_misc = TakeFlushed(g_flushed_tags[2], one_thread) | uint64_t(device->m_Pending[4]);
-  const uint64_t tagged = (NfsmwTagChunks(tag_states, tag_fetch, tag_misc) | NfsmwAlwaysBits()) & kReadTouchBits;
-#else
-  const uint64_t tag_states = uint64_t(device->m_Pending[2]), tag_fetch = uint64_t(device->m_Pending[3]),
-                 tag_misc = uint64_t(device->m_Pending[4]);
-  const uint64_t tagged = (native::TagChunks(tag_states, tag_fetch, tag_misc, g_host_round.tags_off) & kReadTouchBits) |
-                          OwnDeclarationBits(bytes, device_va);  // port 601; renut-ultimate (A/B 728): tags_off
-#endif
-  const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
-  const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
+  const uint64_t touched = native::TakeMarks(kUsual || (g_host_round.marks_slot && device_va && device_va == sh.dev_va)
+                                                 ? native::g_touch[sh.dev_slot]
+                                                 : DeltaMarksOf(device_va)) &
+                           kReadTouchBits;
+  const uint64_t tag_states = d3d::PendingMask(device, 2), tag_fetch = d3d::PendingMask(device, 3),
+                 tag_misc = d3d::PendingMask(device, 4);
+  uint64_t tagged = native::TagChunks(tag_states, tag_fetch, tag_misc, kUsual || g_host_round.tags_off) & kReadTouchBits;
+  if constexpr (kUsual) {  // (port 1412: the own declaration's chunks are among c.always once seen)
+    u32 word;
+    std::memcpy(&word, bytes + d3d::kDeviceOffsetVertexDeclaration, 4);
+    if (word == c.own_word) [[unlikely]]
+      OwnDeclarationMet(bytes);
+  } else {
+    tagged |= OwnDeclarationBits(bytes, device_va);  // port 601; renut-ultimate (A/B 728): tags_off
+  }
+  const uint64_t vs = c.vs | d3d::PendingVertexGroups(device);
+  const uint64_t ps = c.ps | d3d::PendingPixelGroups(device);
+  // Port 1841 (host code round 2, 2026-12-27; in-run A/B 1272): the shadow's lines of these groups asked for here, in front of the chunks and the
+  // header, not right before the groups are compared with them, where the first ones were still on their way (12 of a plain draw's 116 samples).
+  bool asked = false;
+  if constexpr (Place::kStream) {
+    if (Place::kPlain && (sh.round4 & native::kRound4AskGroups)) [[likely]] {
+      asked = true;
+      delta_write::AskGroups(vs, c.shadow + kDeltaVertexF);
+      delta_write::AskGroups(ps, c.shadow + kDeltaPixelF);
+    }
+  }
   c.vs = c.ps = 0;
-  native::ClearDeviceMasks(device);  // nfsmw-nx: none cleared in NFSMW
-  const bool blind = c.blind;  // pgr4-nx (A/B 596): #45, or the key, decided at the chain's rebase
+  native::ClearDeviceMasks(device);
+  const bool blind = kUsual || c.blind;  // pgr4-nx (A/B 596): #45, or the key, decided at the chain's rebase
   const uint64_t blind_take = blind ? touched : 0;
-  const uint64_t always = AlwaysCompareBits();  // port 594 (ssasr_renut_host50_always_compare)
-  const uint64_t learned = c.learned;  // pgr4-nx (2026-12-10, renut_marks_learn: 0 with it off)
+  const uint64_t always = kUsual ? c.always : AlwaysCompareBits();  // port 594 (ssasr_renut_host50_always_compare)
+  const uint64_t learned = kUsual ? 0 : c.learned;  // pgr4-nx (2026-12-10, renut_marks_learn: 0 with it off)
   const uint64_t compare = ((tagged | touched | always) & ~blind_take) | learned;
-  uint64_t take = blind_take | DifferingChunks(compare, bytes, c.shadow, neon);
+  uint64_t take = blind_take;
+  // (seldom in the console's profile: the setters mark, and a marked chunk is taken unseen)
+  if (compare) [[unlikely]] {
+    if constexpr (Place::kStream)
+      SettleShadow(compare);  // port 1633
+    take |= DifferingChunks(compare, bytes, c.shadow, neon);
+  }
   // The check: the chunks nothing named compared too (each a change the marks missed: taken, and counted).
   // pgr4-nx (A/B 606): the period, the verify switch and the count from the draw's line (QueueDraw read it)
-  DrawHot &hot = g_draw_hot;
-  const bool hot_on = hot.on;
-  const int every = hot_on ? hot.mark_check : h50::MarkCheckEvery();
-  u32 &marked_count = hot_on ? hot.marked_deltas : g_marked_deltas;
-  const bool check = g_capture_full_check || (hot_on ? hot.verify : h50::VerifyOn()) ||
-                     (every > 0 && ++marked_count >= u32(every));
-  if (check) {
-    marked_count = 0;
-    if (h50::CensusOn())
-      h50::Add(h50::kMarkChecks);
-    const uint64_t missed =
-        DifferingChunks(kReadTouchBits & ~(tagged | touched | always | learned), bytes, c.shadow, neon);
-    for (uint64_t m = missed; m; m &= m - 1) {
-      if (c.learn && !h50::VerifyOn())  // pgr4-nx (2026-12-10): compared from now on, the marks kept on
-        LearnMarkMiss(u32(std::countr_zero(m)), tagged | touched);
-      else
-        MarkMissed(u32(std::countr_zero(m)), tagged | touched);  // port 594 (its own learning, ports 594 / 601)
+  // Port 1633: a draw by the stream has its own count, which is the report's too: its check after as many of them.
+  if constexpr (Place::kStream) {
+    if (++c.stream_draws == c.check_at) [[unlikely]]
+      take |= CheckUnmarkedStream(tagged | touched, always, bytes);
+  } else {
+    DrawHot &hot = g_draw_hot;
+    const bool hot_on = kUsual || hot.on;
+    const int every = hot_on ? hot.mark_check : h50::MarkCheckEvery();
+    u32 &marked_count = hot_on ? hot.marked_deltas : g_marked_deltas;
+    const bool check = (!kUsual && (g_capture_full_check || (hot_on ? hot.verify : h50::VerifyOn()))) ||
+                       ((kUsual || every > 0) && ++marked_count >= u32(every));
+    if (check) [[unlikely]] {
+      marked_count = 0;
+      take |= kUsual ? CheckUnmarkedUsual(tagged | touched, always, bytes)
+                     : CheckUnmarked(tagged | touched | always | learned, tagged | touched, bytes, neon);
     }
-    take |= missed;
-    if (missed)
-      DrawHotMarksFailed();  // pgr4-nx (A/B 606): LearnMarkMiss or MarksMissed may have turned the marks off
   }
   if (h50::CensusOn())
     h50::NoteTags(tag_states, tag_fetch, tag_misc, take & ~touched);  // N13
-#if defined(NFSMW_MOTOR_BASE)
-  // nfsmw-nx: the constant groups as the compare-all path takes them (the forced groups of a whole capture uncompared;
-  // ChangedConstantGroups updates the shadow itself).
-  const bool groups_compared = true;
-  const uint64_t vs_take = ChangedConstantGroups(c.shadow, bytes, kDeltaVertexF, vs, g_whole_vs);
-  const uint64_t ps_take = ChangedConstantGroups(c.shadow, bytes, kDeltaPixelF, ps, g_whole_ps);
-  g_whole_vs = g_whole_ps = 0;
-#else
-  const bool groups_compared = c.groups_compared;  // pgr4-nx (A/B 597): #5, decided at the chain's rebase
-  const uint64_t vs_take = groups_compared ? ChangedGroups(vs, bytes, c.shadow, kDeltaVertexF, neon) : vs;
-  const uint64_t ps_take = groups_compared ? ChangedGroups(ps, bytes, c.shadow, kDeltaPixelF, neon) : ps;
-#endif
-  // The delta at its size, written in place: the header, the chunks in their order, the groups (the vertex shader's
-  // first, each stage's from group 0: ForEachGroupRun's order, which the render thread reads).
-  u32 chunk_bytes = u32(std::popcount(take & ~kTouchBit.short_bits)) * kDeltaUnitBytes;
-  for (uint64_t m = take & kTouchBit.short_bits; m; m &= m - 1)
-    chunk_bytes += DeltaChunkSize(kTouchBit.chunk[std::countr_zero(m)]);
-  const u32 groups = u32(std::popcount(vs_take) + std::popcount(ps_take));
-  const u32 size = u32(sizeof(DeltaHeader)) + chunk_bytes + groups * kDeltaUnitBytes;
-  // Grown only, never shrunk: resize fills what it adds with zeros a byte at a time (seen in the console profile),
+  // The delta, written in place: the header, the chunks in their order, the groups (the vertex shader's first, each
+  // stage's from group 0: ForEachGroupRun's order, which the render thread reads).
+  // Port 1411 (host code round, 2026-12-27; delta_write.h, tools/tests/delta_write_test.cpp): the groups are compared and
+  // copied in one pass, so the room is for every dirty group (which of them differ is not known yet); the header's bits
+  // are the touch bits moved up; the short chunk is behind the loop, its size a constant. The same bytes.
+  // Grown only, never shrunk: resize() fills what it adds with zeros a byte at a time (seen in the console profile),
   // and nothing reads a delta capture's size (the header says what follows; HeldBytes counts the capacity).
-  auto &out = capture->state;
-  NoteGrow(kGrowMarked, out.capacity(), size);  // ssasr-nx (the malloc census)
-  GrowWithRoom(out, size, 2048);
-  if (out.size() < size)  // renut-ultimate (A/B 748): to its capacity at once, so later deltas fill no zeros
-    out.resize(g_host_round.lazy_resize ? out.capacity() : size);
-  u8 *const begin = out.data();
+  u8 *const begin = place.Begin(take, vs, ps);  // (port 1630)
+  u8 *const shadow = c.shadow;
   u8 *to = begin + sizeof(DeltaHeader);
-  DeltaHeader h{};
-  for (uint64_t m = take; m; m &= m - 1) {
-    const u32 b = u32(std::countr_zero(m));
-    const u32 at = kTouchBit.at[b], i = kTouchBit.chunk[b];
-    if (!((kTouchBit.short_bits >> b) & 1)) [[likely]] {
-      std::memcpy(c.shadow + at, bytes + at, kDeltaUnitBytes);
-      std::memcpy(to, bytes + at, kDeltaUnitBytes);
-      to += kDeltaUnitBytes;
-    } else {
-      const u32 csize = DeltaChunkSize(i);
-      std::memcpy(c.shadow + at, bytes + at, csize);
-      std::memcpy(to, bytes + at, csize);
-      to += csize;
-    }
-    h.chunks[i / 64] |= uint64_t(1) << (i % 64);
+  const uint64_t whole = take & ~kShortTouchBit;
+  const auto offset = [](u32 b) { return TouchBitOffset(b); };
+  if constexpr (Place::kStream) {  // port 1633
+    if (Place::kPlain || !(c.stream_verify || c.shadow_copied)) [[likely]]
+      to = delta_write::WriteChunksNoted(whole, bytes, c.sent, to, offset);
+    else
+      to = CopyAndNote(c, whole, bytes, to);
+    if (Place::kPlain || !c.shadow_copied) [[likely]]
+      c.stale |= whole;
+  } else {
+    to = delta_write::WriteChunks(whole, bytes, shadow, to, offset);
   }
-  for (const auto [dirty, base] : {std::pair{vs_take, kDeltaVertexF}, std::pair{ps_take, kDeltaPixelF}}) {
-    // In group order (bit 63 - group: the highest bit first), as ForEachGroupRun gives them.
-    for (uint64_t m = dirty; m;) {
-      const u32 group = u32(std::countl_zero(m));
-      const u32 at = base + group * kDeltaUnitBytes;
-      std::memcpy(to, bytes + at, kDeltaUnitBytes);
-      if (groups_compared)
-        std::memcpy(c.shadow + at, bytes + at, kDeltaUnitBytes);
-      to += kDeltaUnitBytes;
-      m &= ~(uint64_t(1) << (63 - group));
+  if constexpr (kShortTouchBit != 0) {
+    if (take & kShortTouchBit) {
+      if constexpr (Place::kStream)
+        ++c.stream_shorts;
+      std::memcpy(shadow + kShortTouchAt, bytes + kShortTouchAt, kShortTouchBytes);
+      std::memcpy(to, bytes + kShortTouchAt, kShortTouchBytes);
+      to += kShortTouchBytes;
     }
   }
-  h.vs = vs_take;
-  h.ps = ps_take;
-  std::memcpy(begin, &h, sizeof(h));
-  capture->snapshot = SnapshotKind::Delta;
-  capture->delta_bytes = size;  // pgr4-nx (A/B 519)
-  ++c.deltas;
-  c.bytes += size;
-  const u32 chunks = u32(std::popcount(take));
+  const u8 *const groups_begin = to;
+  // The header's chunk bits and the chunks' count now, the groups' masks behind their pass (port 1412: less to keep
+  // over its call).
+  DeltaHeader *const header = new (begin) DeltaHeader;
+  const delta_write::ChunkBits chunk_bits = delta_write::ChunkBitsOf(take, kTouchFirstChunk);
+  header->chunks[0] = chunk_bits.word[0];
+  header->chunks[1] = chunk_bits.word[1];
+  if constexpr (Place::kStream) {  // port 1633: the same, counted in two words (h50's census is not on on the usual way)
+    to = Place::kPlain ? TakeChangedStagesHere(vs, ps, bytes, shadow, to, header, true, asked)
+                       : TakeChangedStages(vs, ps, bytes, shadow, to, header, true);
+    const u32 size = u32(to - begin);
+    c.stream_sizes += (uint64_t(groups_begin - begin) << 27) + (size >> 5);
+    return size;
+  }
+  // (every chunk is 64 bytes but the last one, which is short: the bytes give their count)
+  const u32 chunks = u32(groups_begin - begin - sizeof(DeltaHeader) + kDeltaUnitBytes - 1) / kDeltaUnitBytes;
   c.chunks += chunks;
+  ++c.deltas;
+  if constexpr (!kUsual)
+    ++c.general;  // port 1568
+  if (kUsual || c.groups_compared) [[likely]] {  // pgr4-nx (A/B 597): #5, decided at the chain's rebase
+    to = TakeChangedStages(vs, ps, bytes, shadow, to, header, neon);
+  } else {
+    header->vs = vs;
+    header->ps = ps;
+    to = CopyDirtyGroups(vs, bytes + kDeltaVertexF, to);
+    to = CopyDirtyGroups(ps, bytes + kDeltaPixelF, to);
+  }
+  const u32 size = u32(to - begin);
+  const u32 groups = u32(to - groups_begin) / kDeltaUnitBytes;
+  c.bytes += size;
   c.groups += groups;
   if (h50::CensusOn()) {
     h50::Add(h50::kDeltas);
@@ -3888,6 +4890,7 @@ extern uint64_t g_whole_vs, g_whole_ps;
     h50::Add(h50::kGroupsSame, uint64_t(std::popcount(vs) + std::popcount(ps)) - groups);
     h50::Add(h50::kDeltaBytes, size);
   }
+  return size;
 }
 
 // ---------------------------------------------------------------------------
@@ -3946,7 +4949,8 @@ REXCVAR_DEFINE_BOOL(prototype_stage_const_prefetch, true, "Banjo/Enhancements",
                     "the chunks' lines (no byte differs). false: the chunks only, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool StageConstPrefetchOn() {
-  static const bool on = REXCVAR_GET(prototype_stage_const_prefetch);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(prototype_stage_const_prefetch)); });
   return on;
 }
 
@@ -4029,7 +5033,8 @@ bool StageConstPrefetchOn() {
 }
 
 // MarkedDelta's game-thread half: its masks worked out and cleared exactly as there, the bytes staged.
-[[gnu::hot]] void MarkedStage(u32 device_va, d3d::Device *device, const u8 *bytes, DrawCapture *capture) {
+// (port 1410: noinline, this and CompareAllStage: only with ssasr_submit_worker, and then a call a draw)
+[[gnu::hot, gnu::noinline]] void MarkedStage(u32 device_va, d3d::Device *device, const u8 *bytes, DrawCapture *capture) {
   namespace h50 = ::ssasr::host50;
   if (h50::On(h50::N(16)) && !h50::On(h50::N(60))) {  // MarkedDelta's N16 (N60 asked for these lines a draw ago)
     const u8 *const out_data = capture->state.data();
@@ -4038,17 +5043,15 @@ bool StageConstPrefetchOn() {
       __builtin_prefetch(out_data + k, 1);
   }
   DeltaChain &c = g_delta;
-  uint64_t &marks = DeltaMarksOf(device_va);
-  const uint64_t touched = marks & kReadTouchBits;
-  marks = 0;
-  const uint64_t st = uint64_t(device->m_Pending[2]), ft = uint64_t(device->m_Pending[3]),
-                 mt = uint64_t(device->m_Pending[4]);  // (N18's census reads them after the clear below)
+  const uint64_t touched = native::TakeMarks(DeltaMarksOf(device_va)) & kReadTouchBits;
+  const uint64_t st = d3d::PendingMask(device, 2), ft = d3d::PendingMask(device, 3),
+                 mt = d3d::PendingMask(device, 4);  // (N18's census reads them after the clear below)
   const uint64_t tagged =
       (native::TagChunks(st, ft, mt) & kReadTouchBits) | OwnDeclarationBits(bytes, device_va);  // port 601
-  const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
-  const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
+  const uint64_t vs = c.vs | d3d::PendingVertexGroups(device);
+  const uint64_t ps = c.ps | d3d::PendingPixelGroups(device);
   c.vs = c.ps = 0;
-  native::ClearDeviceMasks(device);  // nfsmw-nx: none cleared in NFSMW
+  native::ClearDeviceMasks(device);
   const uint64_t blind_take = h50::On(45) ? touched : 0;
   const uint64_t always = AlwaysCompareBits();  // port 594 (ssasr_renut_host50_always_compare)
   StageHeader sh;
@@ -4117,12 +5120,12 @@ bool StageConstPrefetchOn() {
 
 // The compare of every read chunk's game-thread half (CaptureDelta's own path with the narrow list: the marks off or
 // failed): the masks as there, every read chunk staged for a compare, the groups taken whole.
-[[gnu::hot]] void CompareAllStage(d3d::Device *device, const u8 *bytes, DrawCapture *capture) {
+[[gnu::hot, gnu::noinline]] void CompareAllStage(d3d::Device *device, const u8 *bytes, DrawCapture *capture) {
   DeltaChain &c = g_delta;
-  const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
-  const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
+  const uint64_t vs = c.vs | d3d::PendingVertexGroups(device);
+  const uint64_t ps = c.ps | d3d::PendingPixelGroups(device);
   c.vs = c.ps = 0;
-  native::ClearDeviceMasks(device);  // nfsmw-nx: none cleared in NFSMW
+  native::ClearDeviceMasks(device);
   StageHeader sh;
   sh.compare = kReadTouchBits;
   sh.vs = vs;
@@ -4221,7 +5224,7 @@ void FinishStagedWithLog(DrawCapture *capture, const StageHeader &sh) {
     if (differs) {
       take |= uint64_t(1) << b;
       if ((sh.check >> b) & 1) {
-        MarkMissed(b, sh.marked);  // port 594
+        MarkMissed(b, sh.marked, chunk[b], c.shadow + at);  // port 594
         DrawHotMarksFailed();  // pgr4-nx (A/B 606): MarkMissed may have turned the marks off
       }
     }
@@ -4333,7 +5336,7 @@ void FinishStagedCapture(void *arg) {
       if (differs) {
         take |= uint64_t(1) << b;
         if ((sh.check >> b) & 1) {
-          MarkMissed(b, sh.marked);  // port 594
+          MarkMissed(b, sh.marked, in, c.shadow + at);  // port 594
           DrawHotMarksFailed();  // pgr4-nx (A/B 606): MarkMissed may have turned the marks off
         }
       }
@@ -4425,6 +5428,7 @@ void LayoutGuardInit() {
     case layout_guard::Result::kTripped:
       g_layout_mismatch.store(true, std::memory_order_relaxed);
       g_draw_hot.marked = false;  // pgr4-nx (A/B 606): MarkedDeltasOn is false from now on
+      DropUsualWay();             // port 1412
       RGPU_ERROR("[renut] delta layout guard: float constant groups changed with no dirty mark (vertex {:016X}, pixel "
                  "{:016X}; bit 63 - group) at look {}: this game's float constants are not where d3d.h's Device puts "
                  "them (m_Constants +0x480, VertexShaderF +0x300: device +0x{:X}), or a path lost a mark. The marked "
@@ -4448,48 +5452,421 @@ void LayoutGuardInit() {
   }
 }
 
-#if defined(NFSMW_MOTOR_BASE)
-// nfsmw-nx (2026-12-09): the groups NFSMW's FlushState cleared (NoteFlushedConstantGroups), gathered without the chain's
-// lock (a FlushState with no draw after it may come from another thread) and taken by the next delta under it.
-std::atomic<uint64_t> g_flushed_vs{0}, g_flushed_ps{0};
-uint64_t g_whole_vs = 0, g_whole_ps = 0;  // ChangedConstantGroups' forced groups (under the chain's lock)
-void NoteWholeCaptureGroups(uint64_t vs, uint64_t ps) {
-  g_whole_vs |= vs;
-  g_whole_ps |= ps;
+// Port 1410 (host code round, 2026-12-27): CaptureDelta was 12,520 bytes, most of them ways a usual draw never takes,
+// laid between the instructions it does. Each is a function of its own now, the same steps in the same order: the
+// chain's first draw (once a frame), the compare without marks, the layout guard's look (until it retires), the stack
+// headers' other modes and the verify copy.
+
+// Port 1412 (host code round, 2026-12-27): a usual draw read about 25 switches between its hook and its push, each a load
+// and a branch, most of them fixed for the run and the rest set once a frame: all of them looked at here instead, at
+// the chain's rebase (once a frame), and their answer kept as one word (DeltaChain::usual_va). It holds only when every
+// one has the value the usual way (QueueUsualDraw, MarkedDelta<true>) is written for; with any other value every draw
+// goes the way it went before. Under the chain's lock, after the chain's own switches and its device are set.
+// Port 1568 (memory round 3, 2026-12-27): it asked for host50's N23 (which pooled capture a big draw takes) too, an idea
+// that is off by default: no game's draws ever went the usual way, here or on the render thread (DeltaAlone), and
+// nothing said so. The way needs no such thing (TakeWithUpData takes what the general way would). Each condition has a
+// name now, the 10 s line says how many chains kept the way and what the last one without it was missing, and
+// tools/tests/usual_way_test.py holds the list against the defaults.
+#define RENUT_USUAL_CONDITIONS(X) \
+  /* the chain's, decided at this rebase */ \
+  X("the layout guard not set up yet", c.guard_ready) \
+  X("the marks", c.marked) \
+  X("the marks' blind take", c.blind) \
+  X("the compared groups", c.groups_compared) \
+  X("renut_marks_learn", !c.learn) \
+  X("the deltas' verify", !c.verify) \
+  X("the kicks' stream notes", !c.kick_notes) \
+  X("renut_next_delta_prefetch", !c.next_delta_prefetch) \
+  X("renut_delta_out_prefetch_off", !c.out_prefetch) \
+  /* the frame's */ \
+  X("the draw's line (renut_draw_hot_line)", h.ready && h.on) \
+  X("the hooks' fast paths", h.fast15 && set(c.ready_inline)) \
+  X("the marked compare", h.marked) \
+  X("the kept bindings", h.h9 && h.bind4) \
+  X("the stack headers' fast look", h.stack_fast) \
+  X("the drawer's note", h.note_fast) \
+  X("host50's verify", !h.verify) \
+  X("the marks' sparse check (its period is 0)", h.mark_check > 0) \
+  X("unmarked groups set for this game", set(c.skip_unmarked)) \
+  X("the deltas", set(c.deltas_on)) \
+  X("the submit worker", c.staging.load(std::memory_order_relaxed) == 0) \
+  X("the chain's lock", set(c.mutex.fast_)) \
+  X("renut_host_round2", r.marks_slot && r.dev_from_line && r.cap_line) \
+  X("renut_host_round3", r.dev_capture && r.n15_line && r.measure_line && !r.measure_skip) \
+  X("ssasr_tags_narrow", r.tags_off) \
+  X("renut_ring_backlog_cap", r.cap == 0) \
+  X("renut_kick_draws", r.kick_draws == 0) \
+  X("host50's N15", r.n15) \
+  /* the run's */ \
+  X("the NEON compare", NeonCompareOn()) \
+  X("banjo_renut_deferred_chain", !DeferredChainOn()) \
+  X("banjo_renut_snapshot_deltas_verify", !DeltasVerifyOn()) \
+  X("a census", !h50::CensusOn() && !host_batch::CensusOn()) \
+  X("A/B 663", banjo::renut_gpu::g_ab_off_plain != 663) \
+  /* the device */ \
+  X("the drawing device's line", device_va && sh.dev_va == device_va && sh.dev_bytes == bytes && DeltaMarksSink(device_va))
+constexpr const char *kUsualNames[] = {
+#define RENUT_USUAL_NAME(name, holds) name,
+    RENUT_USUAL_CONDITIONS(RENUT_USUAL_NAME)
+#undef RENUT_USUAL_NAME
+};
+static_assert(std::size(kUsualNames) <= 64);
+// Port 1630: the stream for this frame's usual draws (its memory made at the first), or the pool's captures.
+// Port 1823: ... or neither, when the frame's draws are made straight from the device ('direct'), and not when they are held: then they are written
+// down as for a render thread. One way for a frame: it is chosen at the chain's rebase, where the shadow is whole. (A rebase that has already been
+// made straight, DirectRebase's, keeps the frame's draws so: the shadow has nothing yet.) The counts that both ways make are told apart, and the
+// stream's goes on where it was: its records are numbered by it one by one (DrawStream::Done gives nothing back behind a gap).
+uint64_t g_stream_draws_before = 0, g_direct_draws_before = 0;  // under the chain's lock, for the 10 s line
+u32 g_stream_number = 0;  // the last record's, while the draws are made straight
+// Port 1815: held draws leave the shadow alone too ('holds': 'direct' with records), if there is a stream for them.
+void KeepDrawWay(DeltaChain &c, bool stream) {
+  if (g_held_settles > kHeldSettlesMost) [[unlikely]]
+    g_held_rest = kHeldRestFrames;
+  else
+    g_held_rest -= g_held_rest != 0;
+  g_held_settles = 0;
+  const bool on = render_thread::DirectOn(), held = on && render_thread::HoldsDraws();
+  const bool holds = held && stream && HeldMarksOn();
+  const bool direct = on && (!held || holds || c.stale == kStaleWhole);
+  if (direct == c.direct && holds == c.holds) [[likely]]
+    return;
+  const bool records = !direct || holds, had = !c.direct || c.holds;
+  uint64_t draws = 0;
+  TakeStreamSizes(c, draws);
+  (had ? g_stream_draws_before : g_direct_draws_before) += draws;
+  if (had && !records)
+    g_stream_number = c.stream_draws;
+  else if (records && !had)
+    c.stream_draws = c.stream_told = g_stream_number;
+  c.direct = direct;
+  c.holds = holds;
+  c.held_from = g_draw_stream.head();
+}
+void KeepDrawStream(DeltaChain &c) {
+  static const bool made = REXCVAR_GET(renut_draw_stream) && (!render_thread::DirectOn() || render_thread::HoldsDrawsEver()) &&
+                           g_draw_stream.Make(uint64_t(std::max<int32_t>(0, REXCVAR_GET(renut_draw_stream_kb))) << 10);
+  KeepDrawWay(c, made);  // port 1800: a draw that has to wait takes a capture, and 'stale' has one meaning
+  c.direct_verify = c.direct && DirectVerifyOn();
+  if ((c.direct_verify || BeginHeldVerifyOn()) && c.holds && g_held_devices.empty()) [[unlikely]]
+    g_held_devices.resize(size_t(kHeldDevices) * d3d::kDeviceSnapshotSize);
+  static const bool verify = [] {
+    if (REXCVAR_GET(renut_draw_stream_verify) && made)
+      g_stream_hashed.resize(g_draw_stream.size() / 128);  // (no record is shorter: its head and a delta's header)
+    return bool(REXCVAR_GET(renut_draw_stream_verify));
+  }();
+  static_assert(sizeof(StreamDraw) + sizeof(DeltaHeader) > 64);
+  c.stream_verify = verify;
+  // Port 1633 (in-run A/B 1133: the draw's looks one by one and twice, its chunks written to the shadow). The rings' short laps, 1133's too at
+  // first, have a number of their own (1136): 1133 seemed to lose on the console, and the two have nothing to do with each other.
+  c.shadow_copied = banjo::renut_gpu::g_ab_off_plain == 1133;
+  const u32 every = u32(std::max(1, g_draw_hot.mark_check));  // (0: not the usual way)
+  if (u32(c.check_at - c.stream_draws - 1) >= every)
+    c.check_at = c.stream_draws + every;
+  const bool rows = RingRowsOn();
+  g_ring_rows.store(rows, std::memory_order_relaxed);
+  g_draw_stream.Use(made && (!c.direct || c.holds) && banjo::renut_gpu::g_ab_off_plain != 1130, banjo::renut_gpu::g_ab_off_plain != 1136,
+                    banjo::renut_gpu::g_ab_off_plain == 1137   ? StreamReadyWhen::kBehind  // port 1639
+                    : banjo::renut_gpu::g_ab_off_plain == 1134 ? StreamReadyWhen::kBefore
+                    : rows && WarmRowsOn()                     ? (HeldLinesOn() ? StreamReadyWhen::kAsk : StreamReadyWhen::kNone)  // ports 1872, 1870
+                                                               : StreamReadyWhen::kStart,
+                    rows ? StreamRows::kTold : StreamRows::kNone);
+}
+// Port 1631: the image ring (its memory made at the first call), on or off. Port 1635: at each Swap, not at the chain's rebase: a menu may have
+// no other draws than Begin*Vertices'. Under the chain's lock ('on' and 'room' are its; a thread that commits an image now touches neither).
+void KeepImageStream() {
+  static const bool made = REXCVAR_GET(renut_image_stream) &&
+                           g_image_stream.Make(uint64_t(std::max<int32_t>(0, REXCVAR_GET(renut_image_stream_kb))) << 10);
+  static const bool verify = REXCVAR_GET(renut_draw_stream_verify);
+  const bool rows = RingRowsOn();
+  g_image_stream.Use(made && banjo::renut_gpu::g_ab_off_plain != 1131, banjo::renut_gpu::g_ab_off_plain != 1136,
+                     banjo::renut_gpu::g_ab_off_plain == 1138 ? StreamReadyWhen::kBehind  // (port 1639: CopyLines)
+                     : rows && WarmRowsOn()                   ? (ImageLinesOn() ? StreamReadyWhen::kAsk : StreamReadyWhen::kNone)  // ports 1874, 1870
+                                                              : StreamReadyWhen::kStart,
+                     rows ? StreamRows::kEach : StreamRows::kNone);  // (an image is a hundred times the look)
+  if (g_image_stream.marked != verify)
+    g_image_stream.marked = verify;
+}
+void KeepPlainWord(DeltaChain &c, u32 usual, const u8 *bytes) {
+  c.plain.store(REXCVAR_GET(renut_index_copy_at_draw) || usual == kNoUsualDevice || RecordsNow(bytes) ? kNoUsualDevice
+                                                                                                       : PlainWord(usual, VerticesWaitingSlot(usual)),
+                std::memory_order_relaxed);
+  if (c.direct) [[likely]]  // port 1800: QueuePlainDirect looks at this one (nothing more to ask where a render thread draws)
+    c.direct_plain.store(c.plain.exchange(kNoUsualDevice, std::memory_order_relaxed) != kNoUsualDevice, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (g_no_plain_draws.load(std::memory_order_relaxed)) [[unlikely]] {
+    c.plain.store(kNoUsualDevice, std::memory_order_relaxed);
+    c.direct_plain.store(false, std::memory_order_relaxed);
+  }
+}
+// Port 1638 (host code round 2, 2026-12-27): see JoinByMarks.
+REXCVAR_DEFINE_BOOL(renut_join_by_marks, true, "Renut",
+                    "Port 1638: whether a Begin*Vertices draw has the state of the one before it (renut_merge_immediate_draws) is told by what "
+                    "the game's calls marked as changed since, as for the other draws, not by a compare of the whole device each time. "
+                    "The draws of every 64th image are compared whole besides (all with renut_draw_stream_verify); a difference ends it for the run. "
+                    "In-run A/B 1135. false: compared whole, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// (port 1760: see JoinImmediateRun)
+REXCVAR_DEFINE_BOOL(renut_merge_immediate_draws, true, "Renut",
+                    "Port 1760: Begin*Vertices draws made one after the other (points, lines, triangles, quads) whose state is the same "
+                    "byte for byte, constants included, are sent as one draw: text and HUD made of single quads. The same "
+                    "primitives in the same order. deko3d only (the vertex shader must be known not to read its vertex's number), with "
+                    "renut_image_stream. In-run A/B 1210. false: a draw each, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// (an image holds whole chunks, so that a chunk's compare reads nothing else of it)
+constexpr bool kImageWholeChunks = kDeltaPrivateUnreadBegin % kDeltaUnitBytes == 0;
+bool JoinsByMarks() {
+  return kImageWholeChunks && REXCVAR_GET(renut_join_by_marks) && REXCVAR_GET(renut_merge_immediate_draws) &&
+         !g_join_marks_failed.load(std::memory_order_relaxed) && banjo::renut_gpu::g_ab_off_plain != 1210 && banjo::renut_gpu::g_ab_off_plain != 1135;
+}
+// Port 1891 (2026-12-28)
+REXCVAR_DEFINE_BOOL(renut_join_marks_kept, true, "Renut",
+                    "With renut_join_by_marks: Begin*Vertices draws join by the marks between a frame's end and its first plain draw too, with the "
+                    "device's own vertex declaration (SetFVF's), and while a callback of the game waits. They were compared whole there, each time "
+                    "(2.6 KB of the device with the waiting draw's). The same draws. In-run A/B 1295. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+u8 JoinsNow() {
+  return !JoinsByMarks() ? 0 : REXCVAR_GET(renut_join_marks_kept) && banjo::renut_gpu::g_ab_off_plain != 1295 ? kJoinMarks | kJoinKept : kJoinMarks;
+}
+void KeepUsualWay(DeltaChain &c, u32 device_va, const u8 *bytes) {
+  namespace h50 = ::ssasr::host50;
+  KeepDrawStream(c);  // port 1630
+  const DrawHot &h = g_draw_hot;
+  const HostRoundFlags &r = g_host_round;
+  const native::SetterHot &sh = native::g_setter_hot;
+  (void)TwinOnLatched();  // (its first call sets the push's hook: a usual draw asks only when one could be held)
+  KeepAlwaysBits(device_va);
+  c.guard_look = g_layout_guard.period != 0;
+  const auto set = [](const auto &flag) { return flag.load(std::memory_order_relaxed) > 0; };
+  const bool holds[] = {
+#define RENUT_USUAL_HOLDS(name, holds) bool(holds),
+      RENUT_USUAL_CONDITIONS(RENUT_USUAL_HOLDS)
+#undef RENUT_USUAL_HOLDS
+  };
+  uint64_t missing = 0;
+  for (size_t i = 0; i < std::size(holds); ++i)
+    missing |= uint64_t(!holds[i]) << i;
+  if (missing)
+    c.usual_missing = missing;
+  else
+    ++c.usual_kept;
+  if (sh.plain != native::kNoPlainDevice) [[likely]]  // port 1569
+    ++c.setters_kept;
+  else
+    c.setters_missing = native::PlainDeviceMissing();
+  c.joins.store(missing ? 0 : JoinsNow(), std::memory_order_relaxed);  // ports 1638 and 1891
+  const u32 usual = missing ? kNoUsualDevice : device_va;
+  c.usual_va.store(usual, std::memory_order_relaxed);
+  // Port 1419: (the hook found the renderer ready before this draw, and it stays so; NoPlainDraws' store and look are the
+  // other way round: one of the two sees the other's)
+  // Port 1637: nor while the device records (it draws, so it does not: the draws' hooks look).
+  KeepPlainWord(c, usual, bytes);
 }
 
-// nfsmw-nx (2026-12-09, the first console runs: 76 groups a delta, CaptureDelta and DeviceForDraw 10 % and 20 % of their
-// threads in the city): NFSMW marks far more groups than it changes. The marked groups that differ from the chain's
-// shadow, which they then update; the shadow's groups are the render thread's device's (both whole at a rebase, both
-// given the same groups since), so an equal group is already there. Bit 63 is group 0 (ForEachGroupRun's order).
-// The groups pending at a whole capture go uncompared (`forced`): that draw may have pushed a value the game then set
-// back, which the shadow's equal group would hide from the next delta's draw.
-uint64_t ChangedConstantGroups(u8 *shadow, const u8 *bytes, u32 base, uint64_t marked, uint64_t forced) {
-  forced &= marked;
-  ForEachGroupRun(forced, [&](u32 first, u32 count) {
-    const u32 at = base + first * kDeltaUnitBytes;
-    std::memcpy(shadow + at, bytes + at, count * kDeltaUnitBytes);
-  });
-  uint64_t changed = forced;
-  marked &= ~forced;
-  ForEachGroupRun(marked, [&](u32 first, u32 count) {
-    for (u32 done = 0; done < count;) {
-      const u32 n = std::min<u32>(count - done, 32);  // Lines64DifferMask's most
-      const u32 at = base + (first + done) * kDeltaUnitBytes;
-      for (uint32_t differ = banjo::renut_gpu::Lines64DifferMask(bytes + at, shadow + at, n); differ;
-           differ &= differ - 1) {
-        const u32 k = u32(std::countr_zero(differ));
-        std::memcpy(shadow + at + k * kDeltaUnitBytes, bytes + at + k * kDeltaUnitBytes, kDeltaUnitBytes);
-        changed |= uint64_t(1) << (63 - (first + done + k));
+// Port 1812: 'capture' null (not with 'staging'): the draw is made at once from the renderer's copy, which gets the device behind this; the
+// shadow follows when somebody wants it.
+[[gnu::cold, gnu::noinline]] void RebaseChain(u32 device_va, d3d::Device *device, const u8 *bytes, DrawCapture *capture,
+                                              bool staging) {
+  DeltaChain &c = g_delta;
+  // The chain's first draw (or a frame's): the whole device, which the render thread takes as its own.
+  native::ClearDeviceMasks(device);
+  TakeDeltaMarks(device_va);  // ssasr-nx (2026-11-26, batch 4 #2): the shadow is the whole device now
+  c.stale = capture ? 0 : kStaleWhole;  // port 1633: ... every chunk of it (port 1812: none: DirectRebase)
+  if (c.direct)
+    c.StaleGroups() = 0;  // port 1800
+  if (capture) {
+    NoteGrow(kGrowRebase, capture->state.capacity(), d3d::kDeviceSnapshotSize);  // ssasr-nx (the malloc census)
+    capture->state.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
+  }
+  PlaceDeltaShadow(device_va, bytes, staging);  // ssasr-nx (2026-11-27, batch 5 H3, H31, H32)
+  // pgr4-nx (2026-12-10, A/B 593): the path the chain keeps until its next rebase (see DeltaChain::marked).
+  c.marked = banjo::renut_gpu::g_ab_off_plain != 593;
+  c.learn = MarksLearnOn();
+  c.learned = c.learn ? g_marks_learned : 0;
+  c.verify = DeltasVerifyOn();
+  c.kick_notes = SasrtKickNotesOn();
+  c.next_delta_prefetch = NextDeltaPrefetchKey() && banjo::renut_gpu::g_ab_off_plain != 601;
+  c.blind = ::ssasr::host50::On(45) || (MarksBlindTakeKey() && banjo::renut_gpu::g_ab_off_plain != 596);
+  c.groups_compared =
+      ::ssasr::host50::On(5) && !(GroupsUncomparedKey() && banjo::renut_gpu::g_ab_off_plain != 597);
+  c.fallback_groups = c.groups_compared && FallbackGroupsKey();  // port 759
+  c.out_prefetch = ::ssasr::host50::On(::ssasr::host50::N(16)) &&
+                   !(DeltaOutPrefetchOffKey() && banjo::renut_gpu::g_ab_off_plain != 594);  // pgr4-nx (A/B 594)
+  if (staging) {  // (the thread batch T1: the worker places the shadow and copies the device in)
+    capture->staged = true;
+    capture->staged_va = device_va;
+  } else if (capture) {
+    std::memcpy(c.shadow, bytes, d3d::kDeviceSnapshotSize);
+  }
+  c.device.store(device, std::memory_order_relaxed);
+  c.vs = c.ps = 0;
+  if (capture)
+    capture->snapshot = SnapshotKind::Rebase;
+  ++c.rebases;
+  c.bytes += d3d::kDeviceSnapshotSize;
+  KeepUsualWay(c, device_va, bytes);  // port 1412
+}
+
+// (not cold: every delta of a game whose marks are off or have failed)
+[[gnu::noinline]] void CompareAllDelta(d3d::Device *device, const u8 *bytes, DrawCapture *capture) {
+  DeltaChain &c = g_delta;
+  uint64_t vs = c.vs | d3d::PendingVertexGroups(device);
+  uint64_t ps = c.ps | d3d::PendingPixelGroups(device);
+  c.vs = c.ps = 0;
+  native::ClearDeviceMasks(device);
+  if (c.fallback_groups) {  // port 759: only the groups that differ from the shadow's, which follows them
+    const bool neon_groups = NeonCompareOn();
+    vs = ChangedGroups(vs, bytes, c.shadow, kDeltaVertexF, neon_groups);
+    ps = ChangedGroups(ps, bytes, c.shadow, kDeltaPixelF, neon_groups);
+    for (const auto [changed, base] : {std::pair{vs, kDeltaVertexF}, std::pair{ps, kDeltaPixelF}})
+      for (uint64_t m = changed; m; m &= m - 1) {
+        const u32 at = base + (63 - u32(std::countr_zero(m))) * kDeltaUnitBytes;
+        std::memcpy(c.shadow + at, bytes + at, kDeltaUnitBytes);
       }
-      done += n;
+  }
+  std::vector<u8> &out = capture->state;
+  // bangaio-nx (2026-10-29, banjo_renut_small_captures): into the chain's scratch, copied into the capture at its size
+  // below; off, into the capture's own storage at its greatest size.
+  const bool small = SmallCapturesOn();
+  if (!small && out.size() < kDeltaMaxBytes)
+    out.resize(kDeltaMaxBytes);  // once per pooled capture: written below, never cleared
+  u8 *const begin = small ? c.scratch : out.data();
+  u8 *to = begin + sizeof(DeltaHeader);
+  DeltaHeader h{};
+  u32 chunks = 0;
+  // A changed chunk: into the shadow and the delta, and its bit. bangaio-nx (2026-10-29, ARM): a whole chunk with
+  // constant-size copies (inline q-register pairs; a variable size was two memcpy calls).
+  const auto take = [&](u32 i) {
+    const u32 at = DeltaChunkOffset(i), size = DeltaChunkSize(i);
+    if (size == kDeltaUnitBytes) {
+      std::memcpy(c.shadow + at, bytes + at, kDeltaUnitBytes);
+      std::memcpy(to, bytes + at, kDeltaUnitBytes);
+    } else if (DeltaCopiesOn()) {  // deadpool-nx
+      ShortChunkCopy(c.shadow + at, bytes + at, size);
+      ShortChunkCopy(to, bytes + at, size);
+    } else {
+      std::memcpy(c.shadow + at, bytes + at, size);
+      std::memcpy(to, bytes + at, size);
     }
-  });
-  return changed;
+    to += size;
+    h.chunks[i / 64] |= uint64_t(1) << (i % 64);
+    ++chunks;
+  };
+  const bool narrow = DeltasNarrowOn();
+  if (DeltaMasksOn()) {
+    // bangaio-nx (2026-10-29, banjo_renut_delta_masks): which chunks of each run differ, then those in order.
+    const DeltaRuns &runs = narrow ? kDeltaReadRuns : kDeltaAllRuns;
+    for (u32 r = 0; r < runs.count; ++r) {
+      const DeltaRun &run = runs.run[r];
+      const u32 at = DeltaChunkOffset(run.first);
+      uint32_t mask = run.short_chunk ? uint32_t(ShortChunkDiffers(bytes + at, c.shadow + at, DeltaChunkSize(run.first)))
+                                      : banjo::renut_gpu::Lines64DifferMask(bytes + at, c.shadow + at, run.count);
+      for (; mask; mask &= mask - 1)
+        take(run.first + u32(std::countr_zero(mask)));
+    }
+  } else {
+    const DeltaChunkList &list = narrow ? kDeltaReadChunks : kDeltaAllChunks;
+    const bool neon = NeonCompareOn();  // banjo-nx (from sa2-nx) (banjo_renut_neon_compare)
+    for (u32 k = 0; k < list.count; ++k) {
+      const u32 i = list.index[k];
+      const u32 at = DeltaChunkOffset(i), size = DeltaChunkSize(i);
+      const bool differs = size == kDeltaUnitBytes ? banjo::renut_gpu::Line64Differs(bytes + at, c.shadow + at, neon)
+                                                   : std::memcmp(bytes + at, c.shadow + at, size) != 0;
+      if (differs)
+        take(i);
+    }
+  }
+  for (const auto [dirty, base] : {std::pair{vs, kDeltaVertexF}, std::pair{ps, kDeltaPixelF}}) {
+    ForEachGroupRun(dirty, [&](u32 first, u32 count) {
+      if (DeltaCopiesOn()) {  // deadpool-nx: a fixed-size copy a group
+        const u8 *src = bytes + base + first * kDeltaUnitBytes;
+        for (u32 k = 0; k < count; ++k, to += kDeltaUnitBytes, src += kDeltaUnitBytes)
+          std::memcpy(to, src, kDeltaUnitBytes);
+        return;
+      }
+      const u32 group_bytes = count * kDeltaUnitBytes;
+      std::memcpy(to, bytes + base + first * kDeltaUnitBytes, group_bytes);
+      to += group_bytes;
+    });
+  }
+  h.vs = vs;
+  h.ps = ps;
+  std::memcpy(begin, &h, sizeof(h));
+  if (small) {
+    NoteGrow(kGrowDelta, out.capacity(), size_t(to - begin));  // ssasr-nx (the malloc census)
+    out.assign(begin, to);  // the capture's storage kept (a pooled vector keeps its capacity)
+  }
+  capture->snapshot = SnapshotKind::Delta;
+  capture->delta_bytes = u32(to - begin);  // pgr4-nx (A/B 519)
+  ++c.deltas;
+  c.bytes += uint64_t(to - begin);
+  c.chunks += chunks;
+  c.groups += uint64_t(std::popcount(vs) + std::popcount(ps));
 }
-#endif
 
-[[gnu::hot]] DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
+[[gnu::noinline]] void LayoutGuardLook(const d3d::Device *device) {
+  const DeltaChain &c = g_delta;
+  const layout_guard::Result r =
+      g_layout_guard.Note(device, reinterpret_cast<const u8 *>(device) + kDeltaVertexF,
+                          c.vs | d3d::PendingVertexGroups(device), c.ps | d3d::PendingPixelGroups(device));
+  if (r != layout_guard::Result::kNone) [[unlikely]]
+    LayoutGuardReport(r);
+}
+
+[[gnu::noinline]] void StackHeadersOther(const u8 *bytes, DrawCapture *capture) {
+  static int stack_mode = 0;
+  if (!stack_mode) [[unlikely]]
+    stack_mode = StackHeaderModeNow();
+  if (stack_mode == 1 && ::ssasr::host50::On(17))
+    capture->stack_headers.count = 0;
+  else
+    CaptureStackHeaders(bytes, capture->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
+}
+
+[[gnu::cold, gnu::noinline]] void KeepVerifyCopy(DrawCapture *capture, const u8 *bytes) {
+  capture->verify.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
+}
+
+// ssasr-nx (2026-11-28, the heavy scenes' host top 10): with Blur's fix off (the defaults) the call only cleared the
+// count (60 ns a draw on the console): done here, the call skipped. The same set either way.
+// pgr4-nx (2026-12-11, A/B 609): CaptureStackHeaders' mode 2 test (a guest stack address: 0x7xxxxxxx), its switches
+// from the draw's line (DrawHot::stack_fast).
+// Port 1416: true when the capture has none.
+// (port 1630: the look by itself: whether one of the five bound surfaces' headers is on the guest's stack)
+// Port 1633 (host code round 2, 2026-12-27): the five words together first: with one of the three bits that 0x7xxxxxxx has set not
+// set in any of them, none is such an address (a game's headers lie in its heaps, mostly 0x4 and 0x8 to 0xF): 6
+// instructions in place of the exact look's 14.
+[[gnu::noinline]] bool StackSurfaceBoundExact(const u8 *bytes);
+[[gnu::always_inline]] inline bool StackSurfaceBound(const u8 *bytes) {
+  static_assert(d3d::kDeviceOffsetRenderTargets + 16 == d3d::kDeviceOffsetDepthStencil);
+  uint64_t a, b;
+  u32 d;
+  std::memcpy(&a, bytes + d3d::kDeviceOffsetRenderTargets, 8);
+  std::memcpy(&b, bytes + d3d::kDeviceOffsetRenderTargets + 8, 8);
+  std::memcpy(&d, bytes + d3d::kDeviceOffsetDepthStencil, 4);
+  const uint64_t ab = a | b;
+  if (((u32(ab) | u32(ab >> 32) | d) & 0x70) != 0x70) [[likely]]  // (guest order: the address' first byte is the low one here)
+    return false;
+  return StackSurfaceBoundExact(bytes);
+}
+bool StackSurfaceBoundExact(const u8 *bytes) {
+  u32 w[5];
+  std::memcpy(w, bytes + d3d::kDeviceOffsetRenderTargets, 16);
+  std::memcpy(w + 4, bytes + d3d::kDeviceOffsetDepthStencil, 4);
+  u32 any = 0;
+  for (const u32 v : w)
+    any |= u32((__builtin_bswap32(v) >> 28) == 7u);
+  return any != 0;
+}
+[[gnu::always_inline]] inline bool StackHeadersFast(const u8 *bytes, DrawCapture *capture) {
+  if (!StackSurfaceBound(bytes)) [[likely]] {
+    capture->stack_headers.count = 0;
+    return true;
+  }
+  CaptureStackHeaders(bytes, capture->stack_headers);
+  return false;
+}
+
+DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
   // renut-ultimate (A/B 737): the drawing device's bytes from the setter line (the same address), not GuestPtr's base.
   auto *device = g_host_round.dev_capture && device_va && device_va == native::g_setter_hot.dev_va
                      ? reinterpret_cast<d3d::Device *>(native::g_setter_hot.dev_bytes)
@@ -4497,13 +5874,6 @@ uint64_t ChangedConstantGroups(u8 *shadow, const u8 *bytes, u32 base, uint64_t m
   if (!device)
     return nullptr;
   DeltaChain &c = g_delta;
-#if defined(NFSMW_MOTOR_BASE)
-  {
-    const bool one_thread = FlushedOneThread();  // nfsmw-nx (2026-12-12): see FlushedOneThread
-    c.vs |= TakeFlushed(g_flushed_vs, one_thread);
-    c.ps |= TakeFlushed(g_flushed_ps, one_thread);
-  }
-#endif
   // Port 391: the layout guard, before any path below consumes the marks (a pointer compare, two ORs and a count; a
   // look every Nth capture; nothing once off or retired).
   // pgr4-nx (2026-12-10, the game thread's host code): set up once through a flag on the chain's first line (under its
@@ -4514,13 +5884,8 @@ uint64_t ChangedConstantGroups(u8 *shadow, const u8 *bytes, u32 base, uint64_t m
   }
   if (!c.skip_unmarked.load(std::memory_order_relaxed))  // renut-ultimate (A/B 710)
     MarkUnmarkedGroups(device);  // port 834 (pes13-nx): before the guard and the marks' readers
-  if (!c.skip_guard.load(std::memory_order_relaxed) && g_layout_guard.period != 0) {  // (A/B 712)
-    const layout_guard::Result r =
-        g_layout_guard.Note(device, reinterpret_cast<const u8 *>(device) + kDeltaVertexF,
-                            c.vs | uint64_t(device->m_Pending[0]), c.ps | uint64_t(device->m_Pending[1]));
-    if (r != layout_guard::Result::kNone) [[unlikely]]
-      LayoutGuardReport(r);
-  }
+  if (!c.skip_guard.load(std::memory_order_relaxed) && g_layout_guard.period != 0)  // (A/B 712)
+    LayoutGuardLook(device);
   // ssasr-nx (batch 5 N23): a Begin*Vertices draw's capture (QueueDeferredDraw) from the big ones: its vertices follow.
   // ssasr-nx (2026-11-27, the malloc follow-up's fix): a rebase too (the whole device, 12,888 bytes): it took a small
   // capture and grew it (the PC census: up to three in four of the rebases), which then went back to the big ones.
@@ -4533,177 +5898,40 @@ uint64_t ChangedConstantGroups(u8 *shadow, const u8 *bytes, u32 base, uint64_t m
   capture->call.up_vertices = nullptr;
   capture->call.up_indices = nullptr;
   const auto *bytes = reinterpret_cast<const u8 *>(device);
-  std::memcpy(&capture->vertex_shader, bytes + d3d::kDeviceOffsetVertexShaderLive, 4);  // nfsmw-nx (a copy in the base)
   // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies; nothing when off). pgr4-nx (2026-12-10): called only when the
   // key is on (DeltaChain::kick_notes, set at each rebase; a rebase calls it either way), not at every capture: a call
   // into draw.cpp and its static's guard that only returned (0.3 % of the main game thread with SasrtKickNotesOn's).
   if (c.kick_notes || rebase)
     SasrtNoteKickStreams(bytes);
-  // ssasr-nx (2026-11-28, the heavy scenes' host top 10): with Blur's fix off (the defaults) the call only cleared the
-  // count (60 ns a draw on the console): done here, the call skipped. The same set either way.
-  static int stack_mode = 0;
-  const bool stack_fast = g_draw_hot.stack_fast;
-  if (!(stack_fast && g_host_round.stack_first) && !stack_mode) [[unlikely]]  // renut-ultimate (A/B 730): not read
-    stack_mode = StackHeaderModeNow();                                     // on the fast path, which never uses it
-  if (stack_fast) {
-    // pgr4-nx (2026-12-11, A/B 609): CaptureStackHeaders' mode 2 test (a guest stack address: 0x7xxxxxxx), its
-    // switches from the draw's line
-    u32 w[5];
-    std::memcpy(w, bytes + d3d::kDeviceOffsetRenderTargets, 16);
-    std::memcpy(w + 4, bytes + d3d::kDeviceOffsetDepthStencil, 4);
-    u32 any = 0;
-    for (const u32 v : w)
-      any |= u32((__builtin_bswap32(v) >> 28) == 7u);
-    if (!any)
-      capture->stack_headers.count = 0;
-    else
-      CaptureStackHeaders(bytes, capture->stack_headers);
-  } else if (stack_mode == 1 && ::ssasr::host50::On(17))
-    capture->stack_headers.count = 0;
+  // (port 1410: the mode is read in StackHeadersOther alone; stack_fast means RefreshDrawHot has read it: A/B
+  // 730's form for good, its switch gone)
+  if (g_draw_hot.stack_fast) [[likely]]
+    StackHeadersFast(bytes, capture);
   else
-    CaptureStackHeaders(bytes, capture->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
+    StackHeadersOther(bytes, capture);
+  if (c.stale && !rebase)  // port 1633: every way below reads or writes the shadow itself
+    SettleShadow(~uint64_t(0));
   const int8_t staging_line = c.staging.load(std::memory_order_relaxed);  // renut-ultimate (A/B 711)
   const bool staging = staging_line >= 0 ? staging_line > 0 : StagingOn();  // ssasr-nx (the thread batch T1): the submit worker owns the shadow
-  if (rebase) {
-    // The chain's first draw (or a frame's): the whole device, which the render thread takes as its own.
-    native::ClearDeviceMasks(device);  // nfsmw-nx: none cleared in NFSMW
-    TakeDeltaMarks(device_va);  // ssasr-nx (2026-11-26, batch 4 #2): the shadow is the whole device now
-    NoteGrow(kGrowRebase, capture->state.capacity(), d3d::kDeviceSnapshotSize);  // ssasr-nx (the malloc census)
-    capture->state.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
-    PlaceVertexShader(capture->state.data(), bytes);  // nfsmw-nx
-    PlaceDeltaShadow(device_va, bytes, staging);  // ssasr-nx (2026-11-27, batch 5 H3, H31, H32)
-    // pgr4-nx (2026-12-10, A/B 593): the path the chain keeps until its next rebase (see DeltaChain::marked).
-    c.marked = banjo::renut_gpu::g_ab_off_plain != 593;
-    c.learn = MarksLearnOn();
-    c.learned = c.learn ? g_marks_learned : 0;
-    c.verify = DeltasVerifyOn();
-    c.kick_notes = SasrtKickNotesOn();
-    c.next_delta_prefetch = NextDeltaPrefetchKey() && banjo::renut_gpu::g_ab_off_plain != 601;
-    c.blind = ::ssasr::host50::On(45) || (MarksBlindTakeKey() && banjo::renut_gpu::g_ab_off_plain != 596);
-    c.groups_compared =
-        ::ssasr::host50::On(5) && !(GroupsUncomparedKey() && banjo::renut_gpu::g_ab_off_plain != 597);
-    c.fallback_groups = c.groups_compared && FallbackGroupsKey();  // port 759
-    c.out_prefetch = ::ssasr::host50::On(::ssasr::host50::N(16)) &&
-                     !(DeltaOutPrefetchOffKey() && banjo::renut_gpu::g_ab_off_plain != 594);  // pgr4-nx (A/B 594)
-    if (staging) {  // (the thread batch T1: the worker places the shadow and copies the device in)
-      capture->staged = true;
-      capture->staged_va = device_va;
-    } else {
-      std::memcpy(c.shadow, bytes, d3d::kDeviceSnapshotSize);
-    }
-    c.device.store(device, std::memory_order_relaxed);
-    c.vs = c.ps = 0;
-#if defined(NFSMW_MOTOR_BASE)
-    g_whole_vs = g_whole_ps = 0;  // the shadow is the whole device again
-#endif
-    capture->snapshot = SnapshotKind::Rebase;
-    ++c.rebases;
-    c.bytes += d3d::kDeviceSnapshotSize;
+  if (rebase) [[unlikely]] {
+    RebaseChain(device_va, device, bytes, capture, staging);
   } else if (c.marked && MarkedDeltasHot(g_draw_hot, device_va)) {  // pgr4-nx (A/B 593): c.marked; (A/B 606)
     if (staging)
       MarkedStage(device_va, device, bytes, capture);  // ssasr-nx (the thread batch T1)
-    else
-      MarkedDelta(device_va, device, bytes, capture);  // ssasr-nx (2026-11-26, batch 4 #2-#6, #43-#45)
+    else {
+      capture->snapshot = SnapshotKind::Delta;  // (port 1416: QueueUsualDraw's own)
+      capture->delta_bytes =  // pgr4-nx (A/B 519); ssasr-nx (2026-11-26, batch 4 #2-#6, #43-#45)
+          MarkedDelta<false>(device_va, device, bytes, CapturePlace{capture});
+    }
   } else if (staging) {
     CompareAllStage(device, bytes, capture);  // ssasr-nx (the thread batch T1)
   } else {
-#if defined(NFSMW_MOTOR_BASE)
-    const uint64_t vs =
-        ChangedConstantGroups(c.shadow, bytes, kDeltaVertexF, c.vs | uint64_t(device->m_Pending[0]), g_whole_vs);
-    const uint64_t ps =
-        ChangedConstantGroups(c.shadow, bytes, kDeltaPixelF, c.ps | uint64_t(device->m_Pending[1]), g_whole_ps);
-    g_whole_vs = g_whole_ps = 0;
-#else
-    const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
-    const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
-#endif
-    c.vs = c.ps = 0;
-    native::ClearDeviceMasks(device);  // nfsmw-nx: none cleared in NFSMW
-    std::vector<u8> &out = capture->state;
-    // bangaio-nx (2026-10-29, banjo_renut_small_captures): into the chain's scratch, copied into the capture at its size
-    // below; off, into the capture's own storage at its greatest size.
-    const bool small = SmallCapturesOn();
-    if (!small && out.size() < kDeltaMaxBytes)
-      out.resize(kDeltaMaxBytes);  // once per pooled capture: written below, never cleared
-    u8 *const begin = small ? c.scratch : out.data();
-    u8 *to = begin + sizeof(DeltaHeader);
-    DeltaHeader h{};
-    u32 chunks = 0;
-    // A changed chunk: into the shadow and the delta, and its bit. bangaio-nx (2026-10-29, ARM): a whole chunk with
-    // constant-size copies (inline q-register pairs; a variable size was two memcpy calls).
-    const auto take = [&](u32 i) {
-      const u32 at = DeltaChunkOffset(i), size = DeltaChunkSize(i);
-      if (size == kDeltaUnitBytes) {
-        std::memcpy(c.shadow + at, bytes + at, kDeltaUnitBytes);
-        std::memcpy(to, bytes + at, kDeltaUnitBytes);
-      } else if (DeltaCopiesOn()) {  // deadpool-nx
-        ShortChunkCopy(c.shadow + at, bytes + at, size);
-        ShortChunkCopy(to, bytes + at, size);
-      } else {
-        std::memcpy(c.shadow + at, bytes + at, size);
-        std::memcpy(to, bytes + at, size);
-      }
-      to += size;
-      h.chunks[i / 64] |= uint64_t(1) << (i % 64);
-      ++chunks;
-    };
-    const bool narrow = DeltasNarrowOn();
-    if (DeltaMasksOn()) {
-      // bangaio-nx (2026-10-29, banjo_renut_delta_masks): which chunks of each run differ, then those in order.
-      const DeltaRuns &runs = narrow ? kDeltaReadRuns : kDeltaAllRuns;
-      for (u32 r = 0; r < runs.count; ++r) {
-        const DeltaRun &run = runs.run[r];
-        const u32 at = DeltaChunkOffset(run.first);
-        uint32_t mask = run.short_chunk ? uint32_t(ShortChunkDiffers(bytes + at, c.shadow + at, DeltaChunkSize(run.first)))
-                                        : banjo::renut_gpu::Lines64DifferMask(bytes + at, c.shadow + at, run.count);
-        for (; mask; mask &= mask - 1)
-          take(run.first + u32(std::countr_zero(mask)));
-      }
-    } else {
-      const DeltaChunkList &list = narrow ? kDeltaReadChunks : kDeltaAllChunks;
-      const bool neon = NeonCompareOn();  // banjo-nx (from sa2-nx) (banjo_renut_neon_compare)
-      for (u32 k = 0; k < list.count; ++k) {
-        const u32 i = list.index[k];
-        const u32 at = DeltaChunkOffset(i), size = DeltaChunkSize(i);
-        const bool differs = size == kDeltaUnitBytes ? banjo::renut_gpu::Line64Differs(bytes + at, c.shadow + at, neon)
-                                                     : std::memcmp(bytes + at, c.shadow + at, size) != 0;
-        if (differs)
-          take(i);
-      }
-    }
-    for (const auto [dirty, base] : {std::pair{vs, kDeltaVertexF}, std::pair{ps, kDeltaPixelF}}) {
-      ForEachGroupRun(dirty, [&](u32 first, u32 count) {
-        if (DeltaCopiesOn()) {  // deadpool-nx: a fixed-size copy a group
-          const u8 *src = bytes + base + first * kDeltaUnitBytes;
-          for (u32 k = 0; k < count; ++k, to += kDeltaUnitBytes, src += kDeltaUnitBytes)
-            std::memcpy(to, src, kDeltaUnitBytes);
-          return;
-        }
-        const u32 group_bytes = count * kDeltaUnitBytes;
-        std::memcpy(to, bytes + base + first * kDeltaUnitBytes, group_bytes);
-        to += group_bytes;
-      });
-    }
-    h.vs = vs;
-    h.ps = ps;
-    std::memcpy(begin, &h, sizeof(h));
-    if (small) {
-      NoteGrow(kGrowDelta, out.capacity(), size_t(to - begin));  // ssasr-nx (the malloc census)
-      out.assign(begin, to);  // the capture's storage kept (a pooled vector keeps its capacity)
-    }
-    capture->snapshot = SnapshotKind::Delta;
-    capture->delta_bytes = u32(to - begin);  // pgr4-nx (A/B 519)
-    ++c.deltas;
-    c.bytes += uint64_t(to - begin);
-    c.chunks += chunks;
-    c.groups += uint64_t(std::popcount(vs) + std::popcount(ps));
+    CompareAllDelta(device, bytes, capture);
   }
   // pgr4-nx (2026-12-10, the game thread's host code): the chain's copy of the latched switch (set at its rebase, on its
   // first line), not the render thread's switch table through the GOT at every capture (0.3 % of the main thread).
-  if (c.verify) {
-    capture->verify.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
-    PlaceVertexShader(capture->verify.data(), bytes);  // nfsmw-nx
-  }
+  if (c.verify) [[unlikely]]
+    KeepVerifyCopy(capture, bytes);
   // (off: never assigned this run, nothing to clear: M7)
   return capture;
 }
@@ -4720,87 +5948,45 @@ std::string TwinQueueCensus() {
                      g_twin_flush_hook.load(std::memory_order_relaxed));
 }
 
-#if defined(NFSMW_MOTOR_BASE)
-// nfsmw-nx (2026-12-09): BeginZPass / EndZPass (src/nfsmw_motor/borrados.cpp). Not a draw: the render thread draws what
-// it recorded first (both passes), then starts or stops recording.
-void QueueZPass(u32 device_va, bool begin) {
-  static const bool activo = [] {
-    if (!REXCVAR_GET(nfsmw_zpass))
-      return false;
-    render_thread::SetBeforeOtherWork(&ZPassPendiente, &VaciarZPassLocked, &RunCaptureItem);
-    return true;
-  }();
-  if (!activo)
-    return;
-  FlushDeferredVertices(device_va);
-  render_thread::Queue([begin] { g_zpass_grabando = begin; });
-}
-#endif
-
-// nfsmw-nx (2026-12-09, docs/motor-base-plan.md): NFSMW's FlushState (its layer's: src/nfsmw_motor/dibujos.cpp) clears
-// the device's masks before the draw is captured, as the game's own does when it uploads the groups they mark; those
-// groups follow the chain's next delta, as whole captures' do (DeltaChain::vs / ps).
-void NoteFlushedConstantGroups(uint64_t vs, uint64_t ps) {
-  // No lock (a FlushState a draw): gathered for CaptureDelta, which takes them under the chain's.
-  const bool one_thread = FlushedOneThread();  // nfsmw-nx (2026-12-12): see FlushedOneThread
-  if (vs)
-    AddFlushed(g_flushed_vs, vs, one_thread);
-  if (ps)
-    AddFlushed(g_flushed_ps, ps, one_thread);
-}
-// nfsmw-nx (2026-12-09 night): the dirty tags (m_Pending words 2-4) the same FlushState cleared, for MarkedDelta's
-// NfsmwTagChunks. No lock, as above.
-void NoteFlushedTags(uint64_t w20, uint64_t w28, uint64_t w30) {
-  const bool one_thread = FlushedOneThread();  // nfsmw-nx (2026-12-12): see FlushedOneThread
-  if (w20)
-    AddFlushed(g_flushed_tags[0], w20, one_thread);
-  if (w28)
-    AddFlushed(g_flushed_tags[1], w28, one_thread);
-  if (w30)
-    AddFlushed(g_flushed_tags[2], w30, one_thread);
-}
-#if defined(NFSMW_MOTOR_BASE)
-// nfsmw-nx (2026-12-12, the gas station: MarkedDelta 12.7 % of the game thread, a fifth of it on the 64-byte loads of
-// the chunks it compares, its own prefetches issued right before them): at the draw's entry (nfsmw_motor/dibujos.cpp,
-// before FlushState), the lines of the chunks compared at every marked delta (the unmarked ones, the always-compared and
-// the learnt: a fixed set), in the device and in the shadow. Hints only (PRFM: no read, no fault, nothing changes).
-REXCVAR_DEFINE_BOOL(nfsmw_precarga_trozos, true, "NFSMW",
-                    "At the start of each draw the device chunks the marked delta always compares are prefetched (hints; changes "
-                    "nothing). false = no prefetch")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-int8_t g_precarga_trozos = -1;  // the key read once (a plain byte: a local static's guard is an ldar at every draw)
-void PrefetchAlwaysChunks(u32 device_va) {
-  if (g_precarga_trozos < 0) [[unlikely]]
-    g_precarga_trozos = REXCVAR_GET(nfsmw_precarga_trozos) ? 1 : 0;
-  if (g_precarga_trozos == 0 || !g_delta.marked)
-    return;
-  const u8 *device = GuestPtr<const u8>(device_va);
-  if (!device)
-    return;
-  const u8 *shadow = g_delta.shadow;  // (read outside the chain's lock: a hint's address only)
-  const uint64_t bits = (NfsmwAlwaysBits() | AlwaysCompareBits()) & kReadTouchBits;
-  for (uint64_t m = bits; m; m &= m - 1) {
-    const u32 at = kTouchBit.at[std::countr_zero(m)];
-    __builtin_prefetch(device + at);
-    if (shadow)
-      __builtin_prefetch(shadow + at);
+std::atomic<uint32_t> &TurnBesideDrawLock() { return g_delta.mutex.door.who; }  // port 1871
+// Port 1876 (2026-12-28): one after the other as the draws nest them (a draw's push under the first may queue the held clears or the held twin), but none
+// is waited for with another held: whoever has one and wants another, or the turn, in whatever order, gets it when all are let go here.
+bool TryHoldDrawLocks() {
+  if (!g_delta.mutex.TryLock())
+    return false;
+  if (g_held_clears_mutex.TryLock()) {
+    if (g_deferred_mutex.TryLock()) {
+      if (TakeSoon([] { return g_twin_mutex.try_lock(); }))
+        return true;
+      g_deferred_mutex.unlock();
+    }
+    g_held_clears_mutex.unlock();
   }
+  g_delta.mutex.unlock();
+  return false;
 }
-#endif
-
+void LetDrawLocksGo() {
+  g_twin_mutex.unlock();
+  g_deferred_mutex.unlock();
+  g_held_clears_mutex.unlock();
+  g_delta.mutex.unlock();
+}
+// Port 1817: a row of held records has been run: by the turn's holder (render_thread.cpp RunHeld), the reader of all three rings.
+void HeldRowDone() {
+  if (!LoadWord(g_ring_rows))
+    return;
+  g_draw_stream.RowDone();
+  g_image_stream.RowDone();
+  g_resolve_stream.RowDone();
+}
 void SnapshotDeltasNewFrame() {
-  RefreshDrawHot();  // pgr4-nx (2026-12-11, A/B 606): the draw's switches, once a frame (the Swap)
-#if defined(NFSMW_MOTOR_BASE)
-  // nfsmw-nx (2026-12-12): FlushedOneThread's owner chosen again each frame (nfsmw_374: a second thread during the boot's
-  // loading turned the exclusive pair on for the whole run). The frame's first draw rebases the chain, so a note lost
-  // when a second thread starts mid-frame lasts that frame at most.
-  g_flushed_owner.store(nullptr, std::memory_order_relaxed);
-  g_flushed_shared.store(false, std::memory_order_relaxed);
-#endif
+  RefreshAtSwap();  // pgr4-nx (2026-12-11, A/B 606): the draw's switches, once a frame (the Swap); port 1840: where one can have changed
   if (!DeltasOn())
     return;
   std::lock_guard lock(g_delta.mutex);
+  DropUsualDraws();  // (port 1891: the joins by the marks as RefreshAtSwap has left them)
   g_delta.device.store(nullptr, std::memory_order_relaxed);  // the frame's first draw rebases: whatever went wrong lasts a frame at most
+  KeepImageStream();    // port 1635
 }
 
 // pgr4-nx (2026-12-11, A/B 606): beside each g_last_binding_gen raise (d3d/hooks/shader.cpp), the draw line's own.
@@ -4816,7 +6002,7 @@ void ForgetSnapshotDeltas(const void *device) {
   if (g_delta.device.load(std::memory_order_relaxed) != device)
     return;
   std::lock_guard lock(g_delta.mutex);
-  g_delta.device.store(nullptr, std::memory_order_relaxed);
+  ForgetChainDevice();
   g_layout_guard.Restart(device);  // port 391: the masks went to a command buffer, which the guard does not see
   g_delta.skip_guard.store(0, std::memory_order_relaxed);  // renut-ultimate (A/B 712): looked at again
 }
@@ -4825,10 +6011,36 @@ std::string SnapshotDeltaReport() {
   if (!DeltasOn())
     return {};
   uint64_t deltas, rebases, bytes, chunks, groups, whole, narrowed, narrowed_bytes, narrowed_prefix, cross;
+  uint64_t usual_kept, general, usual_missing, setters_kept;
+  u32 setters_missing;
+  uint64_t direct_draws, direct_later;
+  uint64_t held_settled;  // port 1815
+  bool held_marks;
+  DrawStream::Counts streamed;
+  ImageStream::Counts imaged{};
+  uint64_t stream_draws, stream_images = 0, stream_image_bytes = 0;
+  u32 reads_made = 0, images_asked = 0;
+  u32 begun_draws, begun_joined;
+  uint64_t begun_bytes;
   {
     std::lock_guard lock(g_delta.mutex);
     whole = g_delta.whole;
     g_delta.whole = 0;
+    streamed = g_draw_stream.TakeCounts();  // port 1630
+    TakeStreamSizes(g_delta, stream_draws);  // port 1633
+    // port 1631 (while one is in the making: with the next report); port 1635: these images are counted here alone
+    if (WaitingImage &w = g_waiting_image; w.device.load(std::memory_order_acquire) == 0) {
+      imaged = g_image_stream.TakeCounts();
+      reads_made = std::exchange(g_images_told.reads_made, 0);
+      images_asked = std::exchange(g_images_told.asked, 0);
+      stream_images = w.number - std::exchange(g_images_told.number, w.number);
+      stream_image_bytes = u32(w.bytes - std::exchange(g_images_told.bytes, w.bytes));
+      whole += stream_images;
+      g_delta.narrowed += stream_images;
+      g_delta.narrowed_bytes += stream_images * kImageAlways + uint64_t(std::exchange(w.constants, 0)) * kDeltaUnitBytes;
+      g_delta.narrowed_prefix_bytes +=
+          stream_images * (d3d::kDeviceSnapshotSize - size_t(512) * 16) + uint64_t(std::exchange(w.registers, 0)) * 16;
+    }
     cross = g_delta.cross;  // blur-nx (2026-11-13, #51)
     g_delta.cross = 0;
     narrowed = g_delta.narrowed;  // blur-nx (2026-11-13, #13)
@@ -4841,6 +6053,19 @@ std::string SnapshotDeltaReport() {
     chunks = g_delta.chunks;
     groups = g_delta.groups;
     g_delta.deltas = g_delta.rebases = g_delta.bytes = g_delta.chunks = g_delta.groups = 0;
+    usual_kept = std::exchange(g_delta.usual_kept, 0);  // port 1568
+    general = std::exchange(g_delta.general, 0);
+    usual_missing = std::exchange(g_delta.usual_missing, 0);
+    setters_kept = std::exchange(g_delta.setters_kept, 0);  // port 1569
+    setters_missing = std::exchange(g_delta.setters_missing, 0);
+    direct_draws = (g_delta.direct && !g_delta.holds ? std::exchange(stream_draws, 0) : 0) + std::exchange(g_direct_draws_before, 0);  // port 1800
+    held_settled = std::exchange(g_held_settled, 0);  // port 1815
+    held_marks = g_delta.holds;
+    stream_draws += std::exchange(g_stream_draws_before, 0);  // port 1823
+    direct_later = std::exchange(g_delta.direct_later, 0);
+    begun_draws = std::exchange(g_begun_told.draws, 0u);  // tabletennis-nx (2026-12-29)
+    begun_joined = std::exchange(g_begun_told.joined, 0u);
+    begun_bytes = std::exchange(g_begun_told.bytes, uint64_t(0));
   }
   // ssasr-nx (2026-11-27, the thread batch T22): the staged deltas' sizes, counted by the submit worker.
   bytes += g_staged_bytes.exchange(0, std::memory_order_relaxed);
@@ -4863,8 +6088,67 @@ std::string SnapshotDeltaReport() {
       narrowed ? double(narrowed_prefix) / double(narrowed) : 0.0,
       g_narrow_checked.exchange(0, std::memory_order_relaxed),  // blur-nx (2026-11-13, #13's fix)
       g_narrow_differ.load(std::memory_order_relaxed),
-      g_deferred_vertex_draws.exchange(0, std::memory_order_relaxed),
-      double(g_deferred_vertex_bytes.exchange(0, std::memory_order_relaxed)) / 1024.0);
+      g_deferred_vertex_draws.exchange(0, std::memory_order_relaxed) + stream_images,
+      double(g_deferred_vertex_bytes.exchange(0, std::memory_order_relaxed) + stream_image_bytes) / 1024.0);
+  // Port 1568: whether the draws go the short way ports 1412, 1416 and 1419 made, and if not, what is missing.
+  line += fmt::format("; the usual draws' short way kept by {} of the {} whole copies, {} deltas went the general one", usual_kept, rebases,
+                      general);
+  const char *between = ", missing: ";
+  for (size_t i = 0; i < std::size(kUsualNames); ++i) {
+    if ((usual_missing >> i) & 1) {
+      line += between;
+      line += kUsualNames[i];
+      between = ", ";
+    }
+  }
+  // Port 1630: of the usual draws, those that went by the stream, and those that found it full.
+  // Port 1633: and how often it began again at its start, after how many KB at most.
+  line += fmt::format("; {} draws by the draw stream ({} KB, renut_draw_stream; {} laps of at most {} KB), {} found it full", stream_draws,
+                      g_draw_stream.size() >> 10, streamed.laps, streamed.longest >> 10, streamed.full);
+  line += fmt::format("; {} Begin*Vertices draws by the image ring ({} KB, renut_image_stream; {} laps of at most {} KB), {} found it full, "
+                      "{} looks at a shader's registers",
+                      stream_images, g_image_stream.size() >> 10, imaged.laps, imaged.longest >> 10, imaged.full, reads_made);  // port 1631
+  if (images_asked)
+    line += fmt::format(", {} of them by the general way", images_asked);  // port 1842: not from BeginVertices' words (port 1636)
+  // (port 1842: said as well when none joins while they may: port 1638's fault stood in no line)
+  if (const uint64_t joined = g_immediate_joined.exchange(0, std::memory_order_relaxed); joined || (stream_images && LoadWord(g_delta.joins))) {
+    line += fmt::format(", {} more joined the one before (renut_merge_immediate_draws; {} by the marks, {} looked at whole{}", joined,  // port 1760
+                        g_joined_by_marks.exchange(0, std::memory_order_relaxed), g_joins_checked.exchange(0, std::memory_order_relaxed),
+                        g_join_marks_failed.load(std::memory_order_relaxed) ? ": A DIFFERENCE, not by the marks any more" : "");
+    if (const uint64_t early = g_joined_early.exchange(0, std::memory_order_relaxed))  // port 1891
+      line += fmt::format("; {} before a frame's first plain draw", early);
+    static constexpr const char *kWhy[kJoinRefusals] = {"no marks kept", "the device's own declaration", "a callback waits", "other draws wait",
+                                                        "the waiting one without marks"};
+    const char *why_between = "; not told by them: ";
+    for (u32 i = 0; i < kJoinRefusals; ++i) {
+      if (const u32 n = g_joins_refused[i].exchange(0, std::memory_order_relaxed)) {
+        line += fmt::format("{}{} {}", std::exchange(why_between, ", "), n, kWhy[i]);
+      }
+    }
+    line += ')';
+  }
+  if (const uint64_t checked = g_stream_checked.exchange(0, std::memory_order_relaxed))
+    line += fmt::format(" (verify: {} looks, {} differ)", checked, g_stream_differ.load(std::memory_order_relaxed));
+  if (begun_draws)  // tabletennis-nx (2026-12-29)
+    line += fmt::format("; {} Begin*Vertices draws held by their marks (tt_begin_held; {} KB of vertices), {} more joined the one before", begun_draws,
+                        begun_bytes >> 10, begun_joined);
+  if (ask_ahead::Asks &a = ask_ahead::g_asks; a.meshes | a.textures | a.next_meshes) {  // ports 1831 and 1804 (held draws are not in 'direct_draws')
+    line += fmt::format("; asked for ahead: {} mesh objects, {} shaders, {} declarations, {} textures, {} index buffers", std::exchange(a.meshes, 0u),
+                        std::exchange(a.shaders, 0u), std::exchange(a.declarations, 0u), std::exchange(a.textures, 0u), std::exchange(a.indices, 0u));
+    line += fmt::format(", {} textures' records, {} mesh objects by the one before ({} came behind the same one as the last time)",
+                        std::exchange(a.records, 0u), std::exchange(a.next_meshes, 0u), std::exchange(a.next_right, 0u));
+  }
+  if (direct_draws || direct_later)  // port 1800
+    line += fmt::format("; {} draws straight from the device (renut_direct), {} of them behind another list's", direct_draws, direct_later);
+  if (held_marks || held_settled)  // port 1815
+    line += fmt::format("; held draws by their marks alone (renut_direct_held_marks), run early {} times for a draw that is compared", held_settled);
+  if (const uint64_t checked = g_direct_checked.exchange(0, std::memory_order_relaxed))
+    line += fmt::format(" (renut_direct_verify: {} looks, {} differ in all)", checked, g_direct_differ.load(std::memory_order_relaxed));
+  // Port 1569: and the setters (ports 1401 to 1405, 1409).
+  line += fmt::format("; the setters' short way kept by {}", setters_kept);
+  line += fmt::format("; the switches read whole at {} frames' ends (renut_switches_kept)", g_switches_read.exchange(0, std::memory_order_relaxed));  // port 1842
+  if (setters_missing)
+    line += ", missing: " + native::PlainDeviceNames(setters_missing);
   if (DeferredChainOn())  // blur-nx (2026-11-13, #51)
     line += fmt::format("; Begin*Vertices deltas in the chain (banjo_renut_deferred_chain), {} draws of another device "
                         "made whole while one waited", cross);
@@ -4873,7 +6157,7 @@ std::string SnapshotDeltaReport() {
   if (MaterialKeyOn() || MaterialClassesOn())
     line += MaterialCensusReport();  // pgr4-nx (2026-12-07, renut_material_census: off)
   // pgr4-nx (2026-12-07, renut_chain_word_fields, A/B 485): the deltas whose fields the words narrowed.
-  if (const uint64_t wd = g_word_fields_deltas.exchange(0, std::memory_order_relaxed))
+  if (const uint64_t wd = g_word_fields_deltas.exchange(0, std::memory_order_relaxed) + (direct_draws - direct_later))
     line += fmt::format("; fields by changed words (renut_chain_word_fields) {} deltas, {} with fewer fields than their "
                         "chunks", wd, g_word_fields_narrowed.exchange(0, std::memory_order_relaxed));
   // pgr4-nx (2026-12-07, renut_immediate_packet_keys): the kept packet keys checked against a full recompute.
@@ -4984,9 +6268,932 @@ REXCVAR_DEFINE_INT32(renut_ring_backlog_cap, 0, "Renut",
 // yet), not a static with a guard: the guard's acquire load at every draw was 0.11 % of the main game thread. Several
 // game threads may draw: each reads the same value.
 uint64_t g_backlog_cap = ~uint64_t(0);
-[[gnu::hot]] void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+// Port 1091 (Enslaved-NX, 2026-12-26; reworked): the console's D3D hands its ring to the GPU whenever a segment is full;
+// here the ring only rewinds, and a game that kicks once a frame leaves the GPU idle until then: Enslaved's occlusion
+// queries, and the counts they wait for, came a frame late. A kick of the renderer's own after so many draws since the last
+// kick of any kind (the peer counted from its own kicks only), as KickDevice's: the vertices and textures of the draws
+// so far are read then. Off by default: when the frame's work is submitted is timing, and each list costs the render thread
+// its end and submit. Several game threads may draw: a lost count only moves a kick.
+REXCVAR_DEFINE_INT32(renut_kick_draws, 0, "Renut",
+                     "With banjo_deko3d_kick_submit and banjo_deko3d_eager_kicks: the renderer kicks by itself after "
+                     "this many draws since the last kick (100 or more; at most 6 lists a frame), so that the GPU works "
+                     "beside the game (Enslaved-NX: 300, with renut_occlusion_wait_us). 0: only the game's own kicks. Off "
+                     "by default: timing, per game")
+    .range(0, 10000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+std::atomic<u32> g_draws_since_kick{0};
+void NoteKickQueued() { g_draws_since_kick.store(0, std::memory_order_relaxed); }
+[[gnu::cold, gnu::noinline]] void KickAfterDraws(u32 device_va) {
+  if (g_host_round.kick_draws == ~0u)
+    g_host_round.kick_draws = u32(std::max<int32_t>(0, REXCVAR_GET(renut_kick_draws)));
+  const u32 every = g_host_round.kick_draws;
+  if (!every || g_draws_since_kick.fetch_add(1, std::memory_order_relaxed) + 1 < every ||
+      IsRecordingCommandBuffer(device_va))
+    return;
+  banjo::renut_gpu::checks::QueueKickFlush();  // (NoteKickQueued starts the count again)
+}
+// H9's kept answers (DrawHot): the bind of vertex shader 'vs' at this draw. Under the chain's lock, as is the cache.
+// Port 1412 (host code round, 2026-12-27): one function for both ways of QueueDraw; the usual one has its first look
+// inline (the last answer found, of the same bindings).
+// Port 1636 (host code round 2, 2026-12-27): the look-up comes behind the count's own load (an acquire: NoteDrawBindingsChanged's release), not
+// behind a fence for loads, which waited for every load of the draw before it, the lines from memory among them, before the
+// look-up's own line was asked for (console, the hub: 16 of this function's 28 samples stood behind it).
+[[gnu::noinline]] u32 BindingKept(u32 vs) {
+  DrawHot &h = g_draw_hot;
+  const u32 gen = h.binding_gen.load(std::memory_order_acquire);
+  if (gen != h.cached_gen) [[unlikely]] {  // renut-ultimate (A/B 700): every kept answer is of the old bindings
+    for (u32 k = 0; k < 4; ++k)
+      h.cached_vs[k] = h.cached_id[k] = 0;
+    h.cached_gen = gen;
+    h.bind_next = 0;
+  }
+  u32 k = 0;
+  if (h.bind4) {
+    // (the last one found first: a draw's vertex shader is mostly its last draw's)
+    k = (h.bind_next >> 2) & 3u;
+    if (h.cached_vs[k] != vs) {
+      k = 0;
+      while (k < 4 && h.cached_vs[k] != vs)
+        ++k;
+    }
+    if (k < 4) {
+      h.bind_next = uint8_t((h.bind_next & 3u) | (k << 2));
+    } else {
+      k = h.bind_next & 3u;
+      h.bind_next = uint8_t(((k + 1) & 3u) | (k << 2));
+      h.cached_id[k] = LastBindingOfProbes(vs, g_host_round.probes_relaxed, g_host_round.binding_known, true);  // (705, 724)
+      h.cached_vs[k] = vs;
+    }
+  } else if (vs != h.cached_vs[0]) {
+    h.cached_id[0] = LastBindingOfProbes(vs, g_host_round.probes_relaxed, g_host_round.binding_known, true);  // (705, 724)
+    h.cached_vs[0] = vs;
+  }
+  return h.cached_id[k];
+}
+
+// 'n' bytes from a scratch buffer into a capture's (port 1418: one function for the vertices and indices of both kinds of draw).
+// 'ahead' (A/B 707, 753; a hint): its lines asked for writing first.
+[[gnu::noinline]] void CopyIntoCapture(std::vector<u8> &to, const u8 *from, u32 n, GrowSite site, u32 step, bool ahead) {
+  NoteGrow(site, to.capacity(), n);  // ssasr-nx (the malloc census)
+  GrowWithRoom(to, n, step);
+  if (ahead)
+    PrefetchLinesForWrite(to.data(), n);
+  to.assign(from, from + n);
+}
+
+// A Draw*UP draw's vertices and indices into its capture (port 1412: one function for both ways of QueueDraw).
+[[gnu::noinline]] void CopyUpData(DrawCapture *capture, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+  if (call.up_vertices)
+    CopyIntoCapture(capture->vertices, static_cast<const u8 *>(call.up_vertices), up_vertex_bytes, kGrowUpVertices, 1024,
+                    g_host_round.copy_ahead);
+  if (call.up_indices)
+    CopyIntoCapture(capture->indices, static_cast<const u8 *>(call.up_indices), up_index_bytes, kGrowUpIndices, 1024,
+                    g_host_round.copy_ahead);
+  CapturePool::Measure(*capture);  // (its buffers may have grown)
+}
+
+// Port 1412: a usual Draw*UP draw's capture with its vertices in it. The copy is made before the delta here, after it in
+// QueueDrawOther: neither reads what the other writes.
+[[gnu::noinline]] DrawCapture *TakeWithUpData(const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+  DrawCapture *const capture = call.up_vertices && up_vertex_bytes + up_index_bytes >= 2048
+                                   ? g_capture_pool.TakeBig(CapturePool::BigNeed::kVertices, true)
+                                   : g_capture_pool.Take(true);
+  CopyUpData(capture, call, up_vertex_bytes, up_index_bytes);
+  return capture;
+}
+
+// Port 1412: the layout guard's look at a usual draw (until it retires). True: the usual way still holds.
+[[gnu::noinline]] bool UsualGuardLook(DeltaChain &c, u32 device_va, const u8 *bytes) {
+  if (g_layout_guard.period != 0)
+    LayoutGuardLook(reinterpret_cast<const d3d::Device *>(bytes));
+  else
+    c.guard_look = false;
+  return c.usual_va.load(std::memory_order_relaxed) == device_va;
+}
+
+// The bind of the device's vertex shader at a usual draw: the last answer found, while no bind changed since, else BindingKept.
+[[gnu::always_inline]] inline u32 UsualBinding(const u8 *bytes) {
+  u32 vs_word;
+  std::memcpy(&vs_word, bytes + d3d::kDeviceOffsetVertexShader, 4);
+  const u32 vs = __builtin_bswap32(vs_word);
+  const DrawHot &h = g_draw_hot;
+  const u32 last = (h.bind_next >> 2) & 3u;
+  if (h.cached_vs[last] == vs && LoadWord(h.binding_gen) == h.cached_gen) [[likely]]
+    return h.cached_id[last];
+  return BindingKept(vs);
+}
+
+// Port 1630 (host code round 2, 2026-12-27): a usual draw into the stream: its record's place, or null: a draw that needs a
+// capture (a surface header of the guest's stack bound as a target: StackHeaderSet; a tile's draw held for its twin; no room, or
+// the stream is off). Nothing of the draw is taken yet, so the capture's way starts from its beginning.
+// Port 1633: out of line when the stream has to look for more room: its older bytes are given out again then, the noted chunks' among
+// them.
+[[gnu::noinline]] u8 *MoreStream() {
+  SettleShadow(~uint64_t(0));
+  return g_draw_stream.More();
+}
+[[gnu::always_inline]] inline StreamDraw *StreamPlaceFor(const u8 *bytes) {
+  u8 *at = g_draw_stream.Here();
+  if (!at) [[unlikely]]
+    at = MoreStream();
+  if (!at || StackSurfaceBound(bytes) || LoadWord(g_twin_holding)) [[unlikely]]
+    return nullptr;
+  g_draw_stream.ReadyWindow();  // port 1639
+  return reinterpret_cast<StreamDraw *>(at);
+}
+[[gnu::cold, gnu::noinline]] void HashStreamDraw(StreamDraw *draw, u32 bytes) {  // (renut_draw_stream_verify)
+  draw->end |= kHashed;
+  g_stream_hashed[draw->number % g_stream_hashed.size()] = {StreamHash(*draw, bytes), bytes};
+}
+// Port 1632: 'n' bytes of a draw's own behind 'size' bytes of its record's body, on a line's start. Their place (null: none), 'size' behind them.
+[[gnu::always_inline]] inline const u8 *StreamOwnData(StreamDraw *draw, u32 &size, const u8 *from, u32 n) {
+  if (!from || !n)
+    return nullptr;  // (as a capture's empty vector: RunAnyCapture)
+  u8 *const body = reinterpret_cast<u8 *>(draw + 1);
+  const u32 at = ((u32(sizeof(StreamDraw)) + size + 63u) & ~63u) - u32(sizeof(StreamDraw));
+  if (g_delta.stream_verify) [[unlikely]]
+    std::memset(body + size, 0, at - size);  // (the bytes between: for the hash)
+  std::memcpy(body + at, from, n);
+  size = at + n;
+  return body + at;
+}
+// QueueUsualDraw's steps for a record with its call in it: the delta, the bind, the push. Under the chain's lock.
+// Port 1632: the call's vertices and indices are the game's (their bytes given; null: none): into the record.
+// Port 1633: 'kPlain': QueuePlainDraw's: a call without any, and PlainLooks has nothing.
+template <bool kPlain>
+[[gnu::always_inline]] inline void PutStreamDraw(StreamDraw *draw, u32 vertex_bytes, u32 index_bytes) {
+  u8 *const bytes = native::g_setter_hot.dev_bytes;
+  u32 size = MarkedDelta<true>(0, reinterpret_cast<d3d::Device *>(bytes), bytes, StreamPlace<kPlain>{reinterpret_cast<u8 *>(draw + 1)});
+  const u32 delta = size;  // (all the ring's look-ahead is told of: 255 lines would name a narrowed image there)
+  if constexpr (!kPlain) {
+    draw->call.up_vertices = StreamOwnData(draw, size, draw->call.up_vertices, vertex_bytes);
+    draw->call.up_indices = StreamOwnData(draw, size, draw->call.up_indices, index_bytes);
+  }
+  draw->binding = UsualBinding(bytes);
+  draw->number = g_delta.stream_draws;
+  size += u32(sizeof(StreamDraw));
+  const uint64_t end = draw->end = g_draw_stream.EndOf(size);
+  if (!kPlain && g_delta.stream_verify) [[unlikely]]
+    HashStreamDraw(draw, size);
+  g_draw_stream.Commit(end);
+  void *const item = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(draw) | kStreamTag);
+  // (the ring asks for two lines from the first address and six from the second: the record's first eight)
+  render_thread::QueuePrefetchedPlain(item, reinterpret_cast<const u8 *>(draw) + 128, &RunCaptureItem, item, delta);
+  // Port 1636 (host code round 2, 2026-12-27): the next record's lines are made ready behind the push, not in front of it: the exchange that
+  // counts the draw into its run is through only when the stores before it are, and these eight are none of the draw's. (Port 1639: now where
+  // the draw begins, StreamPlaceFor; this is A/B 1137's off half.)
+  g_draw_stream.Ready(end);
+}
+[[gnu::noinline]] void QueueStreamDraw(StreamDraw *draw, u32 vertex_bytes, u32 index_bytes) {
+  PutStreamDraw<false>(draw, vertex_bytes, index_bytes);
+}
+
+// Port 1412: a draw of the chain's device with every switch at its usual value (KeepUsualWay): QueueDrawOther's and
+// CaptureDelta's steps for those values, in their order. Under the chain's lock, the way looked at under it.
+// Port 1419: from the capture with its call in it on ('kind': DeltaAlone, or Delta with vertices or indices of its own): one
+// function for the draws by their words (QueuePlainDraw) and the others (QueueDraw).
+[[gnu::noinline, gnu::hot]] void QueueUsualDraw(DrawCapture *capture, SnapshotKind kind) {
+  u8 *const bytes = native::g_setter_hot.dev_bytes;
+  if (!StackHeadersFast(bytes, capture)) [[unlikely]]
+    kind = SnapshotKind::Delta;
+  capture->snapshot = kind;
+  if (g_delta.stale)  // port 1633
+    SettleShadow(~uint64_t(0));
+  capture->delta_bytes = MarkedDelta<true>(0, reinterpret_cast<d3d::Device *>(bytes), bytes,  // (its address: the setter line's)
+                                           CapturePlace{capture});
+  capture->binding = UsualBinding(bytes);
+  // TakeTwinCapture's own first look (nothing held, and only a tessellated draw can be): the call only past it.
+  if ((capture->call.tessellation || LoadWord(g_twin_holding)) &&
+      TakeTwinCapture(native::g_setter_hot.dev_va, capture->call, capture)) [[unlikely]]
+    return;
+  // The capture's size and kind (CapturePool::Measure) follow from its buffers' capacities alone, and whatever grew one
+  // of them has measured it since: GrowDeltaOut and CopyUpData above, QueueCapture and QueueWholeOrDelta, or its way
+  // back to the pool (Give). So they are not worked out again (seven loads from two lines more).
+  capture->measured = true;
+  render_thread::QueuePrefetchedPlain(capture, capture->state.data(), &RunCaptureItem, capture, capture->delta_bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Port 1800 (mf2_nx's pull request 3, its DirectDelta; renut_direct): a usual draw with no render thread. What MarkedDelta writes into a
+// record and TakeDelta takes out of it again is one pass here: the chunks and constant groups that the game's calls marked, from the
+// game's device into the renderer's copy of it (g_delta_device), each read once and compared as it is put there. The same chunks,
+// groups and fields are given to the draw as by the two. The shadow is left behind ('stale'); whoever compares with it fetches those first.
+// ---------------------------------------------------------------------------
+// Port 1815: in two halves: what a draw's marks name (TakeNamed), and those chunks and groups put into the copy (PutNamed), from the device or from
+// the record of a draw that was held.
+struct Named {
+  uint64_t named, touched;  // touch bits: all to look at, and those of them that count as changed without a look
+  uint64_t vs, ps;          // the constant groups to look at
+};
+static_assert(sizeof(Named) == sizeof(DeltaHeader));  // (a held draw's record has it in the delta's header's place)
+[[gnu::always_inline]] inline Named TakeNamed(DeltaChain &c, u8 *bytes) {
+  auto *const device = reinterpret_cast<d3d::Device *>(bytes);
+  const native::SetterHot &sh = native::g_setter_hot;
+  // (MarkedDelta<true>'s masks, taken and cleared as there)
+  uint64_t touched = native::TakeMarks(native::g_touch[sh.dev_slot]) & kReadTouchBits;
+  const uint64_t tagged =
+      native::TagChunks(d3d::PendingMask(device, 2), d3d::PendingMask(device, 3), d3d::PendingMask(device, 4), true) & kReadTouchBits;
+  u32 word;  // (at every draw, whatever is marked: the game's SetFVF writes it with no mark, port 601)
+  std::memcpy(&word, bytes + d3d::kDeviceOffsetVertexDeclaration, 4);
+  if (word == c.own_word) [[unlikely]]
+    OwnDeclarationMet(bytes);
+  const uint64_t vs = c.vs | d3d::PendingVertexGroups(device);
+  const uint64_t ps = c.ps | d3d::PendingPixelGroups(device);
+  c.vs = c.ps = 0;
+  native::ClearDeviceMasks(device);
+  const uint64_t always = c.always;
+  if (++c.stream_draws == c.check_at) [[unlikely]]
+    touched |= CheckUnmarkedStream(tagged | touched, always, bytes);
+  return {tagged | touched | always, touched, vs, ps};
+}
+// Where PutNamed finds them: in the device, or one behind the other in a record (HeldDelta's order, which is PutNamed's).
+struct FromDevice {
+  const u8 *bytes;
+  [[gnu::always_inline]] inline const u8 *Chunk(u32 at, u32) { return bytes + at; }
+  [[gnu::always_inline]] inline uint64_t Groups(uint64_t mask, u32 base) {
+    return mask ? delta_write::PutChangedGroups(mask, bytes + base, g_delta_device + base) : 0;
+  }
+};
+struct FromRecord {
+  const u8 *at;
+  [[gnu::always_inline]] inline const u8 *Chunk(u32, u32 size) { return std::exchange(at, at + size); }
+  [[gnu::always_inline]] inline uint64_t Groups(uint64_t mask, u32 base) {
+    return delta_write::PutChangedGroupsFrom(mask, [this](u32) { return std::exchange(at, at + kDeltaUnitBytes); }, g_delta_device + base);
+  }
+};
+struct Changed {
+  uint64_t chunks, vs, ps;
+};
+template <bool kNext, typename From>
+[[gnu::always_inline]] inline Changed PutNamed(const Named &n, uint64_t seq, From from) {
+  // (TakeDelta's part. Port 1811: g_chain_resume is not told of the draw: it is asked only for the number behind its own last one, which
+  // this draw has taken.)
+  // The copy's lines of the groups asked for in front of the chunks (as port 1841 does with the shadow's): the first draw of a row finds them cold.
+  delta_write::AskGroups(n.vs, g_delta_device + kDeltaVertexF);
+  delta_write::AskGroups(n.ps, g_delta_device + kDeltaPixelF);
+  uint64_t changed = n.touched;
+  u32 fields = 0;
+  for (uint64_t bits = n.named & ~kShortTouchBit; bits; bits &= bits - 1) {
+    const u32 b = u32(std::countr_zero(bits));
+    const u32 at = TouchBitOffset(b), chunk = kTouchFirstChunk + b;
+    const u8 *const now = from.Chunk(at, kDeltaUnitBytes);
+#if defined(__aarch64__)
+    const u32 diff = ChunkWordsDiffer16Copy(g_delta_device + at, now);
+#else
+    const u32 diff = ChunkWordsDiffer(16, g_delta_device + at, now);
+    std::memcpy(g_delta_device + at, now, kDeltaUnitBytes);
+#endif
+    changed |= uint64_t(diff != 0) << b;
+    if constexpr (kNext) {
+      const u32 e = kChunkFieldOneTable.e[chunk];
+      if (e & kChunkFieldMulti)
+        fields |= ChunkMixedFields(chunk, e, diff);
+      else
+        fields |= u32((diff & e) != 0) << (e >> 16);
+    }
+  }
+  if constexpr (kShortTouchBit != 0) {
+    if (n.named & kShortTouchBit) {
+      const u8 *const now = from.Chunk(kShortTouchAt, kShortTouchBytes);
+      u32 diff;
+#if defined(__aarch64__)
+      if constexpr (kShortTouchBytes == 32)
+        diff = ChunkWordsDiffer8Copy(g_delta_device + kShortTouchAt, now);
+      else
+#endif
+      {
+        diff = ChunkWordsDiffer(kShortTouchBytes / 4, g_delta_device + kShortTouchAt, now);
+        std::memcpy(g_delta_device + kShortTouchAt, now, kShortTouchBytes);
+      }
+      changed |= uint64_t(diff != 0) << std::countr_zero(kShortTouchBit);
+      if constexpr (kNext)
+        fields |= ChunkMaskFieldsParts(kTouchFirstChunk + u32(std::countr_zero(kShortTouchBit)), diff);
+    }
+  }
+  uint64_t new_vs = from.Groups(n.vs, kDeltaVertexF);
+  uint64_t new_ps = from.Groups(n.ps, kDeltaPixelF);
+#if defined(__aarch64__)
+  asm("" : "+r"(new_vs), "+r"(new_ps));  // (two words, not a vector put together from them)
+#endif
+  g_chain_vs_dirty |= new_vs;
+  g_chain_ps_dirty |= new_ps;
+  const delta_write::ChunkBits chunk_bits = delta_write::ChunkBitsOf(changed, kTouchFirstChunk);
+  g_chain_hint.seq = g_chain_seq = seq;
+  g_chain_hint.changed[0] = kNext ? chunk_bits.word[0] : ~uint64_t(0);
+  g_chain_hint.changed[1] = kNext ? chunk_bits.word[1] : ~uint64_t(0);
+  g_chain_hint.fields = kNext ? fields : u32(kFieldsAll);
+  return {changed, new_vs, new_ps};
+}
+static_assert(kShortTouchBit == 0 || kReadTouchBits < kShortTouchBit * 2, "the short chunk is the last one of a record");
+constexpr uint64_t kStaleAny = kReadTouchBits & (0 - kReadTouchBits);  // (in 'stale' with every draw: never 0 with a group stale)
+template <bool kNext>
+[[gnu::always_inline]] inline void DirectDelta(DeltaChain &c, u8 *bytes, uint64_t seq) {
+  const Changed changed = PutNamed<kNext>(TakeNamed(c, bytes), seq, FromDevice{bytes});
+  c.stale |= changed.chunks | kStaleAny;
+  c.StaleGroups() |= changed.vs | changed.ps;
+}
+[[gnu::noinline]] void DirectLaterDelta(DeltaChain &c, u8 *bytes, uint64_t seq) {  // (a whole copy or a replay was drawn since)
+  ++c.direct_later;
+  DirectDelta<false>(c, bytes, seq);
+}
+[[gnu::cold, gnu::noinline]] void DirectVerify(const u8 *before, const u8 *bytes) {
+  g_direct_checked.fetch_add(1, std::memory_order_relaxed);
+  const bool same = std::memcmp(g_delta_device + kDeltaUnreadEnd, bytes + kDeltaUnreadEnd, kDeltaPrivateUnreadBegin - kDeltaUnreadEnd) == 0 &&
+                    std::memcmp(g_delta_device + kDeltaPrivateUnreadEnd, bytes + kDeltaPrivateUnreadEnd,
+                                d3d::kDeviceSnapshotSize - kDeltaPrivateUnreadEnd) == 0;
+  uint64_t chunks[2];
+  u32 fields;
+  WholeAgainstChain(bytes, before, chunks, fields);
+  const bool named = !(chunks[0] & ~g_chain_hint.changed[0]) && !(chunks[1] & ~g_chain_hint.changed[1]) && !(fields & ~g_chain_hint.fields);
+  if (same && named)
+    return;
+  if (g_direct_differ.fetch_add(1, std::memory_order_relaxed) >= 16)
+    return;
+  u32 at = 0;
+  while (!same && at < d3d::kDeviceSnapshotSize && (g_delta_device[at] == bytes[at] || !DeltaByteRead(at)))
+    ++at;
+  RGPU_WARN("[renut] renut_direct_verify: DIFFERENCE: the copy at +{:X} ({}), chunks {:016X}{:016X} named {:016X}{:016X}, fields {:05X} named {:05X}",
+            at, same ? "the same" : "not the device's", chunks[1], chunks[0], g_chain_hint.changed[1], g_chain_hint.changed[0], fields,
+            g_chain_hint.fields);
+}
+// The draw, under the chain's lock, its way looked at under it. False: another thread has the renderer, a surface header on the guest's
+// stack is bound, or a tile's draw is held for its twin: nothing is taken, the draw goes with a capture.
+// 'call.up_vertices' and 'up_indices' are the game's own: they are read before this returns.
+[[gnu::always_inline]] inline bool DirectDrawBegins(const u8 *bytes) {
+  if (StackSurfaceBound(bytes)) [[unlikely]]
+    return false;
+  if (const bool usual = render_thread::UsualDirect(render_thread::g_push_look); !usual) [[unlikely]]
+    if (LoadWord(g_twin_holding) || !render_thread::BeforeDirect())
+      return false;
+  return render_thread::BeginDirect();
+}
+// Port 1811: 'kPlain': PlainLooks has nothing (no verify).
+template <bool kPlain>
+[[gnu::always_inline]] inline bool DirectDrawHere(DeltaChain &c, const DrawCall &call) {
+  u8 *const bytes = native::g_setter_hot.dev_bytes;
+  if (!DirectDrawBegins(bytes)) [[unlikely]]
+    return false;
+  const bool verify = !kPlain && c.direct_verify;
+  const u32 switches = HandOverSwitches();
+  if (!(switches & kHandOverUsual)) [[unlikely]] {  // (the render side's switches: the general way knows them all)
+    render_thread::EndDirect();
+    return false;
+  }
+  if (native::g_setter_hot.round4 & native::kRound4AskRecords) [[likely]]  // port 1831
+    AskMeshObject(bytes, call);
+  static u8 before[d3d::kDeviceSnapshotSize];
+  if (verify) [[unlikely]]
+    std::memcpy(before, g_delta_device, sizeof(before));
+  const uint64_t seq = NextChainSeq();
+  if (seq == g_chain_seq + 1) [[likely]]
+    DirectDelta<true>(c, bytes, seq);
+  else
+    DirectLaterDelta(c, bytes, seq);
+  if (verify) [[unlikely]]
+    DirectVerify(before, bytes);
+  if ((switches & kHandOverAskIndex) && call.indexed)
+    AskIndexHeader(g_delta_device, g_chain_hint.fields);
+  CountImmediateDraw();
+  if (const u32 binding = UsualBinding(bytes))
+    ApplyBindingLocked(binding);
+  DrawStateLocked(g_delta_device, call, &g_render_chain.constants);
+  ClearChainHint();
+  render_thread::EndDirect();
+  return true;
+}
+[[gnu::noinline, gnu::hot]] bool DirectDraw(DeltaChain &c, const DrawCall &call) { return DirectDrawHere<false>(c, call); }
+// Port 1812 (2026-12-27): a frame's first draw (the chain's rebase, CaptureDelta's and RebaseForDraw's) with no render thread and without
+// a capture: the whole device is copied once, from the game's into the renderer's copy, not into a capture, the shadow and from the capture into
+// that copy (12.9 KB each). The shadow is stale as a whole: a draw that must wait for another thread fetches it, the sparse check reads the copy
+// itself. The same steps in the same order, under the chain's lock. False: nothing is taken, the draw goes with a capture.
+[[gnu::noinline]] bool DirectRebase(DeltaChain &c, u32 device_va, const DrawCall &call) {
+  auto *const device = GuestPtr<d3d::Device>(device_va);
+  if (!device || c.device.load(std::memory_order_relaxed) == device || !c.guard_ready || call.tessellation || !g_draw_hot.stack_fast ||
+      StagingOn() || DeltasVerifyOn() || !(HandOverSwitches() & kHandOverUsual))
+    return false;
+  const u8 *const bytes = reinterpret_cast<const u8 *>(device);
+  u32 vs_word;
+  std::memcpy(&vs_word, bytes + d3d::kDeviceOffsetVertexShader, 4);
+  const u32 binding = LastBindingOf(__builtin_bswap32(vs_word));  // (before State().mutex, as ever)
+  if (!DirectDrawBegins(bytes))
+    return false;
+  if (!c.skip_unmarked.load(std::memory_order_relaxed))
+    MarkUnmarkedGroups(device);
+  if (!c.skip_guard.load(std::memory_order_relaxed) && g_layout_guard.period != 0)
+    LayoutGuardLook(device);
+  SasrtNoteKickStreams(bytes);
+  RebaseChain(device_va, device, bytes, nullptr, false);
+  RebaseForDraw(bytes);
+  DrawChainOther(call, binding);
+  render_thread::EndDirect();
+  return true;
+}
+// ---------------------------------------------------------------------------
+// Port 1815 (2026-12-27, renut_direct_held_marks): a usual draw that is held (port 1823), without the drawing side's own copy of the device. Its
+// record was the one a render thread gets: the constant groups compared with the shadow, a line each that nothing else reads there, and for each
+// chunk a word that says where its last bytes lie, two or three lines more, all of them out of the first cache by the next draw. But this very
+// thread will soon have the renderer's copy in its cache and compare the chunks with it: so there the groups are compared too, as for a draw that
+// is made at once (DirectDelta). The record has the chunks and groups that the marks name, as they are, with their masks (Named) in the header's place.
+// 'stale' says that the shadow is behind, as there; whoever wants it has what is held run first (SettleShadowFromCopy).
+// ---------------------------------------------------------------------------
+[[gnu::noinline]] void HeldLater(const Named &n, uint64_t seq, const u8 *from) { (void)PutNamed<false>(n, seq, FromRecord{from}); }
+[[gnu::always_inline]] inline void DrawHeld(const StreamDraw &draw, u32 switches) {
+  const u8 *const body = reinterpret_cast<const u8 *>(&draw + 1);
+  const Named &n = *reinterpret_cast<const Named *>(body);
+  const uint64_t seq = NextChainSeq();
+  if (seq == g_chain_seq + 1) [[likely]]
+    (void)PutNamed<true>(n, seq, FromRecord{body + sizeof(Named)});
+  else
+    HeldLater(n, seq, body + sizeof(Named));
+  if ((switches & kHandOverAskIndex) && draw.call.indexed)
+    AskIndexHeader(g_delta_device, g_chain_hint.fields);
+}
+[[gnu::always_inline]] inline void DrawHeldRest(const StreamDraw &draw) {
+  CountImmediateDraw();
+  if (draw.binding)
+    ApplyBindingLocked(draw.binding);
+  DrawStateLocked(g_delta_device, draw.call, &g_render_chain.constants);
+  ClearChainHint();
+}
+// ... as the delta a render thread would have got, for the general way (the keys that ask for it): in the turn, so one buffer is enough.
+const u8 *HeldAsDelta(const Named &n, const u8 *from) {
+  alignas(64) static u8 delta[kDeltaMaxBytes];
+  u8 *to = delta + sizeof(DeltaHeader);
+  uint64_t chunks = 0;
+  for (uint64_t bits = n.named; bits; bits &= bits - 1) {
+    const u32 b = u32(std::countr_zero(bits)), at = TouchBitOffset(b), size = TouchChunkBytes(b);
+    if (((n.touched >> b) & 1) || std::memcmp(g_delta_device + at, from, size) != 0) {
+      std::memcpy(to, from, size);
+      to += size;
+      chunks |= uint64_t(1) << b;
+    }
+    from += size;
+  }
+  uint64_t taken[2] = {};
+  for (int stage = 0; stage < 2; ++stage)
+    for (uint64_t mask = stage ? n.ps : n.vs; mask;) {
+      const u32 group = u32(std::countl_zero(mask));
+      const uint64_t bit = (uint64_t(1) << 63) >> group;
+      mask &= ~bit;
+      if (std::memcmp(g_delta_device + (stage ? kDeltaPixelF : kDeltaVertexF) + group * kDeltaUnitBytes, from, kDeltaUnitBytes) != 0) {
+        std::memcpy(to, from, kDeltaUnitBytes);
+        to += kDeltaUnitBytes;
+        taken[stage] |= bit;
+      }
+      from += kDeltaUnitBytes;
+    }
+  const delta_write::ChunkBits bits = delta_write::ChunkBitsOf(chunks, kTouchFirstChunk);
+  const DeltaHeader header{{bits.word[0], bits.word[1]}, taken[0], taken[1]};
+  std::memcpy(delta, &header, sizeof(header));
+  return delta;
+}
+[[gnu::cold, gnu::noinline]] void RunHeldOther(const StreamDraw &draw) {
+  const bool hashed = (draw.end & kHashed) != 0;
+  if (hashed)
+    StreamVerify(draw, "before");
+  if (const u32 switches = HandOverSwitches(); switches & kHandOverUsual) {
+    static u8 before[d3d::kDeviceSnapshotSize];
+    const bool verify = (draw.end & kHeldVerified) != 0;
+    if (verify)
+      std::memcpy(before, g_delta_device, sizeof(before));
+    DrawHeld(draw, switches);
+    if (verify)
+      DirectVerify(before, HeldDeviceOf(draw.number));
+    DrawHeldRest(draw);
+  } else {
+    const u8 *const body = reinterpret_cast<const u8 *>(&draw + 1);
+    DeltaForDraw(HeldAsDelta(*reinterpret_cast<const Named *>(body), body + sizeof(Named)));
+    DrawChainOther(draw.call, draw.binding);
+  }
+  if (hashed)
+    StreamVerify(draw, "after");
+  g_draw_stream.Done(draw.number, draw.end & ~(kHashed | kHeldVerified));
+}
+[[gnu::hot, gnu::noinline]] void RunHeldDraw(void *arg) {
+  const StreamDraw &draw = *static_cast<const StreamDraw *>(arg);
+  const u32 switches = g_draw_side.hand_over;
+  if ((draw.end & (kHashed | kHeldVerified)) || !(switches & kHandOverUsual)) [[unlikely]]
+    return RunHeldOther(draw);
+  // Port 1872: the draw before has asked for the record's first eight lines, which a dozen chunks and groups outrun. The chunks come first: time enough.
+  if (switches & kHandOverHeldLines) [[likely]]
+    for (u32 k = 8; k < 14; ++k)  // (inside the ring: a record begins with DrawStream::kMost bytes free)
+      __builtin_prefetch(static_cast<const u8 *>(arg) + k * 64);
+  DrawHeld(draw, switches);
+  DrawHeldRest(draw);
+  g_draw_stream.Done(draw.number, draw.end);
+}
+// Its record's place, or null, as StreamPlaceFor (no chunk is noted in the stream's older bytes).
+// 'kTurn': by whoever has the renderer's turn too.
+template <bool kTurn>
+[[gnu::always_inline]] inline StreamDraw *HeldPlaceFor(const u8 *bytes) {
+  u8 *at = g_draw_stream.Here();
+  if (const bool ended = g_draw_stream.RowEnded(); !at || ended) [[unlikely]] {  // (port 1817)
+    at = g_draw_stream.More();
+    if (!at) [[unlikely]]
+      return nullptr;
+    if constexpr (kTurn)
+      if (!ended && LoadWord(g_ring_rows))  // port 1875: a look in the middle of a row
+        render_thread::RowHasMuch();
+  }
+  if (g_draw_stream.AsksLines()) [[likely]]  // port 1872
+    DrawStream::AskLines(at);
+  if (StackSurfaceBound(bytes) || LoadWord(g_twin_holding)) [[unlikely]]
+    return nullptr;
+  if (__builtin_expect_with_probability(g_draw_stream.WantsWindow(), 0, 1.0))  // (port 1870)
+    g_draw_stream.ReadyWindow();
+  return reinterpret_cast<StreamDraw *>(at);
+}
+[[gnu::cold, gnu::noinline]] StreamDraw *HeldPlaceAlone(const u8 *bytes) { return HeldPlaceFor<false>(bytes); }
+[[gnu::cold, gnu::noinline]] void KeepHeldDevice(StreamDraw *draw, const u8 *bytes) {  // (renut_direct_verify)
+  std::memcpy(HeldDeviceOf(draw->number), bytes, d3d::kDeviceSnapshotSize);
+  draw->end |= kHeldVerified;
+}
+// The record with its call in it: what the marks name, the bind. Under the chain's lock, as PutStreamDraw. 'kPlain': as there. The bytes of what the
+// marks name (port 1871: the push apart).
+// tabletennis-nx (2026-12-29): its first half by itself, for a draw whose vertices come later (QueueBeginHeld): what the marks name. Its bytes.
+[[gnu::always_inline]] inline u32 WriteHeldMarks(DeltaChain &c, StreamDraw *draw, u8 *bytes) {
+  const Named n = TakeNamed(c, bytes);
+  u8 *const body = reinterpret_cast<u8 *>(draw + 1);
+  Named *const head = new (body) Named;  // (word by word: a copy went by the stack, and its two vectors waited for the four stores)
+  head->named = n.named;
+  head->touched = n.touched;
+  head->vs = n.vs;
+  head->ps = n.ps;
+  u8 *to = delta_write::CopyChunks(n.named & ~kShortTouchBit, bytes, body + sizeof(Named), [](u32 b) { return TouchBitOffset(b); });
+  if constexpr (kShortTouchBit != 0) {
+    if (n.named & kShortTouchBit) {
+      std::memcpy(to, bytes + kShortTouchAt, kShortTouchBytes);
+      to += kShortTouchBytes;
+    }
+  }
+  to = delta_write::CopyGroups(n.vs, bytes + kDeltaVertexF, to);
+  to = delta_write::CopyGroups(n.ps, bytes + kDeltaPixelF, to);
+  c.stale |= n.named | kStaleAny;
+  c.StaleGroups() |= n.vs | n.ps;
+  return u32(to - body);
+}
+template <bool kPlain>
+[[gnu::always_inline]] inline u32 WriteHeldDraw(DeltaChain &c, StreamDraw *draw, u32 vertex_bytes, u32 index_bytes) {
+  u8 *const bytes = native::g_setter_hot.dev_bytes;
+  u32 size = WriteHeldMarks(c, draw, bytes);
+  const u32 delta = size;
+  if constexpr (!kPlain) {
+    draw->call.up_vertices = StreamOwnData(draw, size, draw->call.up_vertices, vertex_bytes);
+    draw->call.up_indices = StreamOwnData(draw, size, draw->call.up_indices, index_bytes);
+  }
+  draw->binding = UsualBinding(bytes);
+  draw->number = c.stream_draws;
+  size += u32(sizeof(StreamDraw));
+  const uint64_t end = draw->end = g_draw_stream.EndOf(size);
+  if constexpr (!kPlain) {
+    if (c.direct_verify) [[unlikely]]
+      KeepHeldDevice(draw, bytes);
+    if (c.stream_verify) [[unlikely]]
+      HashStreamDraw(draw, size);
+  }
+  g_draw_stream.Commit(end);
+  return delta;
+}
+// ... and its push.
+// Port 1818: the turn's word if the caller is to let it go with the chain's lock (HeldHold); a plain draw's alone.
+template <bool kPlain>
+[[gnu::always_inline]] inline std::atomic<direct::Key> *PutHeldDraw(DeltaChain &c, StreamDraw *draw, u32 vertex_bytes, u32 index_bytes) {
+  const u32 delta = WriteHeldDraw<kPlain>(c, draw, vertex_bytes, index_bytes);
+  if constexpr (kPlain)
+    return render_thread::HoldPlain(reinterpret_cast<const u8 *>(draw) + 128, &RunHeldDraw, draw, delta);
+  render_thread::QueuePrefetchedPlain(draw, reinterpret_cast<const u8 *>(draw) + 128, &RunHeldDraw, draw, delta);
+  return nullptr;
+}
+// ---------------------------------------------------------------------------
+// tabletennis-nx (2026-12-29): a Begin*Vertices draw as a held draw of the chain. Its image (BeginImage) copied 2.6 KB of the device, was drawn as if
+// everything had changed, and so was the plain draw behind it. The thread that begins it is the one that draws it: the marks say what has changed
+// since the draw before, as for any other draw. The record is begun at the game's Begin (WriteHeldMarks: the device as it is then), waits in the
+// draw stream, and gets its vertices and its place in the list at the flush.
+//   All of it is under the chain's lock, and 'g_waiting_image' and the slot's 'image' say that a draw waits, as for an image (kWaitsHeld: here).
+// Nobody begins another record meanwhile: every hook of this device flushes first, and another device's draw goes outside the chain (BegunByOther).
+// ---------------------------------------------------------------------------
+constexpr u16 kWaitsHeld = 2;  // WaitingVertices::image (1: a draw of the image ring)
+// The record that waits: StreamDraw with 'end' the bytes of its body so far (and kHeldVerified), 'binding' the draws that have joined it.
+[[gnu::always_inline]] inline StreamDraw &BegunDraw() { return *reinterpret_cast<StreamDraw *>(g_draw_stream.Begun()); }
+// Another device's draw waits so. Under the chain's lock.
+[[gnu::noinline]] bool BegunByOther(u32 device_va) {
+  const u32 begun = g_waiting_image.device.load(std::memory_order_relaxed);
+  return begun && begun != kImageQueued && begun != device_va &&
+         g_vertices_waiting[VerticesWaitingSlot(begun)].image.load(std::memory_order_relaxed) == kWaitsHeld;
+}
+// The record's vertices into it, and it waits no more: the caller puts it into the list. Under the chain's lock.
+[[gnu::always_inline]] inline StreamDraw *EndBegun(u32 slot) {
+  StreamDraw *const draw = &BegunDraw();
+  g_begun_told.joined += std::exchange(draw->binding, 0u);  // (0: such a draw has never applied a bind of its own: RunImageDraw)
+  ++g_begun_told.draws;
+  const uint64_t verified = draw->end & kHeldVerified;
+  u32 size = u32(draw->end - verified);
+  const u32 vertex_bytes = draw->call.count * draw->call.up_stride;
+  g_begun_told.bytes += vertex_bytes;
+  draw->call.up_vertices = StreamOwnData(draw, size, draw->call.up_vertices, vertex_bytes);
+  const uint64_t end = g_draw_stream.EndOf(size + u32(sizeof(StreamDraw)));
+  draw->end = end | verified;
+  g_draw_stream.Commit(end);
+  g_vertices_waiting[slot].image.store(0, std::memory_order_relaxed);
+  g_waiting_image.device.store(0, std::memory_order_release);
+  return draw;
+}
+// ... and put into the list, by whoever has both locks. kNone: no draw of this device's waits so. kTurnGone: it has filled the row, whose run has given
+// the turn back.
+enum class Begun : u32 { kPut, kNone, kTurnGone };
+[[gnu::noinline]] Begun PutBegun(u32 slot, u32 device_va, direct::Key me) {
+  if (g_vertices_waiting[slot].image.load(std::memory_order_relaxed) != kWaitsHeld ||
+      g_waiting_image.device.load(std::memory_order_relaxed) != device_va) [[unlikely]]
+    return Begun::kNone;
+  StreamDraw *const draw = EndBegun(slot);
+  if (!render_thread::PutHeld(reinterpret_cast<const u8 *>(draw) + 128, &RunHeldDraw, draw)) [[likely]]
+    return Begun::kPut;
+  render_thread::RunFullRow(me);
+  return Begun::kTurnGone;
+}
+// The draw that waits, if it is this device's, queued: the flush of every hook (QueueWaitingImage).
+[[gnu::cold, gnu::noinline]] void QueueBegunOther(u32 slot, u32 device_va) {  // (something is held back before a push, or another thread has a lock)
+  const ChainMutex::Hold lock(g_delta.mutex);
+  if (g_vertices_waiting[slot].image.load(std::memory_order_relaxed) != kWaitsHeld ||
+      g_waiting_image.device.load(std::memory_order_relaxed) != device_va)
+    return;
+  StreamDraw *const draw = EndBegun(slot);
+  render_thread::QueuePrefetchedPlain(draw, reinterpret_cast<const u8 *>(draw) + 128, &RunHeldDraw, draw, 6 * 64);
+}
+[[gnu::noinline]] void QueueBegun(u32 device_va) {
+  const u32 slot = VerticesWaitingSlot(device_va);
+  const render_thread::PushLook &look = render_thread::g_push_look;
+  if (LoadWord(look.hold_both)) [[likely]] {
+    const direct::Key me = direct::ThisThreadKey();
+    if (g_delta.mutex.door.TryBoth(me)) [[likely]] {
+      ChainMutex::BothHold lock(g_delta.mutex);
+      if (render_thread::HeldMayFollow(look)) [[likely]] {
+        lock.turn_gone = PutBegun(slot, device_va, me) == Begun::kTurnGone;
+        return;
+      }
+    }
+  }
+  QueueBegunOther(slot, device_va);
+}
+// Port 1815: QueueDraw's usual draw without a render thread, whatever it brings: held as a record, made at once, or with a capture.
+[[gnu::noinline]] void QueueDirect(DeltaChain &c, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+  const bool own = call.up_vertices || call.up_indices;
+  if (!call.tessellation) [[likely]] {
+    if (!c.holds) {
+      if (DirectDraw(c, call)) [[likely]]
+        return;
+    } else if (!own || uint64_t(up_vertex_bytes) + up_index_bytes <= kStreamOwnMost) {
+      if (StreamDraw *const draw = HeldPlaceFor<false>(native::g_setter_hot.dev_bytes)) [[likely]] {
+        draw->call = call;
+        PutHeldDraw<false>(c, draw, up_vertex_bytes, up_index_bytes);
+        return;
+      }
+    }
+  }
+  DrawCapture *const capture = own ? TakeWithUpData(call, up_vertex_bytes, up_index_bytes) : g_capture_pool.Take(true);
+  capture->call = call;
+  capture->call.up_vertices = nullptr;
+  capture->call.up_indices = nullptr;
+  QueueUsualDraw(capture, own ? SnapshotKind::Delta : SnapshotKind::DeltaAlone);
+}
+[[gnu::noinline]] void QueueDrawOther(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes);
+// Port 1412 (host code round, 2026-12-27): the usual draw's looks (QueueDrawOther has each one's story), none of its
+// switches read: the drawer noted, its device's waiting vertices, the callbacks that wait. Whatever the first look or
+// the one under the lock finds changed goes the general way from its start: nothing done here is wrong to do twice.
+[[gnu::always_inline]] inline void UsualLooks(u32 device_va) {
+  if (LoadWord(g_draw_hot.note_last) != device_va) [[unlikely]]
+    NoteDrawerSlow(device_va);
+  if (!VerticesWaitingNone(device_va)) [[unlikely]]
+    FlushDeferredVertices(device_va);
+  if (LoadWord(g_callback_line.waiting) != 0) [[unlikely]]  // (CallbacksWaitingNone)
+    RunReadyCallbacks();
+}
+[[gnu::noinline]] void UsualLooksOther(u32 device_va) { UsualLooks(device_va); }  // (port 1633: when there is something to do)
+[[gnu::always_inline]] inline bool UsualUnderLock(DeltaChain &c, u32 device_va) {
+  return LoadWord(c.usual_va) == device_va && native::g_setter_hot.dev_va == device_va &&
+         (!c.guard_look || UsualGuardLook(c, device_va, native::g_setter_hot.dev_bytes));
+}
+void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+  DeltaChain &c = g_delta;
+  if (LoadWord(c.usual_va) == device_va) [[likely]] {
+    UsualLooks(device_va);
+    const ChainMutex::FastHold lock(c.mutex);  // (let go before the general way takes it again)
+    if (UsualUnderLock(c, device_va)) [[likely]] {
+      if (c.direct) [[likely]]  // port 1800 (on by default), 1815
+        return QueueDirect(c, call, up_vertex_bytes, up_index_bytes);
+      const bool own = call.up_vertices || call.up_indices;  // port 1416: vertices or indices of its own
+      // Port 1630 (a tessellated one may be held for its twin); port 1632: with its own data when that fits.
+      if (!call.tessellation && (!own || uint64_t(up_vertex_bytes) + up_index_bytes <= kStreamOwnMost)) [[likely]] {
+        if (StreamDraw *const draw = StreamPlaceFor(native::g_setter_hot.dev_bytes)) [[likely]] {
+          draw->call = call;
+          return QueueStreamDraw(draw, up_vertex_bytes, up_index_bytes);
+        }
+      }
+      DrawCapture *const capture =
+          own ? TakeWithUpData(call, up_vertex_bytes, up_index_bytes) : g_capture_pool.Take(true);
+      capture->call = call;
+      capture->call.up_vertices = nullptr;
+      capture->call.up_indices = nullptr;
+      return QueueUsualDraw(capture, own ? SnapshotKind::Delta : SnapshotKind::DeltaAlone);
+    }
+  }
+  QueueDrawOther(device_va, call, up_vertex_bytes, up_index_bytes);
+}
+
+// Port 1419 (host code round, 2026-12-27): DrawVertices and DrawIndexedVertices from their hooks' arguments. The hook looked at
+// five switches of its own at every draw (the renderer ready, not shutting down, a declaration of the game's own seen, the
+// indices to be copied now with its guard), each on a line of its own, and made the call on the stack, from where it was
+// copied into the capture. 'plain_va' answers the five with the usual way's own look (one word on a line the draw reads
+// anyway), and the call is written once, where it stays. A device that records, and any other draw: the hook's way.
+//
+// Port 1633 (host code round 2, 2026-12-27): the whole of it in one function, for the draw that goes by the stream with nothing to look
+// after. Its looks once: the way's word gives the device and the slot of its waiting vertices together, these, the
+// drawer's note and the callbacks are looked at before the lock (what they do takes locks of its own), and the rest under it alone,
+// where alone it holds: the word again, the setters' device, what asks for the general form (PlainLooks), the stream's
+// room, the surfaces, a held twin. (The looks' order says nothing: each only sends the draw another way.) Any other
+// plain draw of the device: QueuePlainUsual, from the start.
+[[gnu::always_inline]] inline void WritePlainCall(DrawCall &call, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  call.primitive = primitive;
+  call.indexed = indexed;
+  call.start_vertex = indexed ? 0 : start;
+  call.count = count;
+  call.base_vertex = i32(base_vertex);
+  call.start_index = indexed ? start : 0;
+  call.tessellation = false;
+  call.own_declaration = 0;
+  call.up_vertices = nullptr;
+  call.up_stride = 0;
+  call.up_vertex_count = 0;
+  call.up_indices = nullptr;
+  call.up_indices_32 = false;
+}
+// Port 1800: a plain draw with no render thread, made here before its hook returns.
+// Port 1811 (2026-12-27): one function with the draw's pass in it, looked at as QueuePlainDraw looks: once before the lock for what takes locks of
+// its own, once under it. The device is 'usual_va', on the line with everything else of the chain that the draw reads or writes.
+[[gnu::noinline, gnu::hot]] void QueuePlainDirect(u32 device_va, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  DeltaChain &c = g_delta;
+  const native::SetterHot &sh = native::g_setter_hot;
+  if (LoadWord(c.usual_va) == device_va && LoadWord(c.direct_plain)) [[likely]] {
+    if (!VerticesWaitingNone(device_va) || LoadWord(g_draw_hot.note_last) != device_va || LoadWord(g_callback_line.waiting) != 0) [[unlikely]]
+      UsualLooksOther(device_va);
+    const ChainMutex::FastHold lock(c.mutex);  // (let go before the general way takes it again)
+    // (Port 1637: whether the device records is in the word too: PlainDrawsWhileRecording.)
+    if (LoadWord(c.usual_va) == device_va && LoadWord(c.direct_plain) && sh.dev_va == device_va && !c.holds) [[likely]] {
+      // (written field by field where it stays: a DrawCall made with its defaults is written in pieces that lie across its fields)
+      alignas(DrawCall) u8 place[sizeof(DrawCall)];
+      DrawCall &call = *reinterpret_cast<DrawCall *>(place);
+      WritePlainCall(call, primitive, start, count, base_vertex, indexed);
+      const bool plain = !PlainLooks(c);
+      if (plain ? DirectDrawHere<true>(c, call) : UsualUnderLock(c, device_va) && DirectDraw(c, call)) [[likely]]
+        return;
+      if (LoadWord(c.usual_va) == device_va) {  // (else the guard's look has taken the way back)
+        DrawCapture *const capture = g_capture_pool.Take(true);
+        capture->call = call;
+        return QueueUsualDraw(capture, SnapshotKind::DeltaAlone);
+      }
+      // (from where they lie: kept in registers they are put away and fetched around every call of the usual way)
+      primitive = call.primitive, start = call.indexed ? call.start_index : call.start_vertex, count = call.count;
+      base_vertex = u32(call.base_vertex), indexed = call.indexed;
+    }
+  }
+  DrawPlainOther(device_va, primitive, start, count, base_vertex, indexed);
+}
+// Port 1815: a plain draw that is held: QueuePlainDraw's looks, and the record of HeldMarksOn. Any other draw of such a frame: the hook's way.
+// Port 1871: for those that QueuePlainHeld does not take, and with its key off.
+[[gnu::noinline]] void QueueHeldApart(u32 device_va, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  DeltaChain &c = g_delta;
+  const native::SetterHot &sh = native::g_setter_hot;
+  if (LoadWord(c.usual_va) == device_va && LoadWord(c.direct_plain)) [[likely]] {
+    if (!VerticesWaitingNone(device_va) || LoadWord(g_draw_hot.note_last) != device_va || LoadWord(g_callback_line.waiting) != 0) [[unlikely]]
+      UsualLooksOther(device_va);
+    ChainMutex::HeldHold lock(c.mutex);  // (port 1818: lets the turn go too)
+    if (LoadWord(c.usual_va) == device_va && LoadWord(c.direct_plain) && sh.dev_va == device_va && c.holds && !PlainLooks(c)) [[likely]] {
+      if (StreamDraw *const draw = HeldPlaceFor<false>(sh.dev_bytes)) [[likely]] {
+        WritePlainCall(draw->call, primitive, start, count, base_vertex, indexed);
+        lock.turn = PutHeldDraw<true>(c, draw, 0, 0);
+        return;
+      }
+    }
+  }
+  DrawPlainOther(device_va, primitive, start, count, base_vertex, indexed);
+}
+// Port 1871 (2026-12-28; renut_direct_one_word): the same with both locks taken at once (direct_turn.h Door), each thing looked at once, under them, and
+// the draw put into the list here. Whatever is not as usual, nothing done yet: QueueHeldApart from the start.
+[[gnu::noinline, gnu::hot]] void QueuePlainHeld(u32 device_va, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  DeltaChain &c = g_delta;
+  const render_thread::PushLook &look = render_thread::g_push_look;
+  const u32 slot = VerticesWaitingSlot(device_va);
+  const bool none = VerticesWaitingNoneIn(slot);
+  // (tabletennis-nx, 2026-12-29: or nothing waits but a draw begun in the stream: queued under the same hold of the locks)
+  if (LoadWord(look.hold_both) && LoadWord(g_callback_line.waiting) == 0 && (none || VerticesWaitBegunAlone(slot)) &&
+      LoadWord(g_draw_hot.note_last) == device_va) [[likely]] {
+    const direct::Key me = direct::ThisThreadKey();
+    if (c.mutex.door.TryBoth(me)) [[likely]] {
+      const native::SetterHot &sh = native::g_setter_hot;
+      ChainMutex::BothHold lock(c.mutex);
+      if (LoadWord(c.usual_va) == device_va && HeldLooks(c) && sh.dev_va == device_va && render_thread::HeldMayFollow(look)) [[likely]] {
+        const Begun before = none ? Begun::kPut : PutBegun(slot, device_va, me);
+        lock.turn_gone = before == Begun::kTurnGone;
+        if (StreamDraw *const draw = before == Begun::kPut ? HeldPlaceFor<true>(sh.dev_bytes) : nullptr) [[likely]] {
+          WritePlainCall(draw->call, primitive, start, count, base_vertex, indexed);
+          (void)WriteHeldDraw<true>(c, draw, 0, 0);
+          if (render_thread::PutHeld(reinterpret_cast<const u8 *>(draw) + 128, &RunHeldDraw, draw)) [[unlikely]] {
+            lock.turn_gone = true;
+            render_thread::RunFullRow(me);
+          }
+          return;
+        }
+      }
+    }
+  }
+  QueueHeldApart(device_va, primitive, start, count, base_vertex, indexed);
+}
+[[gnu::noinline]] void QueuePlainUsual(u32 device_va, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  DeltaChain &c = g_delta;
+  if (c.direct)
+    return c.holds ? QueuePlainHeld(device_va, primitive, start, count, base_vertex, indexed)
+                   : QueuePlainDirect(device_va, primitive, start, count, base_vertex, indexed);
+  if (u32(LoadWord(c.plain)) == device_va && native::g_setter_hot.dev_va == device_va &&
+      !RecordsNow(native::g_setter_hot.dev_bytes)) [[likely]] {
+    UsualLooks(device_va);
+    const ChainMutex::FastHold lock(c.mutex);  // (let go before the general way takes it again)
+    if (u32(LoadWord(c.plain)) == device_va && UsualUnderLock(c, device_va)) [[likely]] {
+      StreamDraw *const draw = StreamPlaceFor(native::g_setter_hot.dev_bytes);  // port 1630
+      DrawCapture *const capture = draw ? nullptr : g_capture_pool.Take(true);
+      WritePlainCall(draw ? draw->call : capture->call, primitive, start, count, base_vertex, indexed);
+      if (draw) [[likely]]
+        return QueueStreamDraw(draw, 0, 0);
+      return QueueUsualDraw(capture, SnapshotKind::DeltaAlone);
+    }
+  }
+  DrawPlainOther(device_va, primitive, start, count, base_vertex, indexed);
+}
+[[gnu::hot]] void QueuePlainDraw(u32 device_va, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  DeltaChain &c = g_delta;
+  // Port 1841 (host code round 2, 2026-12-27; in-run A/B 1271): the three lines a draw begins with were waited for one after the other (15 of its
+  // 116 samples in a level): the kept word, the device's slot of waiting draws, whose place was read out of that word, and the stream's line with
+  // the lock, which nothing asks for ahead of its exclusive load. The slot is worked out from the device now (the word's high half is the
+  // same: PlainWord), in front of the look at the word, and the stream's line asked for here.
+  if (native::g_setter_hot.round4 & native::kRound4AskStream) [[likely]]
+    __builtin_prefetch(&g_draw_stream.owner, 1);
+  const u32 slot = VerticesWaitingSlot(device_va);
+  const uint64_t way = LoadWord(c.plain);
+  // (port 1871: straight on; with a render thread the word is kept. Port 1873: in front, not behind all of that way's code)
+  if (__builtin_expect_with_probability(u32(way) != device_va, 1, 0.6)) {
+    if (c.holds) [[likely]]
+      return QueuePlainHeld(device_va, primitive, start, count, base_vertex, indexed);
+  } else {
+    if (!VerticesWaitingNoneIn(slot) || LoadWord(g_draw_hot.note_last) != device_va || LoadWord(g_callback_line.waiting) != 0) [[unlikely]]
+      UsualLooksOther(device_va);
+    const ChainMutex::FastHold lock(c.mutex);
+    const native::SetterHot &sh = native::g_setter_hot;
+    // (Port 1637: whether the device records is in the word too: PlainDrawsWhileRecording.)
+    if (LoadWord(c.plain) == way && sh.dev_va == device_va && !PlainLooks(c)) [[likely]] {
+      if (StreamDraw *const draw = StreamPlaceFor(sh.dev_bytes)) [[likely]] {
+        WritePlainCall(draw->call, primitive, start, count, base_vertex, indexed);
+        return PutStreamDraw<true>(draw, 0, 0);
+      }
+    }
+  }
+  QueuePlainUsual(device_va, primitive, start, count, base_vertex, indexed);
+}
+void NoPlainDraws() {
+  g_no_plain_draws.store(true, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);  // (KeepUsualWay, KeepBeginWay)
+  g_delta.plain.store(kNoUsualDevice, std::memory_order_relaxed);
+  g_delta.direct_plain.store(false, std::memory_order_relaxed);  // port 1800
+  g_waiting_image.way.store(0, std::memory_order_relaxed);
+}
+// Port 1637 (host code round 2, 2026-12-27): BeginCommandBuffer and EndCommandBuffer, behind their change of the device's word (RecordsNow):
+// while a device records, its draws are recorded, so none of them may go by the kept words. The draws asked the device for it, a word
+// on a line that no other part of a draw reads. A device is one thread's at a time, so its draws are before or behind this, and the
+// hooks here are the only writers of that word. Behind the End the words are as the last rebase left them (KeepPlainWord), unless its usual way is gone.
+void PlainDrawsWhileRecording(u32 device_va, bool records) {
+  WaitingImage &waiting = g_waiting_image;
+  if (records) {
+    if (u32(LoadWord(g_delta.plain)) == device_va)
+      g_delta.plain.store(kNoUsualDevice, std::memory_order_relaxed);
+    if (LoadWord(g_delta.usual_va) == device_va)  // port 1800
+      g_delta.direct_plain.store(false, std::memory_order_relaxed);
+    if (u32(LoadWord(waiting.way)) == device_va)
+      waiting.way.store(0, std::memory_order_relaxed);  // (KeepBeginWay's next one brings it back)
+    return;
+  }
+  const ChainMutex::Hold lock(g_delta.mutex);
+  if (device_va && LoadWord(g_delta.usual_va) == device_va && render_thread::UnseenDevice() != device_va)
+    KeepPlainWord(g_delta, device_va, GuestPtr<const u8>(device_va));
+}
+void PausePlainDraws() {  // port 1765
+  std::atomic_thread_fence(std::memory_order_seq_cst);  // (port 1636: KeepBeginWay's store and look are the other way round)
+  g_delta.plain.store(kNoUsualDevice, std::memory_order_relaxed);
+  g_delta.direct_plain.store(false, std::memory_order_relaxed);  // port 1800
+  g_waiting_image.way.store(0, std::memory_order_relaxed);
+}
+void QueueDrawOther(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+  if (g_host_round.kick_draws) [[unlikely]]  // port 1091 (0 after the first draw with the key off)
+    KickAfterDraws(device_va);
   if (g_host_round.chain_ahead)  // renut-ultimate (A/B 706): the lock's line, for writing, while the looks below run
-    __builtin_prefetch(&g_delta, 1);
+    __builtin_prefetch(&g_delta.mutex, 1);
   {
     uint64_t cap = g_host_round.cap_line ? g_host_round.cap : g_backlog_cap;  // renut-ultimate (A/B 733)
     if (cap == ~uint64_t(0)) [[unlikely]]
@@ -5030,8 +7237,7 @@ uint64_t g_backlog_cap = ~uint64_t(0);
     PrefetchDeltaLines(device_va);  // bangaio-nx (2026-10-29, v6)
   // ssasr-nx (2026-11-26, batch 4 #15): the two flushes' fast paths inline (their counts of this device: blur-nx's
   // blur_renut_flush_fast_local form), not two calls and their statics' guards at every draw.
-  if (!((hot.on ? hot.fast15 : h50::On(15) && HookFastPathsOn()) && RecordedVerticesNoneFor(device_va) &&
-        DeferredOf(device_va).load(std::memory_order_relaxed) == 0))  // (see FlushDeferredVertices)
+  if (!((hot.on ? hot.fast15 : h50::On(15) && HookFastPathsOn()) && VerticesWaitingNone(device_va)))  // (see FlushDeferredVertices)
     FlushDeferredVertices(device_va);
   // renut-ultimate (A/B 716): RunReadyCallbacks' own first look (the hooks' fast paths on, nothing waiting), here: the
   // fast paths' switch from the draw line (hot.fast15 holds it), the count from its own line.
@@ -5042,9 +7248,13 @@ uint64_t g_backlog_cap = ~uint64_t(0);
   if (deltas)
     chain = std::unique_lock<ChainMutex>(g_delta.mutex);
   // blur-nx (2026-11-13, #51): another device's Begin*Vertices delta waiting: this draw whole, outside the chain.
-  const bool cross = deltas && g_delta.deferred_device && g_delta.deferred_device != device_va;
+  // (tabletennis-nx, 2026-12-29: nor while its draw waits in the draw stream)
+  const bool cross = deltas && ((g_delta.deferred_device && g_delta.deferred_device != device_va) || (g_delta.holds && BegunByOther(device_va)));
   if (cross)
     ++g_delta.cross;
+  if (deltas && !cross && g_delta.direct && (!render_thread::HoldsDraws() || HeldMarksOn()) &&
+      DirectRebase(g_delta, device_va, call))  // port 1812 (1823, 1815)
+    return;
   const uint64_t capture_t0 = h50::CensusOn() ? h50::Ticks() : 0;
   // ssasr-nx (2026-11-27, batch 5 N23): a DrawPrimitiveUP draw's capture from the big ones (its vertices follow; the
   // trail writer's 5-8 KB were two of the console census's allocation sites). Under the chain's lock, as CaptureDelta.
@@ -5057,27 +7267,15 @@ uint64_t g_backlog_cap = ~uint64_t(0);
     h50::Add(h50::kCaptureTicks, h50::Ticks() - capture_t0);
   if (!capture)
     return;
-  if (call.up_vertices) {
-    NoteGrow(kGrowUpVertices, capture->vertices.capacity(), up_vertex_bytes);  // ssasr-nx (the malloc census)
-    GrowWithRoom(capture->vertices, up_vertex_bytes, 1024);
-    if (g_host_round.copy_ahead)  // renut-ultimate (A/B 707)
-      PrefetchLinesForWrite(capture->vertices.data(), up_vertex_bytes);
-    capture->vertices.assign(call.up_vertices, call.up_vertices + up_vertex_bytes);
-  }
-  if (call.up_indices) {
-    NoteGrow(kGrowUpIndices, capture->indices.capacity(), up_index_bytes);
-    GrowWithRoom(capture->indices, up_index_bytes, 1024);
-    if (g_host_round.copy_ahead && capture->indices.capacity() >= up_index_bytes)  // renut-ultimate (A/B 707)
-      PrefetchLinesForWrite(capture->indices.data(), up_index_bytes);
-    capture->indices.assign(call.up_indices, call.up_indices + up_index_bytes);
-  }
+  if (call.up_vertices || call.up_indices)
+    CopyUpData(capture, call, up_vertex_bytes, up_index_bytes);
   // renut-ultimate (A/B 732): the drawing device's bytes from the setter line (the same address), not GuestPtr's base.
   const native::SetterHot &sh = native::g_setter_hot;
   const u8 *const device_bytes = g_host_round.dev_from_line && device_va && device_va == sh.dev_va
                                      ? sh.dev_bytes : GuestPtr<const u8>(device_va);
   if (const auto *guest_device = device_bytes) {
     u32 vs_word;
-    std::memcpy(&vs_word, guest_device + d3d::kDeviceOffsetVertexShaderLive, 4);
+    std::memcpy(&vs_word, guest_device + d3d::kDeviceOffsetVertexShader, 4);
     // ssasr-nx (2026-11-27, batch 5 H9): the answer kept for the vertex shader of the draw before while no binding
     // changed since (the generation read before the lookup: a change during it shows at the next draw). Under the
     // chain's lock (the draw hook's), as is the cache.
@@ -5086,39 +7284,8 @@ uint64_t g_backlog_cap = ~uint64_t(0);
     if (hot.on) {
       // pgr4-nx (2026-12-11, A/B 606): H9 from the draw's line: its switch, its generation (raised beside
       // g_last_binding_gen, NoteDrawBindingsChanged) and its kept answer (the statics below are the off half's).
-      DrawHot &h = g_draw_hot;
-      if (h.h9) {
-        const u32 gen = h.binding_gen.load(std::memory_order_relaxed);
-        if (gen != h.cached_gen) [[unlikely]] {  // renut-ultimate (A/B 700): every kept answer is of the old bindings
-          for (u32 k = 0; k < 4; ++k)
-            h.cached_vs[k] = h.cached_id[k] = 0;
-          h.cached_gen = gen;
-          h.bind_next = 0;
-        }
-        u32 k = 0;
-        if (h.bind4) {
-          // (the last one found first: a draw's vertex shader is mostly its last draw's)
-          k = (h.bind_next >> 2) & 3u;
-          if (h.cached_vs[k] != vs) {
-            k = 0;
-            while (k < 4 && h.cached_vs[k] != vs)
-              ++k;
-          }
-          if (k < 4) {
-            h.bind_next = uint8_t((h.bind_next & 3u) | (k << 2));
-          } else {
-            k = h.bind_next & 3u;
-            h.bind_next = uint8_t(((k + 1) & 3u) | (k << 2));
-            std::atomic_thread_fence(std::memory_order_acquire);
-            h.cached_id[k] = LastBindingOfProbes(vs, g_host_round.probes_relaxed, g_host_round.binding_known, true);  // (705, 724)
-            h.cached_vs[k] = vs;
-          }
-        } else if (vs != h.cached_vs[0]) {
-          std::atomic_thread_fence(std::memory_order_acquire);
-          h.cached_id[0] = LastBindingOfProbes(vs, g_host_round.probes_relaxed, g_host_round.binding_known, true);  // (705, 724)
-          h.cached_vs[0] = vs;
-        }
-        capture->binding = h.cached_id[k];
+      if (hot.h9) {
+        capture->binding = BindingKept(vs);
       } else {
         capture->binding = LastBindingOf(vs);
       }
@@ -5154,11 +7321,450 @@ uint64_t g_backlog_cap = ~uint64_t(0);
     g_capture_pool.PrefetchNextStateForWrite(256);
 }
 
-void QueueDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u32 bytes,
-                       const u8 *index_scratch, u32 index_bytes) {
+// What a shader's cache entry says of the float constants it reads (port 1418: in one place, worked out once an entry).
+struct ShaderReads {
+  const ShaderCacheEntry *entry;  // null: no shader (nothing read), or nothing kept
+  uint32_t mask[8];               // the entry's floatConstants when the rest was worked out
+  u32 count;                      // the registers from 0 to its highest one
+  u32 group_bytes;                // its groups' bytes
+  uint64_t groups;                // blur-nx (2026-11-13, #53): bit g: a register of 4g..4g+3 (64 bytes) is read
+};
+constexpr ShaderReads kReadsNothing{};
+// Port 1417: a loop of a few turns, not hot: one short body (the compiler wrote each turn out, or a vector form with its rest).
+#if defined(__GNUC__) && !defined(__clang__)
+#define RENUT_FEW_TURNS _Pragma("GCC unroll 1") _Pragma("GCC novector")
+#else
+#define RENUT_FEW_TURNS
+#endif
+[[gnu::noinline]] void FindShaderReads(const ShaderCacheEntry *entry, ShaderReads &out) {
+  u32 count = 0;
+  uint64_t groups = 0;
+  RENUT_FEW_TURNS
+  for (u32 w = 0; w < 8; ++w) {
+    const u32 bits = entry->floatConstants[w];
+    out.mask[w] = bits;
+    if (!bits)
+      continue;
+    count = w * 32 + 32 - u32(std::countl_zero(bits));
+    u32 four = bits | (bits >> 1);  // each four registers' bit on the lowest of them
+    four = (four | (four >> 2)) & 0x11111111u;
+    four = (four | (four >> 3)) & 0x03030303u;  // and the eight of them together
+    four = (four | (four >> 6)) & 0x000F000Fu;
+    groups |= uint64_t((four | (four >> 12)) & 0xFFu) << (w * 8);
+  }
+  out.entry = entry;
+  out.count = count;
+  out.group_bytes = u32(std::popcount(groups)) * 64;
+  out.groups = groups;
+}
+
+// blur-nx (2026-11-13, #13, banjo_renut_deferred_narrow): the float constant registers the bound shader at 'offset' reads;
+// null when it is neither a renderer record of 'kind' nor an in-place shader of 'kind' (FindShaderLocked's order: the
+// record registry, then the in-place shaders), or has no cache entry. No pixel shader reads none (the render thread then
+// uses kNoRegisters).
+// ssasr-nx (2026-11-27, batch 5 H10): 'kept' has the last entry's of this kind, with its read mask (found again when either
+// differs): two lookups a Begin*Vertices draw, the same shaders draw after draw (0.08-0.09 ms a frame in the console
+// tables). Under the chain's lock (CaptureDeferred's callers hold it when the deltas are on).
+// Port 1635: the entry by itself ('va': the shader's address). kEntryUnknown: the registers are not known; null: no pixel shader.
+const ShaderCacheEntry *const kEntryUnknown = reinterpret_cast<const ShaderCacheEntry *>(uintptr_t(1));  // (no entry lies there)
+[[gnu::noinline]] const ShaderCacheEntry *ShaderEntryElsewhere(u32 va, RecordKind kind) {
+  if (!va)
+    return kind == RecordKind::PixelShader ? nullptr : kEntryUnknown;
+  const ShaderCacheEntry *entry = nullptr;
+  RecordKind found;
+  if (state_census::Add(state_census::kReadsTable); records::Lookup(va, &found) && found == kind) {
+    const auto *record = GuestPtr<const ShaderRecord>(va);
+    if (!record)
+      return kEntryUnknown;
+    entry = record->entry;
+  } else if (!InPlaceShaderEntry(va, kind, &entry)) {  // blur-nx (2026-11-13, #13's fix): Blur's shaders
+    return kEntryUnknown;
+  }
+  return entry ? entry : kEntryUnknown;
+}
+[[gnu::always_inline]] inline const ShaderCacheEntry *ShaderEntryOf(u32 va, RecordKind kind) {
+  if (const ShaderRecord *const own = ShaderRecordAt(va, kind)) [[likely]] {  // port 1640: the record says it itself
+    state_census::Add(state_census::kReadsRecord);
+    return own->entry ? own->entry : kEntryUnknown;
+  }
+  return ShaderEntryElsewhere(va, kind);
+}
+[[gnu::always_inline]] inline u32 ShaderWord(const u8 *device, u32 offset) {
+  u32 word;
+  std::memcpy(&word, device + offset, 4);
+  return __builtin_bswap32(word);
+}
+[[gnu::always_inline]] inline const ShaderReads *ShaderReadsOf(const u8 *device, u32 offset, RecordKind kind, ShaderReads &kept) {
+  const ShaderCacheEntry *const entry = ShaderEntryOf(ShaderWord(device, offset), kind);
+  if (entry == kEntryUnknown)
+    return nullptr;
+  if (!entry)
+    return &kReadsNothing;
+  if (kept.entry != entry || std::memcmp(kept.mask, entry->floatConstants, sizeof(kept.mask)) != 0) [[unlikely]]
+    FindShaderReads(entry, kept);
+  return &kept;
+}
+// Port 1635: what BeginImage needs of an entry, kept for sixteen of them by their addresses, so that a draw whose shaders are among them reads
+// nothing of the entries themselves (two lines a draw that nothing else on this thread touches: a trip to memory each). An entry never
+// changes: the two tables they lie in are made once, before the first shader (render/shader_library.cpp), and are read only.
+// Under the chain's lock.
+struct alignas(32) KeptReads {
+  const ShaderCacheEntry *entry = nullptr;
+  uint64_t groups = 0;
+  u32 group_bytes = 0, count = 0;
+};
+// Port 1639: 64 places, not 16: each entry has one, and with the 28 images a frame of a level two that shared theirs were worked out again at every
+// draw, each from its entry's own lines. Only the places in use are ever read. How often one is made: the 10 s report (reads_made).
+constexpr u32 kKeptReadsBits = 6;
+alignas(64) constinit KeptReads g_kept_reads[1u << kKeptReadsBits];
+[[gnu::cold, gnu::noinline]] void FillKeptReads(KeptReads &kept, const ShaderCacheEntry *entry) {
+  ShaderReads reads{};  // (no pixel shader: nothing)
+  if (entry)
+    FindShaderReads(entry, reads);
+  kept = {entry, reads.groups, reads.group_bytes, reads.count};
+}
+[[gnu::cold, gnu::noinline]] void CheckKeptReads(const KeptReads &kept) {  // (renut_draw_stream_verify)
+  KeptReads now;
+  FillKeptReads(now, kept.entry);
+  if (now.groups == kept.groups && now.group_bytes == kept.group_bytes && now.count == kept.count)
+    return;
+  if (g_stream_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+    RGPU_WARN("[renut] renut_draw_stream_verify: a shader's cache entry reads other constants than it did (groups {:016X}, then {:016X})",
+              now.groups, kept.groups);
+}
+[[gnu::always_inline]] inline const KeptReads &KeptReadsOf(const ShaderCacheEntry *entry) {
+  KeptReads &kept = g_kept_reads[(u32(uintptr_t(entry) >> 3) * 0x9E3779B1u) >> (32 - kKeptReadsBits)];
+  if (kept.entry != entry) [[unlikely]] {
+    ++g_images_told.reads_made;
+    FillKeptReads(kept, entry);
+  }
+  return kept;
+}
+
+// blur-nx (2026-11-13, #53): the groups of 'groups' (bit g = registers 4g..4g+3, 64 bytes) of one stage's constants.
+// 'own' (port 1639): 'out' is in the images' ring: CopyLines.
+[[gnu::always_inline]] inline void CopyGroups(u8 *out, const u8 *constants, uint64_t groups, bool own = false) {
+  if (own)
+    for (uint64_t m = groups; m; m &= m - 1)
+      ImageStream::OwnLine(out + size_t(std::countr_zero(m)) * 64);
+  for (; groups; groups &= groups - 1) {
+    const size_t at = size_t(std::countr_zero(groups)) * 64;
+    std::memcpy(out + at, constants + at, 64);
+  }
+}
+
+// NaNs (0xFF bytes) in every byte a narrowed capture leaves out (banjo_renut_deferred_narrow_poison, off).
+[[gnu::cold, gnu::noinline]] void PoisonNarrow(u8 *out) { std::memset(out, 0xFF, d3d::kDeviceSnapshotSize); }
+// banjo_renut_deferred_narrow_groups off: the registers from 0 to each shader's highest one. The bytes.
+[[gnu::cold, gnu::noinline]] size_t CopyPrefixes(u8 *out, const u8 *bytes, const ShaderReads &vs, const ShaderReads &ps) {
+  std::memcpy(out + kDeltaVertexF, bytes + kDeltaVertexF, size_t(vs.count) * 16);
+  std::memcpy(out + kDeltaPixelF, bytes + kDeltaPixelF, size_t(ps.count) * 16);
+  return size_t(vs.count + ps.count) * 16;
+}
+[[gnu::cold, gnu::noinline]] u8 *NewNarrow(DrawCapture &capture) {
+  capture.narrow.reset(new u8[d3d::kDeviceSnapshotSize]);
+  return capture.narrow.get();
+}
+
+// The capture of a Begin*Vertices draw: Capture()'s, with only the float constant registers its shaders read (the
+// rest of the device whole); Capture() itself when a shader's registers are not known.
+// Port 1418 (host code round, 2026-12-27): here, behind the draw line's switches (the stack surfaces' look is a draw's), its own
+// switches in one byte, what is off or seldom out of line.
+// Port 1635: the draws that BeginImage does not take, into a capture (null: none).
+DrawCapture *CaptureDeferred(u32 device_va, const DrawCall &call, bool deltas, const DrawHot &hot) {
+  u8 how = g_narrow_how.load(std::memory_order_relaxed);
+  if (!how) [[unlikely]]
+    how = NarrowHowAsk();
+  if (!(how & kNarrowOn)) [[unlikely]]
+    return Capture(device_va, call);
+  auto *device = GuestPtr<d3d::Device>(device_va);
+  if (!device)
+    return nullptr;
+  const auto *bytes = reinterpret_cast<const u8 *>(device);
+  static ShaderReads kept[2];  // (under the chain's lock)
+  ShaderReads found[2];
+  ShaderReads *reads = kept;
+  if (!(how & kNarrowKept) || !deltas) [[unlikely]] {  // H10 or the deltas off (no lock): nothing is kept
+    found[0].entry = found[1].entry = nullptr;
+    reads = found;
+  }
+  const ShaderReads *const vs = ShaderReadsOf(bytes, d3d::kDeviceOffsetVertexShader, RecordKind::VertexShader, reads[0]);
+  if (!vs) [[unlikely]]
+    return Capture(device_va, call);
+  const ShaderReads *const ps = ShaderReadsOf(bytes, d3d::kDeviceOffsetPixelShader, RecordKind::PixelShader, reads[1]);
+  if (!ps) [[unlikely]]
+    return Capture(device_va, call);
+  ClearPending(device, device_va);
+  DrawCapture *const capture = g_capture_pool.TakeBig();  // ssasr-nx (batch 5 N23): its narrow buffer kept
+  capture->narrow_vs = vs->entry;  // blur-nx (2026-11-13, #13's fix): checked on the render thread (NarrowCheckLocked)
+  capture->narrow_ps = ps->entry;
+  u8 *out = capture->narrow.get();
+  if (!out) [[unlikely]]
+    out = NewNarrow(*capture);
+  if (how & kNarrowPoison) [[unlikely]]
+    PoisonNarrow(out);
+  // blur-nx (2026-11-13, #54): the device's never-read ranges left out too (the delta chain's narrow map, which
+  // banjo_renut_snapshot_deltas_verify checks: the dirty masks, ring pointers and call tables before the fetch
+  // constants, the private words 10880-11775); banjo_renut_deferred_narrow_groups: #53's groups, else the prefixes.
+  std::memcpy(out + kDeltaUnreadEnd, bytes + kDeltaUnreadEnd, kDeltaVertexF - kDeltaUnreadEnd);
+  size_t constants = vs->group_bytes + ps->group_bytes;
+  if (how & kNarrowGroups) [[likely]] {
+    CopyGroups(out + kDeltaVertexF, bytes + kDeltaVertexF, vs->groups);
+    CopyGroups(out + kDeltaPixelF, bytes + kDeltaPixelF, ps->groups);
+  } else {
+    constants = CopyPrefixes(out, bytes, *vs, *ps);
+  }
+  std::memcpy(out + kDeltaTailBegin, bytes + kDeltaTailBegin, kDeltaPrivateUnreadBegin - kDeltaTailBegin);
+  std::memcpy(out + kDeltaPrivateUnreadEnd, bytes + kDeltaPrivateUnreadEnd,
+              d3d::kDeviceSnapshotSize - kDeltaPrivateUnreadEnd);
+  capture->narrowed = true;
+  capture->snapshot = SnapshotKind::Whole;
+  if (hot.stack_fast) [[likely]]  // (as a draw of the chain: CaptureDelta)
+    StackHeadersFast(bytes, capture);
+  else
+    CaptureStackHeaders(bytes, capture->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
+  if (DeltasVerifyOn()) [[unlikely]]  // M7: off, never assigned this run
+    capture->verify.clear();
+  capture->call = call;
+  capture->call.up_vertices = nullptr;
+  capture->call.up_indices = nullptr;
+  if (!deltas || g_delta.kick_notes) [[unlikely]]  // (port 1631: latched at the chain's rebase, as CaptureDelta looks)
+    SasrtNoteKickStreams(bytes);  // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies; nothing when off)
+  if (deltas) {  // (the caller holds g_delta.mutex then)
+    ++g_delta.narrowed;
+    g_delta.narrowed_bytes += kImageAlways + constants;
+    g_delta.narrowed_prefix_bytes += d3d::kDeviceSnapshotSize - size_t(512 - vs->count - ps->count) * 16;  // #13's alone
+  }
+  return capture;
+}
+
+// QueueDeferredDraw's chain draw (banjo_renut_deferred_chain, off by default; port 1418: a function of its own). False: not a
+// draw for the chain (another device's delta waits): the whole capture instead.
+// (Port 1635: no draw waits in the image ring while the chain's key is on: BeginsUsual.)
+[[gnu::cold, gnu::noinline]] bool QueueDeferredChain(u32 device_va, const DrawCall &call, const DeferredDraw &draw) {
+  std::unique_lock<ChainMutex> chain(g_delta.mutex);
+  if (g_delta.deferred_device && g_delta.deferred_device != device_va) {
+    ++g_delta.cross;  // blur-nx (2026-11-13, #51): the whole capture
+    return false;
+  }
+  {
+    std::lock_guard lock(g_deferred_mutex);
+    DeferredDraw old;
+    if (g_deferred.Take(device_va, old)) {
+      // One not flushed (FlushDeferredVertices queued it before, so none is expected): dropped as the original
+      // replaced it; its delta never reaches the render thread, so the chain rebases.
+      old.capture->staged = false;  // ssasr-nx (the thread batch T1): never finished, never queued
+      g_capture_pool.Give(old.capture);
+      ForgetChainDevice();
+    }
+  }
+  g_capture_big_next = true;  // ssasr-nx (batch 5 N23): under the chain's lock, read by CaptureDelta
+  g_capture_full_check = true;  // pgr4-nx (A/B 543): every read chunk compared
+  DrawCapture *capture = CaptureDelta(device_va, call);
+  g_capture_big_next = false;
+  g_capture_full_check = false;
+  if (!capture)
+    return true;
+  DeferredDraw now = draw;
+  now.capture = capture;
+  std::lock_guard lock(g_deferred_mutex);
+  DeferredDraw none;  // (taken out above)
+  g_deferred.Put(device_va, now, none);
+  g_delta.deferred_device = device_va;  // blur-nx (2026-11-13, #51): cleared when FlushDeferredVertices queues it
+  return true;
+}
+
+// renut-ultimate (2026-12-18, A/B 749): QueueDraw's inline first looks of the two hooks' fast paths, for the other hooks (port
+// 1418: one text for them).
+[[gnu::always_inline]] inline const DrawHot &HookFirstLooks(u32 device_va) {
+  const DrawHot &hot = DrawHotNow();
+  if (!(g_host_round.inline_rc && hot.inline_ok && VerticesWaitingNone(device_va)))
+    FlushDeferredVertices(device_va);
+  if (!(g_host_round.inline_rc && g_delta.ready_inline.load(std::memory_order_relaxed) && CallbacksWaitingNone()))
+    RunReadyCallbacks();
+  return hot;
+}
+
+// Port 1591 (memory round 3, 2026-12-27; renut_draw_lookups_ahead, A/B 646): ShaderReadsOf goes from each shader's address to the registry's
+// byte for it, then to the record's entry, the vertex shader first and then the pixel shader: up to four trips to memory one after
+// the other (console, Katamari's hub: 19 of the drawing thread's 4,700 samples, ~8 us a frame for 40 such draws), and QueueWaitingDraw to
+// the table of binds. All five lines are asked for here at once, at the start of the hook. Only addresses are worked out: a word
+// that is no shader's address asks for some other line.
+static void AskDeferredDraw(u32 device_va) {
+  if (!(native::g_setter_hot.round4 & native::kRound4AskDraw))
+    return;
+  const u8 *const bytes = GuestPtr<const u8>(device_va);
+  if (!bytes) [[unlikely]]
+    return;
+  for (const u32 offset : {d3d::kDeviceOffsetVertexShader, d3d::kDeviceOffsetPixelShader}) {
+    u32 word;
+    std::memcpy(&word, bytes + offset, 4);
+    const u32 va = __builtin_bswap32(word);
+    if (!va || AskShaderRecord(va))  // (port 1640: one line then, which has the entry and the last bind)
+      continue;
+    __builtin_prefetch(GuestPtr<const u8>(va) + offsetof(ShaderRecord, entry));
+    if (offset == d3d::kDeviceOffsetVertexShader)
+      AskLastBinding(va);
+    records::Ask(va);
+  }
+}
+
+// Port 1635 (host code round 2, 2026-12-27): a Begin*Vertices draw into the image ring, in one function: QueueDeferredDraw's, CaptureDeferred's and
+// ClearPending's steps for the switches' usual values (BeginsUsual), its shaders' registers from the kept ones, the whole lines copied in
+// place (three calls of memcpy before), and the call written where it stays ('write'). Under the chain's lock from the looks at the ring
+// on; the draw then waits in its record (WaitingImage). False: nothing of the draw is done, the general way takes it from the start.
+// Port 1636: 'kLooked': QueueBeginUsual has looked at the switches, the size and the device's slot (nothing waits there).
+//   What the general way does that is not here: nothing waits for this device behind the looks (so no draw is replaced; were one put in
+// the map meanwhile, both are queued, this one first); the ring's bytes are written before the shaders are known to have entries: they are
+// free until the record is told of.
+// Port 1639 (host code round 2, 2026-12-27): with 'own' each whole line of the image is made this core's own four lines before it is written, without
+// being read from memory: every byte of it is written here (some 41 lines an image; the render thread's core had them last).
+template <u32 kFrom, u32 kTo>
+[[gnu::always_inline]] inline void CopyLines(u8 *out, const u8 *bytes, bool own) {
+  constexpr u32 kTail = (kTo - kFrom) % kDeltaUnitBytes;
+  static_assert(kFrom % kDeltaUnitBytes == 0 && kFrom < kTo - kTail);
+  const u8 *from = bytes + kFrom;
+  u8 *to = out + kFrom;
+  static_assert(kDeltaUnitBytes == ImageStream::kLine);
+  u8 *const last = out + (kTo - kTail), *ahead = own ? to : last;  // (always in front of 'to')
+  for (u32 k = 0; k < 4 && ahead != last; ++k, ahead += kDeltaUnitBytes)
+    ImageStream::OwnLine(ahead);
+  for (const u8 *const end = bytes + (kTo - kTail); from != end; from += kDeltaUnitBytes, to += kDeltaUnitBytes) {
+    if (ahead != last) {
+      ImageStream::OwnLine(ahead);
+      ahead += kDeltaUnitBytes;
+    }
+    std::memcpy(to, from, kDeltaUnitBytes);
+#if defined(__GNUC__) || defined(__clang__)
+    asm("" : "+r"(from), "+r"(to));  // (else the loop is made a call of memcpy again)
+#endif
+  }
+  if constexpr (kTail != 0)
+    std::memcpy(to, from, kTail);
+}
+// Port 1874 (host code round, 2026-12-28; renut_direct_image_lines): the three pieces of an image in one loop, with the lines to come asked for, four ahead over
+// the pieces' ends: the device's for reading, the image's for writing. With no render thread nothing makes them ready any more (port 1870), and the copy
+// took some 40 cycles a line on the console (half of QueueBeginUsual's samples in Katamari's hub), one miss after the other, the first lines of each
+// piece most of all; the store that lets the lock go then waited for what was still to be written. Behind the last piece the vertex shader's first registers.
+[[gnu::noinline]] static void CopyImageAsked(u8 *out, const u8 *bytes) {
+  constexpr size_t kLine = kDeltaUnitBytes, kEnd = d3d::kDeviceSnapshotSize & ~(kDeltaUnitBytes - 1);
+  static_assert((kDeltaUnreadEnd | kDeltaVertexF | kDeltaTailBegin | kDeltaPrivateUnreadBegin | kDeltaPrivateUnreadEnd) % kDeltaUnitBytes == 0);
+  const auto ask = [&](size_t at) {
+    __builtin_prefetch(bytes + at);
+    __builtin_prefetch(out + at, 1);
+  };
+  const auto piece = [&]<size_t kFrom, size_t kTo, size_t kNext>() {
+    static_assert(kFrom + 4 * kLine < kTo);
+    for (size_t at = kFrom, ahead = kFrom + 4 * kLine; at != kTo; at += kLine, ahead += kLine) {
+      if (ahead == kTo)
+        ahead = kNext;
+#if defined(__GNUC__) || defined(__clang__)
+      asm("" : "+r"(at), "+r"(ahead));  // (else a call of memcpy, as in CopyLines, and both places asked for)
+#endif
+      ask(ahead);
+      std::memcpy(out + at, bytes + at, kLine);
+    }
+  };
+  __builtin_prefetch(out, 1);  // (the head: WritePlainCall)
+  for (size_t at = 0; at < 4 * kLine; at += kLine)
+    ask(kDeltaUnreadEnd + at);
+  piece.template operator()<kDeltaUnreadEnd, kDeltaVertexF, kDeltaTailBegin>();
+  piece.template operator()<kDeltaTailBegin, kDeltaPrivateUnreadBegin, kDeltaPrivateUnreadEnd>();
+  piece.template operator()<kDeltaPrivateUnreadEnd, kEnd, kDeltaVertexF>();
+  if constexpr (kEnd != d3d::kDeviceSnapshotSize)
+    std::memcpy(out + kEnd, bytes + kEnd, d3d::kDeviceSnapshotSize - kEnd);
+}
+template <bool kLooked, typename Write>
+[[gnu::always_inline]] inline bool BeginImage(u32 device_va, u32 vertex_bytes, u32 index_bytes, Write &&write) {
+  if (!kLooked && (!g_host_round.begins_usual || !device_va || uint64_t(vertex_bytes) + index_bytes > kImageUpMost)) [[unlikely]]
+    return false;
+  const u32 slot = VerticesWaitingSlot(device_va);
+  if ((!kLooked && !VerticesWaitingNoneIn(slot)) || LoadWord(g_draw_hot.note_last) != device_va || LoadWord(g_callback_line.waiting) != 0) [[unlikely]]
+    UsualLooksOther(device_va);
+  auto *const device = GuestPtr<d3d::Device>(device_va);
+  const u8 *const bytes = reinterpret_cast<const u8 *>(device);
+  const u32 vs_va = ShaderWord(bytes, d3d::kDeviceOffsetVertexShader), ps_va = ShaderWord(bytes, d3d::kDeviceOffsetPixelShader);
+  (void)AskShaderRecord(vs_va);  // (read behind the copies below)
+  (void)AskShaderRecord(ps_va);
+  DeltaChain &c = g_delta;
+  WaitingImage &waiting = g_waiting_image;
+  const ChainMutex::FastHold lock(c.mutex);
+  if (waiting.device.load(std::memory_order_acquire) != 0 || StackSurfaceBound(bytes)) [[unlikely]]
+    return false;
+  u8 *const out = g_image_stream.Begin();
+  if (!out) [[unlikely]]
+    return false;
+  // (blur-nx #54: without the ranges no draw reads: CaptureDeferred)
+  const bool own = g_image_stream.OwnsLines();  // port 1639
+  if (g_image_stream.AsksLines()) [[likely]] {  // port 1874
+    CopyImageAsked(out, bytes);
+  } else {
+    CopyLines<kDeltaUnreadEnd, kDeltaVertexF>(out, bytes, own);
+    CopyLines<kDeltaTailBegin, kDeltaPrivateUnreadBegin>(out, bytes, own);
+    CopyLines<kDeltaPrivateUnreadEnd, d3d::kDeviceSnapshotSize>(out, bytes, own);
+  }
+  const ShaderCacheEntry *const vs = ShaderEntryOf(vs_va, RecordKind::VertexShader), *const ps = ShaderEntryOf(ps_va, RecordKind::PixelShader);
+  if (vs == kEntryUnknown || ps == kEntryUnknown) [[unlikely]]
+    return false;
+  // ClearPending's steps, which has their story.
+  if (device == c.device.load(std::memory_order_relaxed)) {
+    c.vs |= d3d::PendingVertexGroups(device);
+    c.ps |= d3d::PendingPixelGroups(device);
+  }
+  if (!c.skip_guard.load(std::memory_order_relaxed)) [[unlikely]]  // (the guard has retired: nothing to fold)
+    g_layout_guard.Fold(device, d3d::PendingVertexGroups(device), d3d::PendingPixelGroups(device));
+  uint64_t tags = 0, by_marks = 0;
+  if (const uint64_t states = d3d::PendingMask(device, 2), fetch = d3d::PendingMask(device, 3), misc = d3d::PendingMask(device, 4);
+      states | fetch | misc)
+    tags = native::TagChunks(states, fetch, misc, true);
+  const native::SetterHot &sh = native::g_setter_hot;
+  // Port 1638: what is marked from here on has changed since this image (JoinByMarks). Port 1891: also before the frame's first plain draw, which
+  // takes the whole device and all marks (TakeDeltaMarks): it does not matter to it which of the two words they are in.
+  if (LoadWord(c.joins) != 0 && sh.dev_va == device_va) [[likely]] {
+    native::TouchSlot &slot_marks = native::g_touch[sh.dev_slot];
+    slot_marks.before |= slot_marks.chunks | tags;
+    slot_marks.chunks = 0;
+    by_marks = LoadWord(c.usual_va) == device_va ? kByMarks : kByMarks | kEarlyImage;
+  } else if (tags) {
+    native::g_touch[device_va == sh.dev_va ? sh.dev_slot : native::TouchSlotOf(device_va)].chunks |= tags;
+  }
+  native::ClearDeviceMasks(device);
+  // (each stage's words before the other's are looked up: both may want one place)
+  const auto constants = [&](const ShaderCacheEntry *entry, u32 from) {
+    const KeptReads &reads = KeptReadsOf(entry);
+    if (g_image_stream.marked) [[unlikely]]  // (renut_draw_stream_verify)
+      CheckKeptReads(reads);
+    const uint64_t groups = reads.groups;
+    waiting.constants += reads.group_bytes / kDeltaUnitBytes;
+    waiting.registers += reads.count;
+    CopyGroups(out + from, bytes + from, groups, own);
+    return groups;
+  };
+  const uint64_t vs_groups = constants(vs, kDeltaVertexF), ps_groups = constants(ps, kDeltaPixelF);
+  // The head, where the image has nothing; its last words at the flush (QueueWaitingImage).
+  ImageDraw *const image = reinterpret_cast<ImageDraw *>(out);
+  write(image->call);
+  image->vs = vs;
+  image->ps = ps;
+  image->vs_groups = vs_groups;
+  image->ps_groups = ps_groups;
+  image->hash = by_marks;
+  image->up_bytes = vertex_bytes;
+  image->number = index_bytes;
+  if constexpr (!kLooked)
+    ++g_images_told.asked;
+  g_vertices_waiting[slot].image.store(1, std::memory_order_relaxed);  // (before the device: whoever takes the draw then stores the 0 last)
+  waiting.device.store(device_va, std::memory_order_release);
+  return true;
+}
+
+[[gnu::noinline]] static void QueueDeferredOther(u32 device_va, const DrawCall &call, const u8 *scratch, u32 bytes, const u8 *index_scratch,
+                                                 u32 index_bytes) {
+  AskDeferredDraw(device_va);  // port 1591
   NoteDrawer(device_va);  // blur-nx (2026-11-13, M-31's census)
-  FlushDeferredVertices(device_va);
-  RunReadyCallbacks();
+  const DrawHot &hot = HookFirstLooks(device_va);
+  const bool deltas = DeltasOn();
+  DeferredDraw draw{nullptr, scratch, bytes, index_scratch, index_bytes};
   // banjo-nx (2026-10-20, from futari-nx, banjo_renut_deferred_chain): a Begin*Vertices draw of the chain too. Made under
   // the chain's lock and queued by FlushDeferredVertices under it as well, before any other draw of the device is made
   // (every hook flushes its device's deferred draw first), so the render thread still applies the chain in order. A
@@ -5168,105 +7774,470 @@ void QueueDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u
   // pgr4-nx (2026-12-09, the 20 ms goal; A/B 543): with banjo_renut_deferred_chain on, A/B 543's off half makes the whole
   // capture below as before (decided here, where the draw is captured; FlushDeferredVertices takes the chain's lock for
   // either kind while the key is on, so both kinds are queued in order).
-  if (DeltasOn() && DeferredChainOn() && scratch && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 543) {
-    std::unique_lock<ChainMutex> chain(g_delta.mutex);
-    if (g_delta.deferred_device && g_delta.deferred_device != device_va) {
-      ++g_delta.cross;  // blur-nx (2026-11-13, #51): the whole capture below
-    } else {
-      {
-        std::lock_guard lock(g_deferred_mutex);
-        auto it = g_deferred.find(device_va);
-        if (it != g_deferred.end()) {
-          // One not flushed (FlushDeferredVertices above queued it, so none is expected): dropped as the original
-          // replaced it; its delta never reaches the render thread, so the chain rebases.
-          it->second.capture->staged = false;  // ssasr-nx (the thread batch T1): never finished, never queued
-          g_capture_pool.Give(it->second.capture);
-          g_deferred.erase(it);
-          DeferredOf(device_va).fetch_sub(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
-          g_deferred_count.store(g_deferred.size(), std::memory_order_release);
-          g_delta.device.store(nullptr, std::memory_order_relaxed);
-        }
-      }
-      g_capture_big_next = true;  // ssasr-nx (batch 5 N23): under the chain's lock, read by CaptureDelta
-      g_capture_full_check = true;  // pgr4-nx (A/B 543): every read chunk compared
-      DrawCapture *capture = CaptureDelta(device_va, call);
-      g_capture_big_next = false;
-      g_capture_full_check = false;
-      if (!capture)
-        return;
-      std::lock_guard lock(g_deferred_mutex);
-      if (!g_deferred.count(device_va))
-        DeferredOf(device_va).fetch_add(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
-      g_deferred[device_va] = {capture, scratch, bytes, index_scratch, index_bytes};
-      g_deferred_count.store(g_deferred.size(), std::memory_order_release);
-      g_delta.deferred_device = device_va;  // blur-nx (2026-11-13, #51): cleared when FlushDeferredVertices queues it
+  if (deltas && DeferredChainOn() && scratch && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 543) [[unlikely]] {
+    if (QueueDeferredChain(device_va, call, draw))
       return;
-    }
   }
-  DrawCapture *capture = nullptr;
-  {
+  if (deltas) [[likely]] {
     // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas): a whole capture (queued later than made: outside the chain), whose dirty
     // constant groups ClearPending hands to the chain's next delta.
-    std::unique_lock<ChainMutex> chain;
-    if (DeltasOn())
-      chain = std::unique_lock<ChainMutex>(g_delta.mutex);
-    capture = CaptureDeferred(device_va, call);  // blur-nx (2026-11-13, #13): Capture unless narrowed
-    if (DeltasOn())
-      ++g_delta.whole;
+    const ChainMutex::Hold chain(g_delta.mutex);
+    draw.capture = CaptureDeferred(device_va, call, true, hot);  // blur-nx (2026-11-13, #13): Capture() unless narrowed
+    ++g_delta.whole;
+  } else {
+    draw.capture = CaptureDeferred(device_va, call, false, hot);
   }
-  if (!capture)
+  if (!draw.capture)
     return;
   if (!scratch) {
-    g_capture_pool.Give(capture);
+    g_capture_pool.Give(draw.capture);
     return;
   }
-  std::lock_guard lock(g_deferred_mutex);
-  if (!g_deferred.count(device_va))
-    DeferredOf(device_va).fetch_add(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
-  DeferredDraw &slot = g_deferred[device_va];
-  g_capture_pool.Give(slot.capture);  // one not flushed (the original replaced it the same way)
-  slot = {capture, scratch, bytes, index_scratch, index_bytes};
-  g_deferred_count.store(g_deferred.size(), std::memory_order_release);
+  const ChainMutex::Hold lock(g_deferred_mutex);
+  DeferredDraw old;
+  if (g_deferred.Put(device_va, draw, old)) [[unlikely]]  // one not flushed (the original replaced it the same way)
+    g_capture_pool.Give(old.capture);
+}
+void QueueDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u32 bytes, const u8 *index_scratch, u32 index_bytes) {
+  if (!scratch || !BeginImage<false>(device_va, bytes, index_bytes, [&](DrawCall &to) {
+        to = call;
+        to.up_vertices = scratch;
+        to.up_indices = index_scratch;
+      })) [[unlikely]]
+    QueueDeferredOther(device_va, call, scratch, bytes, index_scratch, index_bytes);
+}
+// Port 1636: from the hook's own way, for a device that has found the renderer ready, no declaration of the game's own and its scratch memory:
+// so it stays until NoPlainDraws or PausePlainDraws (their change is stored first, then the word is; here the word first, then the look at the
+// change: one of the two sees the other's), or until the switches are others (RefreshDrawHot).
+[[gnu::noinline]] void KeepBeginWay(u32 device_va, u32 scratch, u32 scratch_bytes) {
+  WaitingImage &waiting = g_waiting_image;
+  const uint64_t way = uint64_t(scratch) << 32 | device_va;
+  if (LoadWord(waiting.way) == way || !g_host_round.begins_usual || !device_va || !scratch || banjo::renut_gpu::g_ab_off_plain == 1134 ||
+      RecordsNow(GuestPtr<const u8>(device_va)))
+    return;  // (kept already: a draw that may join the waiting one comes this way)
+  waiting.scratch_bytes.store(std::min(scratch_bytes, kImageUpMost), std::memory_order_relaxed);  // (always the same)
+  waiting.way.store(way, std::memory_order_release);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (g_no_plain_draws.load(std::memory_order_relaxed) || render_thread::UnseenDevice() == device_va || !g_host_round.begins_usual) [[unlikely]]
+    waiting.way.store(0, std::memory_order_relaxed);
 }
 
-void FlushDeferredVertices(u32 device_va) {
+// (port 1638: apart, for a draw that does not join the one that waits: 'device' says kImageQueued already)
+[[gnu::noinline]] static void PushTakenImage(u32 device_va) {
+  WaitingImage &waiting = g_waiting_image;
+  g_vertices_waiting[VerticesWaitingSlot(device_va)].image.store(0, std::memory_order_relaxed);
+  ImageDraw &draw = *reinterpret_cast<ImageDraw *>(g_image_stream.Begun());
+  if (const u32 joins = u32(draw.hash)) {
+    g_immediate_joined.store(g_immediate_joined.load(std::memory_order_relaxed) + joins, std::memory_order_relaxed);
+    g_joined_by_marks.store(g_joined_by_marks.load(std::memory_order_relaxed) + joins, std::memory_order_relaxed);
+    if (draw.hash & kEarlyImage)  // port 1891
+      g_joined_early.store(g_joined_early.load(std::memory_order_relaxed) + joins, std::memory_order_relaxed);
+  }
+  const u8 *const scratch = draw.call.up_vertices, *const index_scratch = draw.call.up_indices;
+  const u32 bytes = draw.up_bytes, index_bytes = draw.number;
+  u8 *const up = reinterpret_cast<u8 *>(&draw) + kImageUpAt;
+  u32 used = 0;
+  draw.call.up_vertices = draw.call.up_indices = nullptr;
+  if (bytes) [[likely]] {
+    std::memcpy(up, scratch, bytes);
+    draw.call.up_vertices = up;
+    used = bytes;
+  }
+  if (index_scratch && index_bytes) {
+    const u32 at = (used + 63u) & ~63u;
+    std::memcpy(up + at, index_scratch, index_bytes);
+    draw.call.up_indices = up + at;
+    std::memset(up + used, 0, at - used);  // (the bytes between: for the hash)
+    used = at + index_bytes;
+  }
+  draw.up_bytes = used;
+  const uint64_t end = draw.end = g_image_stream.EndOf(kImageUpAt + used);
+  draw.number = ++waiting.number;
+  waiting.bytes += uint64_t(bytes) + index_bytes;
+  if (g_image_stream.marked) [[unlikely]] {
+    draw.end = end | kHashed;
+    draw.hash = ImageHash(draw);
+  }
+  g_image_stream.Commit(end);
+  void *const item = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(&draw) | kImageTag);
+  render_thread::QueuePrefetchedPlain(item, &draw, &RunCaptureItem, item, render_thread::kNarrowedImageBytes);
+  waiting.device.store(0, std::memory_order_release);
+}
+// Port 1631: a waiting image's vertices and indices into its record, and the record queued. Whoever made its device kImageQueued has it, and the
+// ring's end, to itself until the 0 behind the push, so that images are pushed in the ring's order.
+// Port 1635: the draw that waits (WaitingImage) if it is this device's. The change is an exchange without an order of its own and a fence for
+// the loads behind it: with an acquiring one it would have waited for all the stores of the image itself (see WaitingImage).
+[[gnu::noinline]] static void QueueWaitingImage(u32 device_va) {
+  if (g_vertices_waiting[VerticesWaitingSlot(device_va)].image.load(std::memory_order_relaxed) == kWaitsHeld) [[likely]]
+    return QueueBegun(device_va);  // tabletennis-nx (2026-12-29)
+  WaitingImage &waiting = g_waiting_image;
+  u32 now = waiting.device.load(std::memory_order_relaxed);
+  if (now != device_va || !device_va || !waiting.device.compare_exchange_strong(now, kImageQueued, std::memory_order_relaxed)) [[unlikely]]
+    return;  // (none, another device's of the same slot, or another thread queues it)
+  std::atomic_thread_fence(std::memory_order_acquire);
+  PushTakenImage(device_va);
+}
+
+// Port 1760 (svr2007-nx, seaman-271, 2026-12-27; immediate_run_rule.h): the waiting draw of the image ring grows by this one. The
+// record is still ours (taken and committed only by the next hook that flushes, which every hook but this one
+// does first), so its image is what the state is compared with: no copy of the device is kept for it. A draw in a pooled capture
+// (surface headers of the guest's stack, the ring off or full) takes no other: what those point to is not in the device.
+constexpr ImmediateStateLayout kImmediateLayout{kDeltaUnreadEnd,          kDeltaVertexF,          kDeltaPixelF,           kDeltaTailBegin,
+                                                kDeltaPrivateUnreadBegin, kDeltaPrivateUnreadEnd, d3d::kDeviceSnapshotSize};
+u32 JoinImmediateRun(u32 device_va, const DrawCall &call, u32 bytes, u32 scratch_bytes) {
+  // (None waits: the first draw after any other call. That is all this costs a game that makes no such runs.)
+  if (!VerticesWaitInImage(device_va)) [[likely]]
+    return 0;
+  if (g_vertices_waiting[VerticesWaitingSlot(device_va)].image.load(std::memory_order_relaxed) == kWaitsHeld)
+    return 0;  // tabletennis-nx (2026-12-29): no image to compare with (JoinBegun is that way's); the caller's next step queues it
+  static std::atomic<int8_t> latch{0};
+  if (!::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(renut_merge_immediate_draws)); }) ||
+      banjo::renut_gpu::g_ab_off_plain == 1210)
+    return 0;
+  if (!RunListVertices(call.primitive) || call.indexed || call.tessellation)
+    return 0;
+  // Before the look, as before a capture: a callback of the game may call Direct3D, whose hook then queues the draw that waits.
+  if (!(g_host_round.inline_rc && g_delta.ready_inline.load(std::memory_order_relaxed) && CallbacksWaitingNone()))
+    RunReadyCallbacks();
+  const u8 *const device = GuestPtr<const u8>(device_va);
+  if (!device)
+    return 0;
+  const auto shader = [device](u32 offset, RecordKind kind, bool &none) -> const ShaderRecord * {
+    u32 word;
+    std::memcpy(&word, device + offset, 4);
+    none = word == 0;
+    return none ? nullptr : ShaderRecordAt(__builtin_bswap32(word), kind);
+  };
+  bool no_vs, no_ps;
+  const ShaderRecord *const vs = shader(d3d::kDeviceOffsetVertexShader, RecordKind::VertexShader, no_vs);
+  const ShaderRecord *const ps = shader(d3d::kDeviceOffsetPixelShader, RecordKind::PixelShader, no_ps);
+  if (!vs || (!ps && !no_ps) || __atomic_load_n(&vs->draw_summary.reads_vertex_id, __ATOMIC_RELAXED) != 0)
+    return 0;
+  // Port 1635: the draw is this thread's while its device says kImageQueued, as for the flush.
+  WaitingImage &waiting = g_waiting_image;
+  u32 now = device_va;
+  if (!waiting.device.compare_exchange_strong(now, kImageQueued, std::memory_order_relaxed))
+    return 0;
+  std::atomic_thread_fence(std::memory_order_acquire);
+  ImageDraw &draw = *reinterpret_cast<ImageDraw *>(g_image_stream.Begun());
+  u32 at = 0;
+  if (!draw.call.up_indices && !draw.call.indexed && !draw.call.tessellation && draw.vs == vs->entry && draw.ps == (ps ? ps->entry : nullptr))
+    at = ImmediateRunAt({draw.call.primitive, draw.call.count, draw.call.up_stride, draw.call.own_declaration}, draw.up_bytes,
+                        {call.primitive, call.count, call.up_stride, call.own_declaration}, std::min(kImageUpMost, scratch_bytes));
+  if (at && !SameImmediateState(kImmediateLayout, reinterpret_cast<const u8 *>(&draw), device, draw.vs_groups, draw.ps_groups))
+    at = 0;
+  if (at) {
+    draw.up_bytes += bytes;
+    draw.call.count += call.count;
+    draw.call.up_vertex_count = draw.call.count;
+    g_immediate_joined.store(g_immediate_joined.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+  waiting.device.store(device_va, std::memory_order_release);  // (it waits again)
+  return at;
+}
+
+// Port 1638 (host code round 2, 2026-12-27): JoinImmediateRun's answer for a device whose draws go the usual way and whose image was made there
+// (kByMarks): the state is what the image has unless something was marked since. It compared the image with the device each time, 2.6 KB
+// of either, some 80 cache lines, behind the general way of the hook. Now the hook's kept way asks: the marks since the image, the dirty tags
+// and constant groups the game's inline code leaves, the chunks known to change unmarked (DeltaChain::always), and compares those chunks
+// and groups only. It is what every other draw trusts to find its delta (MarkedDelta<true>), and as there the whole is compared now and
+// then: the draws that come to every 64th image, all of them with renut_draw_stream_verify; a difference takes the way back for the run.
+//   0: not to be told here (nothing is done: the general way asks); kJoinsNot: another state, and the draw that waited is
+// queued; else where the draw's vertices go behind the waiting ones, which it has joined.
+constexpr u32 kJoinsNot = ~0u;
+[[gnu::cold, gnu::noinline]] static bool JoinIsWhole(const ImageDraw &draw, const u8 *bytes) {
+  g_joins_checked.store(g_joins_checked.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  if (SameImmediateState(kImmediateLayout, reinterpret_cast<const u8 *>(&draw), bytes, draw.vs_groups, draw.ps_groups)) [[likely]]
+    return true;
+  g_join_marks_failed.store(true, std::memory_order_relaxed);
+  g_delta.joins.store(0, std::memory_order_relaxed);
+  RGPU_WARN("[renut] renut_join_by_marks: the device changed with no mark between two Begin*Vertices draws: they are compared whole from now on");
+  return false;
+}
+// (the vertex shader is the waiting image's: its word lies in a chunk that has not changed)
+// Port 1842 (host code round 2, 2026-12-27): ShaderWord's answer is the address already; swapped once more it was no shader's, and no draw joined.
+[[gnu::noinline]] static bool FirstJoin(const ImageDraw &draw, const u8 *bytes) {
+  const ShaderRecord *const vs = ShaderRecordAt(ShaderWord(bytes, d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  return vs && vs->entry == draw.vs && __atomic_load_n(&vs->draw_summary.reads_vertex_id, __ATOMIC_RELAXED) == 0;
+}
+// The dirty groups (bit 63 - group) that the image holds (bit group) are as it has them.
+[[gnu::always_inline]] inline bool SameDirtyGroups(uint64_t dirty, uint64_t held, const u8 *image, const u8 *bytes) {
+  while (dirty) {
+    const u32 group = u32(std::countl_zero(dirty));
+    dirty &= ~((uint64_t(1) << 63) >> group);
+    if ((held >> group & 1) && banjo::renut_gpu::Line64Differs(bytes + group * kDeltaUnitBytes, image + group * kDeltaUnitBytes, true))
+      return false;
+  }
+  return true;
+}
+[[gnu::cold, gnu::noinline]] static u32 JoinRefused(JoinRefusal why) {  // port 1891: counted for the 10 s report
+  g_joins_refused[why].store(g_joins_refused[why].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  return 0;
+}
+// Port 1891 (2026-12-28; A/B 1295): the marks hold without the chain's usual way, which a frame's first plain draw brings back: what they are
+// trusted for is that every change since the image is marked, tagged, dirty or always compared, and that does not end at the Swap. In
+// Katamari's levels and menus none of these draws was ever told here (in the hub all are); the 10 s report says why one is not.
+//   The device's own declaration (own_word: SetFVF writes it with no mark, port 601): its chunks and the declaration's word are compared here,
+// and nothing is noted for the plain draws, which would each compare them from then on.
+//   A callback that waits: run where it is ready, as JoinImmediateRun did; one that calls Direct3D has queued the waiting draw, which is looked at
+// behind it.
+[[gnu::noinline]] static u32 JoinByMarks(u32 device_va, const u8 *bytes, u32 primitive, u32 count, u32 stride, u32 vertex_bytes) {
+  const DeltaChain &c = g_delta;
+  WaitingImage &waiting = g_waiting_image;
+  if (LoadWord(g_callback_line.waiting) != 0) [[unlikely]] {
+    if (!(LoadWord(c.joins) & kJoinKept))
+      return JoinRefused(kJoinCallbacks);
+    RunReadyCallbacks();
+  }
+  const u8 joins = LoadWord(c.joins);
+  if (!joins || native::g_setter_hot.dev_va != device_va) [[unlikely]]
+    return JoinRefused(kJoinNoMarks);
+  if (!VerticesWaitInImageAlone(VerticesWaitingSlot(device_va))) [[unlikely]]
+    return JoinRefused(kJoinOtherWait);
+  u32 declaration;
+  std::memcpy(&declaration, bytes + d3d::kDeviceOffsetVertexDeclaration, 4);
+  uint64_t always = c.always;
+  if (declaration == c.own_word) [[unlikely]] {
+    if (!(joins & kJoinKept))
+      return JoinRefused(kJoinOwnDeclaration);
+    always |= kOwnDeclarationBits;
+  }
+  u32 now = device_va;  // (the draw is this thread's while its device says kImageQueued, as for the flush)
+  if (!waiting.device.compare_exchange_strong(now, kImageQueued, std::memory_order_relaxed)) [[unlikely]]
+    return 0;
+  std::atomic_thread_fence(std::memory_order_acquire);
+  ImageDraw &draw = *reinterpret_cast<ImageDraw *>(g_image_stream.Begun());
+  if (!(draw.hash & kByMarks)) [[unlikely]] {
+    waiting.device.store(device_va, std::memory_order_release);
+    return JoinRefused(kJoinImageUnmarked);
+  }
+  const u8 *const image = reinterpret_cast<const u8 *>(&draw);
+  const auto *const device = reinterpret_cast<const d3d::Device *>(bytes);
+  u32 at = 0;
+  if (!draw.call.up_indices && !draw.call.indexed && !draw.call.tessellation)
+    at = ImmediateRunAt({draw.call.primitive, draw.call.count, draw.call.up_stride, draw.call.own_declaration}, draw.up_bytes,
+                        {primitive, count, stride, 0}, LoadWord(waiting.scratch_bytes));
+  const uint64_t named = ((native::g_touch[native::g_setter_hot.dev_slot].chunks |
+                           native::TagChunks(d3d::PendingMask(device, 2), d3d::PendingMask(device, 3), d3d::PendingMask(device, 4), true)) &
+                          kReadTouchBits) |
+                         always;
+  if (!at || (named && DifferingChunks(named, bytes, image, true)) ||
+      !SameDirtyGroups(d3d::PendingVertexGroups(device), draw.vs_groups, image + kDeltaVertexF, bytes + kDeltaVertexF) ||
+      !SameDirtyGroups(d3d::PendingPixelGroups(device), draw.ps_groups, image + kDeltaPixelF, bytes + kDeltaPixelF) ||
+      (!u32(draw.hash) && !FirstJoin(draw, bytes)) ||
+      ((g_image_stream.marked || waiting.number % 64 == 0) && !JoinIsWhole(draw, bytes))) {
+    PushTakenImage(device_va);
+    return kJoinsNot;
+  }
+  draw.up_bytes += vertex_bytes;
+  draw.call.count += count;
+  draw.call.up_vertex_count = draw.call.count;
+  ++draw.hash;  // (fewer than there are vertices in a run: kRunMostVertices)
+  waiting.device.store(device_va, std::memory_order_release);  // (it waits again)
+  return at;
+}
+// tabletennis-nx (2026-12-29, tt_begin_held): JoinByMarks for a draw that waits in the draw stream: where this one's vertices go behind its own, or 0.
+// Its record has taken the marks, so what is marked now has changed since. A chunk that the record has is compared with the record; one that it does
+// not have was as the draw before left it, which nothing here knows: no join (a draw each, the same picture). So too for the constant groups, but for
+// those that the shaders do not read: they stay marked for the next record. No look at the whole now and then: what is trusted here is what the
+// next record would be made of (TakeNamed), and the sparse check looks after that (CheckUnmarkedStream).
+[[gnu::cold, gnu::noinline]] static bool GroupsUnread(const u8 *bytes, uint64_t vs, uint64_t ps) {  // (masks as TakeNamed's: bit 63 - group)
+  const ShaderCacheEntry *const v = ShaderEntryOf(ShaderWord(bytes, d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  const ShaderCacheEntry *const p = ShaderEntryOf(ShaderWord(bytes, d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  if (v == kEntryUnknown || p == kEntryUnknown)
+    return false;
+  for (; vs; vs &= vs - 1)
+    if (KeptReadsOf(v).groups >> (63 - std::countr_zero(vs)) & 1)
+      return false;
+  for (; ps; ps &= ps - 1)
+    if (KeptReadsOf(p).groups >> (63 - std::countr_zero(ps)) & 1)
+      return false;
+  return true;
+}
+// Those of 'dirty' that the record does not have as they are now.
+[[gnu::always_inline]] inline uint64_t GroupsOther(uint64_t dirty, uint64_t has, const u8 *record, const u8 *now) {
+  uint64_t other = dirty & ~has;
+  for (uint64_t m = dirty & has; m; m &= m - 1) {
+    const uint64_t bit = m & (0 - m);
+    if (banjo::renut_gpu::Line64Differs(now + size_t(63 - std::countr_zero(m)) * kDeltaUnitBytes, record + held_record::GroupAt(has, bit), true))
+      other |= bit;
+  }
+  return other;
+}
+[[gnu::cold, gnu::noinline]] static void CheckBegunJoin(const StreamDraw &draw, const u8 *bytes) {  // (tt_begin_held_verify)
+  g_direct_checked.fetch_add(1, std::memory_order_relaxed);
+  const ShaderCacheEntry *const v = ShaderEntryOf(ShaderWord(bytes, d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  const ShaderCacheEntry *const p = ShaderEntryOf(ShaderWord(bytes, d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  const uint64_t vs_groups = v != kEntryUnknown ? KeptReadsOf(v).groups : ~uint64_t(0), ps_groups = p != kEntryUnknown ? KeptReadsOf(p).groups : ~uint64_t(0);
+  if (SameImmediateState(kImmediateLayout, HeldDeviceOf(draw.number), bytes, vs_groups, ps_groups))
+    return;
+  if (g_direct_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+    RGPU_WARN("[renut] tt_begin_held_verify: DIFFERENCE: a Begin*Vertices draw joined one of another state");
+}
+[[gnu::noinline]] static u32 JoinBegun(DeltaChain &c, const u8 *bytes, u32 primitive, u32 count, u32 stride) {
+  StreamDraw &draw = BegunDraw();
+  const u32 has = draw.call.count * draw.call.up_stride;
+  const u32 at = !LoadWord(c.joins) ? 0
+                                    : ImmediateRunAt({draw.call.primitive, draw.call.count, draw.call.up_stride, 0}, has, {primitive, count, stride, 0},
+                                                     std::min(LoadWord(g_waiting_image.scratch_bytes), kStreamOwnMost));
+  if (!at)
+    return 0;
+  u32 declaration;
+  std::memcpy(&declaration, bytes + d3d::kDeviceOffsetVertexDeclaration, 4);
+  if (declaration == c.own_word) [[unlikely]]  // (written with no mark: OwnDeclarationMet)
+    return 0;
+  const auto *const device = reinterpret_cast<const d3d::Device *>(bytes);
+  const native::TouchSlot &marks = native::g_touch[native::g_setter_hot.dev_slot];
+  const u8 *const body = reinterpret_cast<const u8 *>(&draw + 1), *const record = body + sizeof(Named);
+  const Named &n = *reinterpret_cast<const Named *>(body);
+  const uint64_t changed = ((marks.chunks | marks.before |
+                             native::TagChunks(d3d::PendingMask(device, 2), d3d::PendingMask(device, 3), d3d::PendingMask(device, 4), true)) &
+                            kReadTouchBits) |
+                           c.always;
+  if (changed & ~n.named)
+    return 0;
+  for (uint64_t m = changed; m; m &= m - 1) {
+    const uint64_t bit = m & (0 - m);
+    const u32 b = u32(std::countr_zero(m));
+    const u8 *const now = bytes + TouchBitOffset(b), *const then = record + held_record::ChunkAt(n.named, bit);
+    if (bit == kShortTouchBit ? std::memcmp(now, then, kShortTouchBytes) != 0 : banjo::renut_gpu::Line64Differs(now, then, true))
+      return 0;
+  }
+  const u8 *const groups = record + held_record::ChunkBytes(n.named, kShortTouchBit, kShortTouchBytes);
+  const uint64_t vs = GroupsOther(c.vs | d3d::PendingVertexGroups(device), n.vs, groups, bytes + kDeltaVertexF);
+  const uint64_t ps = GroupsOther(c.ps | d3d::PendingPixelGroups(device), n.ps, groups + size_t(std::popcount(n.vs)) * kDeltaUnitBytes, bytes + kDeltaPixelF);
+  if ((vs | ps) && !GroupsUnread(bytes, vs, ps))
+    return 0;
+  if (!draw.binding) {  // (the vertex shader is the waiting draw's: its word lies in a chunk that has not changed; as FirstJoin)
+    const ShaderRecord *const shader = ShaderRecordAt(ShaderWord(bytes, d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+    if (!shader || __atomic_load_n(&shader->draw_summary.reads_vertex_id, __ATOMIC_RELAXED) != 0)
+      return 0;
+  }
+  if (draw.end & kHeldVerified) [[unlikely]]
+    CheckBegunJoin(draw, bytes);
+  draw.call.count += count;
+  draw.call.up_vertex_count = draw.call.count;
+  ++draw.binding;
+  return at;
+}
+// The whole of such a Begin, with both locks taken once: the one that waits is joined or put into the list, and this one begun. The address of its
+// vertices; 0: it goes the other way (the draw that waited may be queued then: the other way finds none).
+[[gnu::noinline, gnu::hot]] static u32 QueueBeginHeld(u32 device_va, u32 primitive, u32 count, u32 stride, u32 vertex_bytes, u32 scratch) {
+  DeltaChain &c = g_delta;
+  WaitingImage &waiting = g_waiting_image;
+  const render_thread::PushLook &look = render_thread::g_push_look;
+  const u32 slot = VerticesWaitingSlot(device_va);
+  if (!LoadWord(look.hold_both) || LoadWord(g_callback_line.waiting) != 0 || LoadWord(g_draw_hot.note_last) != device_va || vertex_bytes > kStreamOwnMost ||
+      !(VerticesWaitingNoneIn(slot) || VerticesWaitBegunAlone(slot))) [[unlikely]]
+    return 0;
+  const direct::Key me = direct::ThisThreadKey();
+  if (!c.mutex.door.TryBoth(me)) [[unlikely]]
+    return 0;
+  ChainMutex::BothHold lock(c.mutex);
+  const native::SetterHot &sh = native::g_setter_hot;
+  if (LoadWord(c.usual_va) != device_va || !HeldLooks(c) || sh.dev_va != device_va || !render_thread::HeldMayFollow(look)) [[unlikely]]
+    return 0;
+  u8 *const bytes = sh.dev_bytes;
+  // The inline end: m_pRing = [device + kDeviceOffsetVerticesRingEnd].
+  const auto ring_end = [bytes] { std::memcpy(bytes + d3d::kDeviceOffsetVerticesRingEnd, bytes + offsetof(d3d::Device, m_pRing), 4); };
+  if (waiting.device.load(std::memory_order_acquire) != 0) {
+    if (VerticesWaitBegunAlone(slot) && waiting.device.load(std::memory_order_relaxed) == device_va) [[likely]]
+      if (const u32 at = JoinBegun(c, bytes, primitive, count, stride)) {
+        ring_end();
+        return scratch + at;
+      }
+    // (a full row has been run and the turn given back: the chain's lock is all that the record needs)
+    const Begun before = PutBegun(slot, device_va, me);
+    lock.turn_gone = before == Begun::kTurnGone;
+    if (before != Begun::kPut && !(lock.turn_gone && LoadWord(c.usual_va) == device_va && HeldLooks(c))) [[unlikely]]
+      return 0;
+  }
+  StreamDraw *const draw = lock.turn_gone ? HeldPlaceAlone(bytes) : HeldPlaceFor<true>(bytes);
+  if (!draw) [[unlikely]]
+    return 0;
+  ring_end();
+  WritePlainCall(draw->call, primitive, 0, count, 0, false);
+  draw->call.up_vertices = GuestPtr<const u8>(scratch);
+  draw->call.up_stride = stride;
+  draw->call.up_vertex_count = count;
+  draw->end = WriteHeldMarks(c, draw, bytes);
+  draw->binding = 0;
+  draw->number = c.stream_draws;
+  if (BeginHeldVerifyOn()) [[unlikely]]
+    KeepHeldDevice(draw, bytes);
+  g_vertices_waiting[slot].image.store(kWaitsHeld, std::memory_order_relaxed);
+  waiting.device.store(device_va, std::memory_order_relaxed);
+  return scratch;
+}
+bool BeginHeldOn() {
+  static std::atomic<int8_t> latch{0};
+  return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(tt_begin_held)); });
+}
+// Port 1635: BeginVertices' draw from the hook's arguments (no declaration of the game's own): the call is written once, where it stays.
+// Port 1636: the whole hook for a device whose way is kept; 0: not such a draw, and nothing done.
+[[gnu::hot]] u32 QueueBeginUsual(u32 device_va, u32 primitive, u32 count, u32 stride) {
+  const WaitingImage &waiting = g_waiting_image;
+  const uint64_t way = LoadWord(waiting.way), bytes = uint64_t(count) * stride;
+  if (u32(way) != device_va || !way || bytes - 1 >= LoadWord(waiting.scratch_bytes)) [[unlikely]]  // (none kept, or a size of 0 or past it)
+    return 0;
+  if (g_delta.holds && BeginHeldOn()) [[likely]] {  // tabletennis-nx (2026-12-29)
+    if (const u32 at = !banjo::renut_gpu::TtAbOn(100401) ? 0 : QueueBeginHeld(device_va, primitive, count, stride, u32(bytes), u32(way >> 32))) [[likely]]
+      return at;
+    if (g_vertices_waiting[VerticesWaitingSlot(device_va)].image.load(std::memory_order_relaxed) == kWaitsHeld)
+      QueueBegun(device_va);  // (an image comes behind it)
+  }
+  u8 *const device = GuestPtr<u8>(device_va);
+  if (!VerticesWaitingNoneIn(VerticesWaitingSlot(device_va))) {  // (one waits: this one may join it)
+    const u32 at = JoinByMarks(device_va, device, primitive, count, stride, u32(bytes));  // port 1638
+    if (at - 1 < kJoinsNot - 1) {
+      std::memcpy(device + d3d::kDeviceOffsetVerticesRingEnd, device + offsetof(d3d::Device, m_pRing), 4);
+      return u32(way >> 32) + at;
+    }
+    if (!at || !VerticesWaitingNoneIn(VerticesWaitingSlot(device_va))) [[unlikely]]
+      return 0;
+  }
+  // The inline end: m_pRing = [device + kDeviceOffsetVerticesRingEnd].
+  std::memcpy(device + d3d::kDeviceOffsetVerticesRingEnd, device + offsetof(d3d::Device, m_pRing), 4);
+  const u32 scratch = u32(way >> 32);
+  const auto write = [&](DrawCall &call) {
+    WritePlainCall(call, primitive, 0, count, 0, false);
+    call.up_vertices = GuestPtr<const u8>(scratch);
+    call.up_stride = stride;
+    call.up_vertex_count = count;
+  };
+  if (!BeginImage<true>(device_va, u32(bytes), 0, write)) [[unlikely]] {
+    DrawCall call;
+    write(call);
+    QueueDeferredOther(device_va, call, GuestPtr<const u8>(scratch), u32(bytes), nullptr, 0);
+  }
+  return scratch;
+}
+
+// FlushDeferredVertices' looks without the draw line (renut_draw_hot_line off, the hooks' fast paths off, or
+// blur_renut_flush_fast_local off). True: none waits in the map.
+[[gnu::cold, gnu::noinline]] bool NoneDeferred(u32 device_va) {
   FlushRecordedVertices(device_va);
+  QueueWaitingImage(device_va);  // port 1635
   // banjo-nx (2026-10-20, from sa2-nx): none waiting, no lock. blur-nx (2026-11-17, blur_renut_flush_fast_local): none of
-  // this device's (the find below looks for nothing else).
+  // this device's (the find looks for nothing else).
   static std::atomic<int8_t> local_latch{0};  // port 459: latched without a guard
   const bool local = ::rex::LatchedFlag(local_latch, [&] { return bool(REXCVAR_GET(blur_renut_flush_fast_local)); });
-  // ssasr-nx (2026-11-27, the host follow-up): relaxed loads (were acquire: an LDAR at every hook, ~20 % of QueueDraw's
-  // console samples on its three): a count read as 0 skips, one read otherwise takes the locks below, which order the
-  // map; acquire never made the count fresher.
-  if (HookFastPathsOn() && (local ? DeferredOf(device_va).load(std::memory_order_relaxed) == 0
-                                  : g_deferred_count.load(std::memory_order_relaxed) == 0))
-    return;
-  // banjo-nx (2026-10-20, from futari-nx, banjo_renut_deferred_chain): a chain draw is queued under the chain's lock
-  // (taken before the deferred map's, as QueueDeferredDraw takes them), so no draw of the chain is made or queued between.
-  std::unique_lock<ChainMutex> chain;
-  if (DeltasOn() && DeferredChainOn())
-    chain = std::unique_lock<ChainMutex>(g_delta.mutex);
+  return HookFastPathsOn() && (local ? DeferredOf(device_va).load(std::memory_order_relaxed) == 0
+                                     : g_deferred_count.load(std::memory_order_relaxed) == 0);
+}
+
+// The device's waiting draw that is a capture, with its vertices, queued. False: none waited.
+bool QueueWaitingDraw(u32 device_va) {
   DeferredDraw deferred;
   {
-    std::lock_guard lock(g_deferred_mutex);
-    auto it = g_deferred.find(device_va);
-    if (it == g_deferred.end())
-      return;
-    deferred = std::move(it->second);
-    g_deferred.erase(it);
-    DeferredOf(device_va).fetch_sub(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
-    g_deferred_count.store(g_deferred.size(), std::memory_order_release);
+    const ChainMutex::Hold lock(g_deferred_mutex);
+    if (!g_deferred.Take(device_va, deferred))
+      return false;
   }
-  NoteGrow(kGrowDeferred, deferred.capture->vertices.capacity(), deferred.bytes);  // ssasr-nx (the malloc census)
-  GrowWithRoom(deferred.capture->vertices, deferred.bytes, 8192);
-  if (g_host_round.copy_ahead)  // renut-ultimate (A/B 707)
-    PrefetchLinesForWrite(deferred.capture->vertices.data(), deferred.bytes);
-  deferred.capture->vertices.assign(deferred.scratch, deferred.scratch + deferred.bytes);
-  if (deferred.index_scratch && deferred.index_bytes) {
-    if (g_host_round.index_ahead && deferred.capture->indices.capacity() >= deferred.index_bytes)  // (A/B 753)
-      PrefetchLinesForWrite(deferred.capture->indices.data(), deferred.index_bytes);
-    deferred.capture->indices.assign(deferred.index_scratch, deferred.index_scratch + deferred.index_bytes);
-  }
+  CopyIntoCapture(deferred.capture->vertices, deferred.scratch, deferred.bytes, kGrowDeferred, 8192, g_host_round.copy_ahead);
+  if (deferred.index_scratch && deferred.index_bytes)
+    CopyIntoCapture(deferred.capture->indices, deferred.index_scratch, deferred.index_bytes, kGrowDeferredIndices, 1024,
+                    g_host_round.index_ahead);
   // blur-nx (2026-11-13, #52's census): the vertex bytes the flush copies (a scratch ring could leave them in place).
   // ssasr-nx (2026-11-27, batch 5 H38): a census: a load and a store (the A57 has no LSE: a fetch_add is an exclusive
   // pair); a lost count between two threads is a census's error.
@@ -5275,46 +8246,251 @@ void FlushDeferredVertices(u32 device_va) {
                                 std::memory_order_relaxed);
   g_deferred_vertex_draws.store(g_deferred_vertex_draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   QueueCapture(deferred.capture);
-  if (chain.owns_lock() && g_delta.deferred_device == device_va)
+  return true;
+}
+// banjo-nx (2026-10-20, from futari-nx, banjo_renut_deferred_chain): a chain draw is queued under the chain's lock
+// (taken before the deferred map's, as QueueDeferredDraw takes them), so no draw of the chain is made or queued between.
+[[gnu::cold, gnu::noinline]] void QueueWaitingChainDraw(u32 device_va) {
+  std::unique_lock<ChainMutex> chain(g_delta.mutex);
+  if (QueueWaitingDraw(device_va) && g_delta.deferred_device == device_va)
     g_delta.deferred_device = 0;  // blur-nx (2026-11-13, #51): its delta queued; the chain is free for any device
 }
 
+void FlushDeferredVertices(u32 device_va) {
+  // ssasr-nx (2026-11-27, the host follow-up): relaxed loads (were acquire: an LDAR at every hook, ~20 % of QueueDraw's
+  // console samples on its three): a count read as 0 skips, one read otherwise takes the locks below, which order the
+  // map; acquire never made the count fresher.
+  // Port 1418: this device's two counts, beside each other, with the switches from the draw's line (as QueueDraw looks).
+  // (Not DrawHotNow: any thread's hooks come here; false until the first draw made the line.)
+  if (g_draw_hot.inline_ok) [[likely]] {
+    const WaitingVertices &waiting = g_vertices_waiting[VerticesWaitingSlot(device_va)];
+    if (waiting.recorded.load(std::memory_order_relaxed)) [[unlikely]]
+      FlushRecordedVertices(device_va);
+    if (waiting.image.load(std::memory_order_relaxed)) [[likely]]  // port 1635
+      QueueWaitingImage(device_va);
+    if (waiting.deferred.load(std::memory_order_relaxed) == 0) [[likely]]
+      return;
+  } else if (NoneDeferred(device_va)) {
+    return;
+  }
+  if (DeltasOn() && DeferredChainOn()) [[unlikely]]
+    return QueueWaitingChainDraw(device_va);
+  QueueWaitingDraw(device_va);
+}
+
+namespace {
+// Port 1634 (host code round 2, 2026-12-27): a clear's and a resolve's arguments are values: held in a row, queued as one record of a small ring
+// of their own (backend/draw_stream.h), never in pooled captures. About 30 of those a frame went through the pool (Katamari's hub: 19 resolves,
+// 11 held clears): a take and a give-back each, with the pool's lock, and lines of a capture that no draw reads any more, for 150 bytes. Everything here is under g_held_clears_mutex: what is held, the ring's writer, and a record's push, so the ring's
+// order is the pushes'. The same operations in the same order with the same values. tools/tests/held_resolves_test.py drives all of it.
+struct ResolveArgs {
+  // What a join of two strips changes.
+  ClearRect rect{};
+  i32 dest_x = 0, dest_y = 0;
+  // What the strips of one resolve share, and those of its clears (SameSource compares it as one piece: no byte of it is ever left unset).
+  u32 flags = 0;
+  u32 dest_texture_va = 0, dest_level = 0, dest_slice = 0;
+  u32 resolve_targets[kResolveTargetWords] = {};  // blur-nx (2026-11-13, M-35): the device words a resolve reads (draw.h)
+  d3d::TextureFetchConstant dest_format{};        // (zero without one)
+  u32 has_rect = 0, has_dest_format = 0;
+  // What a clear's strips share besides (SameClear).
+  float color[4] = {};  // (zero without one)
+  u32 has_color = 0;
+  float depth = 0.0f;
+  u32 stencil = 0, unused = 0;
+  ReadbackClaim readback_claim;  // port 1251: a resolve's (draw.h)
+  float clear_viewport[4] = {};  // blur-nx (2026-11-13, #55): a clear's (draw.h)
+  // Last: with none in use, which is nearly always, only its count is copied (CopyArgs).
+  StackHeaderSet stack_headers;
+};
+constexpr size_t kArgsUsual = offsetof(ResolveArgs, stack_headers) + 8;  // (the count and what lies beside it)
+#if defined(NFSMW_MOTOR_BASE)
+// nfsmw-nx (2026-12-09, nfsmw_tapados): a depth resolve may be the scene's; a colour resolve that clears its depth after may be the road
+// reflection's or a cube face's (the view the game asked about since the last one). The view and its view-projection as the resolve is
+// queued, kept here; the resolve carries the place's number + 1 (0: none) where a clear has its viewport, which a resolve does not use, so
+// a held or joined one and its clear alone bring it too.
+struct ResolveView {
+  float vp[16];
+  int view;
+};
+constexpr u32 kResolveViews = 128;  // (a frame has fewer than ten)
+constinit ResolveView g_resolve_views[kResolveViews]{};
+constinit u32 g_resolve_view_next = 0;  // under g_held_clears_mutex
+void KeepResolveView(ResolveArgs &args, u32 flags) {
+  const int view = (flags & 7) == 4 ? 0 : (flags & 0x200) ? tapados::VistaDelBorrado() : -1;
+  if (view < 0)
+    return;
+  const u32 place = g_resolve_view_next;
+  ResolveView &v = g_resolve_views[place];
+  if (!tapados::LeerVP(view, v.vp))
+    return;
+  v.view = view;
+  g_resolve_view_next = (place + 1) % kResolveViews;
+  args.clear_viewport[0] = std::bit_cast<float>(place + 1);
+}
+const ResolveView *ResolveViewOf(const ResolveArgs &args) {
+  const u32 place = std::bit_cast<u32>(args.clear_viewport[0]);
+  return place - 1 < kResolveViews ? &g_resolve_views[place - 1] : nullptr;
+}
+#endif
+static_assert(std::is_trivially_copyable_v<ResolveArgs> && offsetof(StackHeaderSet, count) == 0 && sizeof(StackHeaderSet) >= 8);
+template <size_t kFrom, size_t kTo>
+[[gnu::always_inline]] inline bool SameArgs(const ResolveArgs &a, const ResolveArgs &b) {
+  static_assert((kTo - kFrom) % 8 == 0);
+  uint64_t differs = 0;
+  for (size_t i = kFrom; i < kTo; i += 8) {
+    uint64_t x, y;
+    std::memcpy(&x, reinterpret_cast<const u8 *>(&a) + i, 8);
+    std::memcpy(&y, reinterpret_cast<const u8 *>(&b) + i, 8);
+    differs |= x ^ y;
+  }
+  return !differs;
+}
+// The same source, flags, destination (its format too, level, slice) and stack headers. (Port 1060, clos2-nx and gracemeria-nx, 2026-12-26: the
+// headers in use alone, SameStackHeaders; one stack address can be another surface by the next resolve.)
+[[gnu::always_inline]] inline bool SameSource(const ResolveArgs &a, const ResolveArgs &b) {
+  static_assert(offsetof(ResolveArgs, has_dest_format) + 4 - offsetof(ResolveArgs, flags) ==
+                16 + sizeof(ResolveArgs::resolve_targets) + sizeof(d3d::TextureFetchConstant) + 8);  // (nothing between them)
+  return SameArgs<offsetof(ResolveArgs, flags), offsetof(ResolveArgs, has_dest_format) + 4>(a, b) &&
+         SameStackHeaders(a.stack_headers, b.stack_headers);
+}
+[[gnu::always_inline]] inline bool SameClear(const ResolveArgs &a, const ResolveArgs &b) {
+  return SameArgs<offsetof(ResolveArgs, color), offsetof(ResolveArgs, unused) + 4>(a, b);
+}
+[[gnu::always_inline]] inline void CopyArgs(ResolveArgs &to, const ResolveArgs &from) {
+  std::memcpy(static_cast<void *>(&to), &from, kArgsUsual);
+  if (from.stack_headers.count) [[unlikely]]
+    std::memcpy(static_cast<void *>(&to.stack_headers), &from.stack_headers, sizeof(from.stack_headers));
+}
+
+// Port 797 (renut-ultimate, 2026-12-15, Katamari's GPU at 4x MSAA): see renut_resolve_clear_joins below.
+constexpr u32 kMostHeldClears = 16;
+struct HeldClears {
+  static constexpr u32 &device_va = g_resolve_stream.owner.device_va;  // (port 1637: beside the lock)
+  static constexpr u32 &count = g_resolve_stream.owner.count;
+  // Port 796, second form: the resolves that passed are held too, and a strip next to a held one of the same source, flags and
+  // destination (its offset the same) is joined to it: one resolve of the union, the same pixels.
+  static constexpr u32 &copies = g_resolve_stream.owner.copies;
+  bool single_sampled[kMostHeldClears]{};  // port 1061: the clear's targets have one sample a pixel here
+  ResolveArgs args[kMostHeldClears];
+  ResolveArgs copy[kMostHeldClears + 1];  // (port 1887: the next resolve is written behind the held ones, with 16 of them too)
+};
+constinit HeldClears g_held_clears;  // under g_held_clears_mutex
+// a clear is held (the hook's check without the lock; port 1413: in the word every push looks at)
+std::atomic<bool> &g_held_clears_armed = render_thread::g_push_look.clears_held;
+
+// A queued clear, resolve, or (a resolve without a destination) a resolve's clear alone.
+struct ResolveRecord {
+  uint64_t end;  // the ring's position behind it; 0: it is a block of the heap's
+  u32 number;    // (DrawStreamOf::Done)
+  u32 strips;    // port 1061: a clear joined from so many, whose rects lie behind the record
+  ResolveArgs args;
+};
+static_assert(sizeof(ResolveRecord) % alignof(ClearRect) == 0 && offsetof(ResolveRecord, args) + kArgsUsual <= 192);  // (three lines)
+static_assert(sizeof(ResolveRecord) + kMostHeldClears * sizeof(ClearRect) <= ResolveStream::kMost);
+// Port 1639 (host code round 2, 2026-12-27; in-run A/B 1139): the three lines of the record this call will write, asked for at its start. The record
+// is written a few instructions before the lock is let go, which waited there until the lines had come (5 of QueueResolve's 8 samples in the hub).
+[[gnu::always_inline]] inline void AskResolveRecord() {
+  if (banjo::renut_gpu::g_ab_off_plain != 1139)
+    g_resolve_stream.AskNext(192);
+}
+// The ring's memory, at the first record; or no room in it (some 500 resolves behind) or no memory for it: a block of the heap's.
+[[gnu::cold, gnu::noinline]] ResolveRecord *ResolveRecordOther() {
+  if (!g_resolve_stream.size() && g_resolve_stream.Make(ResolveStream::kLeast)) {
+    g_resolve_stream.Use(true);
+    if (u8 *const at = g_resolve_stream.Begin()) {
+      reinterpret_cast<ResolveRecord *>(at)->end = 1;
+      return reinterpret_cast<ResolveRecord *>(at);
+    }
+  }
+  auto *const block = static_cast<ResolveRecord *>(::operator new(ResolveStream::kMost, std::align_val_t(ResolveStream::kLine)));
+  block->end = 0;
+  return block;
+}
+// The place of a record (all of it is to be written); PushRecord queues it, a joined clear's rects behind it. Both under g_held_clears_mutex, one
+// after the other.
+[[gnu::always_inline]] inline ResolveRecord *NewResolveRecord() {
+  if (u8 *const at = g_resolve_stream.Begin()) [[likely]] {
+    reinterpret_cast<ResolveRecord *>(at)->end = 1;
+    return reinterpret_cast<ResolveRecord *>(at);
+  }
+  return ResolveRecordOther();
+}
+inline void PushRecord(ResolveRecord *record, void (*run)(void *), u32 strips = 0) {
+  record->strips = strips;
+  if (record->end) [[likely]] {
+    record->end = g_resolve_stream.EndOf(strips ? sizeof(ResolveRecord) + strips * sizeof(ClearRect)
+                                         : record->args.stack_headers.count ? sizeof(ResolveRecord)
+                                                                            : offsetof(ResolveRecord, args) + kArgsUsual);
+    record->number = ++g_resolve_stream.owner.records;
+    g_resolve_stream.Commit(record->end);
+  }
+  if (render_thread::g_push_look.hold_passes) [[unlikely]] {
+    g_resolve_stream.LookNext(LoadWord(g_ring_rows) ? StreamRows::kTold : StreamRows::kNone);  // port 1817
+    return render_thread::HoldPass(run, record);  // port 1824
+  }
+  render_thread::QueuePlain(run, record);
+}
+// The render thread has read it for the last time.
+inline void RecordDone(const ResolveRecord *record) {
+  if (record->end) [[likely]]
+    g_resolve_stream.Done(record->number, record->end);
+  else
+    ::operator delete(const_cast<ResolveRecord *>(record), std::align_val_t(ResolveStream::kLine));
+}
+void FlushHeldLocked();  // (below)
+// Port 1813 (2026-12-27; renut_direct): with no render thread, nobody else at work and nothing held (g_held_clears_armed is among the three
+// flags) a clear or a resolve is made where it is queued: no record, no item. True: until render_thread::EndDirect. False: the record's way.
+// Port 1824: which it takes too where the draws are held: made here it would stand between two pieces of the game's code, and its draws before it.
+[[gnu::always_inline]] inline bool StraightBegins() {
+  return render_thread::UsualDirect(render_thread::g_push_look) && !render_thread::g_push_look.hold_passes && render_thread::BeginDirect();
+}
+// Render thread: a queued clear. (Port 1887: a function, as RunResolve.)
+inline void RunClear(const ResolveArgs &args) {
+  SetReplayStackHeaders(args.stack_headers.count ? &args.stack_headers : nullptr);
+  ClearTargetsLocked(args.resolve_targets, args.clear_viewport, args.flags, args.has_rect ? &args.rect : nullptr, args.color, args.depth,
+                     args.stencil);
+  SetReplayStackHeaders(nullptr);
+}
+void RunClearRecord(void *arg) {
+  const auto *const record = static_cast<const ResolveRecord *>(arg);
+  RunClear(record->args);
+  RecordDone(record);
+}
+}  // namespace
+
 void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float color[4], float depth,
                 u32 stencil) {
-  {  // renut-ultimate (2026-12-18, A/B 749): QueueDraw's inline first looks of the two hooks' fast paths
-    const DrawHot &hot = DrawHotNow();
-    if (!(g_host_round.inline_rc && hot.inline_ok && RecordedVerticesNoneFor(device_va) &&
-          DeferredOf(device_va).load(std::memory_order_relaxed) == 0))
-      FlushDeferredVertices(device_va);
-    if (!(g_host_round.inline_rc && g_delta.ready_inline.load(std::memory_order_relaxed) && CallbacksWaitingNone()))
-      RunReadyCallbacks();
-  }
+  AskResolveRecord();  // port 1639
+  if (render_thread::g_push_look.hold_passes) [[likely]]
+    cold_start::AskPass(cold_start::Pass::kClear);  // port 1889
+  HookFirstLooks(device_va);
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
-  DrawCapture *args = g_capture_pool.Take();  // banjo-nx (2026-10-19): pooled, see DrawCapture
+  render_thread::QueueHeld();  // port 1634: what goes first, before the lock (the push below finds nothing held then)
+  const ChainMutex::Hold lock(g_held_clears_mutex, true);
+  if (g_held_clears.count | g_held_clears.copies) [[unlikely]]
+    FlushHeldLocked();  // (another thread's, held since)
+  // (null, port 1813: the clear is made here, put together in the first held resolve's place, which is free: nothing is held)
+  ResolveRecord *const record = StraightBegins() ? nullptr : NewResolveRecord();
+  ResolveArgs &args = record ? record->args : g_held_clears.copy[0];
   // blur-nx (2026-11-13, #55): the target words and the viewport the clear reads, not the whole device.
-  ReadResolveTargets(device, args->resolve_targets);
-  ReadClearViewport(device, args->clear_viewport);
-  args->has_rect = rect != nullptr;
-  args->rect = rect ? *rect : ClearRect{};
-  std::memcpy(args->color, color, sizeof(args->color));
-  args->flags = flags;
-  args->depth = depth;
-  args->stencil = stencil;
-  CaptureStackHeaders(device, args->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
-  render_thread::Queue([args] {
-    SetReplayStackHeaders(args->stack_headers.count ? &args->stack_headers : nullptr);
-    ClearTargetsLocked(args->resolve_targets, args->clear_viewport, args->flags,
-                       args->has_rect ? &args->rect : nullptr, args->color, args->depth, args->stencil);
-    SetReplayStackHeaders(nullptr);
-    g_capture_pool.Give(args, true);
-  });
+  ReadResolveTargets(device, args.resolve_targets);
+  ReadClearViewport(device, args.clear_viewport);
+  args.has_rect = rect != nullptr;
+  args.rect = rect ? *rect : ClearRect{};
+  std::memcpy(args.color, color, sizeof(args.color));
+  args.flags = flags;
+  args.depth = depth;
+  args.stencil = stencil;
+  CaptureTargetHeaders(device, args.resolve_targets, args.stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
+  if (record) [[likely]]
+    return PushRecord(record, &RunClearRecord);
+  RunClear(args);
+  render_thread::EndDirect();
 }
 
-#if defined(NFSMW_MOTOR_BASE)
-void NotarResolveLuminancia(uint32_t textura_va);  // nfsmw_motor/lecturas_resueltas.cpp
-#endif
 // Port 796 (renut-ultimate, 2026-12-15, Beautiful Katamari's GPU at 4x MSAA): a resolve that clears after it (flags 0x100 colour,
 // 0x200 depth and stencil) has its clear held back while the resolves after it read rects it does not clear. Katamari resolves its
 // 1280x720 4x target in four 320-pixel strips, each strip's depth (no clear) and then its colour clearing both: every strip's depth
@@ -5344,76 +8520,160 @@ REXCVAR_DEFINE_BOOL(renut_resolve_joins, true, "Renut",
                     "one source into one texture side by side are resolved as one (Katamari: 2 colour resolves a frame through "
                     "the copy engine instead of 8). Same pixels. Off: each resolve as it comes")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1061 (clos2-nx, jetstrike94, its 18268f8ba; the same need as gracemeria-nx's two half resolves and spongebob-nx's and
+// kanelynch-nx's held strips, answered once here; 2026-12-26): every target's strips joined, not every second one's. A frame
+// drawn in tiles into several targets resolves them one after another, each in strips that clear after them. The next target's
+// first strip reads a rect the target before has a held clear in, so it let the held ones go first and was then pushed by
+// itself: its second strip found nothing to join, and only the target after that was joined again. Nothing is held once the
+// held ones are queued, so that resolve now starts a group of its own, as the first resolve after a draw does. And a joined
+// resolve is only left in its target (banjo_deko3d_color_handover, _depth_handover) when a whole clear follows it, so where the
+// target is single-sampled, which a hand-over needs, the group's clears are joined as well (what each strip's clear wipes
+// elsewhere in the EDRAM is still asked strip by strip: ClearTargets). A multisampled target keeps port 797's own switch (off:
+// Katamari at 4x was not faster with joined clears). The same resolves and clears of the same pixels in the same order. What is
+// held is queued before any other push, any wait for the render thread (Drain, WaitForFenceProgress) and the frame's end, all
+// through render_thread's BeforePush: gracemeria-nx held its half on the render thread, where Drain returned without it.
+REXCVAR_DEFINE_BOOL(renut_resolve_strips_whole, true, "Renut",
+                    "Port 1061, with renut_resolve_clears_held and renut_resolve_joins: the strips (or halves) of every target of a "
+                    "tiled frame are joined into one resolve, not every second target's, and for a single-sampled target their clears "
+                    "into one clear, so the colour and depth hand-overs can leave the image without a copy. Same pixels. In-run A/B "
+                    "861. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 namespace {
-constexpr u32 kMostHeldClears = 16;
-struct HeldClears {
-  u32 device_va = 0;
-  u32 count = 0;
-  DrawCapture *args[kMostHeldClears]{};
-  // Port 796, second form: the resolves that passed are held too, and a strip next to a held one of the same source, flags and
-  // destination (its offset the same) is joined to it: one resolve of the union, the same pixels.
-  u32 copies = 0;
-  DrawCapture *copy[kMostHeldClears]{};
-};
-std::mutex g_held_clears_mutex;
-HeldClears g_held_clears;                       // under g_held_clears_mutex
-std::atomic<bool> g_held_clears_armed{false};   // a clear is held (the hook's check without the lock)
+bool ResolveStripsWholeOn() {
+  static std::atomic<int8_t> slot{0};  // (port 1887: without a guard to wait for)
+  const bool on = ::rex::LatchedFlag(slot, [] { return bool(REXCVAR_GET(renut_resolve_strips_whole)); });
+  return on && banjo::renut_gpu::g_ab_off_plain != 861;
+}
 thread_local bool t_held_clears_push = false;   // this thread pushes a held clear or a resolve that may pass them
 std::atomic<uint64_t> g_resolve_clears_held{0}, g_resolve_clears_passed{0}, g_resolve_clear_flushes{0}, g_resolves_joined{0},
     g_resolve_clears_joined{0};
-
-// The render thread's item of a resolve (or, without a destination, of its clear alone).
-void PushResolve(DrawCapture *args) {
-  render_thread::Queue([args] {
-    SetReplayStackHeaders(args->stack_headers.count ? &args->stack_headers : nullptr);
-#if defined(NFSMW_MOTOR_BASE)
-    TapadosFijarVP(args->vp_ok ? args->vp : nullptr, args->vp_vista);
-#endif
-    ResolveTargetsLocked(args->resolve_targets, args->flags, args->has_rect ? &args->rect : nullptr,
-                         args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
-                         args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
-                         args->has_color ? args->color : nullptr, args->depth, args->stencil);
-#if defined(NFSMW_MOTOR_BASE)
-    TapadosFijarVP(nullptr);
-#endif
-    SetReplayStackHeaders(nullptr);
-    g_capture_pool.Give(args, true);
-  });
+// (port 1634: all of them counted under g_held_clears_mutex: a load and a store; the count before)
+inline uint64_t CountHeld(std::atomic<uint64_t> &counter) {
+  const uint64_t before = counter.load(std::memory_order_relaxed);
+  counter.store(before + 1, std::memory_order_relaxed);
+  return before;
 }
 
-bool JoinClear(DrawCapture &held, const DrawCapture &next);  // port 797 (below)
+// Render thread: a queued resolve (or, without a destination, its clear alone; joined from strips, their rects go with it: draw.h
+// SetClearStripsLocked, port 1061).
+[[gnu::noinline]] void RunResolve(const ResolveArgs &args, const ClearRect *rects, u32 strips) {  // (port 1813: by itself)
+  if (strips) [[unlikely]]
+    SetClearStripsLocked(rects, strips);
+  SetReplayStackHeaders(args.stack_headers.count ? &args.stack_headers : nullptr);
+  detail::SetResolveReadbackClaimLocked(&args.readback_claim);  // port 1251
+#if defined(NFSMW_MOTOR_BASE)
+  const ResolveView *const view = ResolveViewOf(args);
+  TapadosFijarVP(view ? view->vp : nullptr, view ? view->view : -1);
+#endif
+  ResolveTargetsLocked(args.resolve_targets, args.flags, args.has_rect ? &args.rect : nullptr, args.dest_texture_va,
+                       args.has_dest_format ? &args.dest_format : nullptr, args.dest_x, args.dest_y, args.dest_level, args.dest_slice,
+                       args.has_color ? args.color : nullptr, args.depth, args.stencil);
+  detail::SetResolveReadbackClaimLocked(nullptr);
+#if defined(NFSMW_MOTOR_BASE)
+  TapadosFijarVP(nullptr);
+#endif
+  SetReplayStackHeaders(nullptr);
+  if (strips) [[unlikely]]
+    SetClearStripsLocked(nullptr, 0);
+}
+void RunResolveRecord(void *arg) {
+  const auto *const record = static_cast<const ResolveRecord *>(arg);
+  RunResolve(record->args, reinterpret_cast<const ClearRect *>(record + 1), record->strips);
+  RecordDone(record);
+}
+
+// The render thread's item of a resolve (or, without a destination, of its clear alone; joined from 'strips' of them). Under
+// g_held_clears_mutex.
+[[gnu::noinline]] void PushResolve(const ResolveArgs &args, const ClearRect *rects = nullptr, u32 strips = 0) {
+  if (StraightBegins()) {  // port 1813
+    RunResolve(args, rects, strips);
+    render_thread::EndDirect();
+    return;
+  }
+  ResolveRecord *const record = NewResolveRecord();
+  if (strips) [[unlikely]] {
+    std::memcpy(static_cast<void *>(&record->args), &args, sizeof(args));  // (all of it: the rects lie behind it)
+    std::memcpy(static_cast<void *>(record + 1), rects, strips * sizeof(ClearRect));
+  } else {
+    CopyArgs(record->args, args);
+  }
+  PushRecord(record, &RunResolveRecord, strips);
+}
+
+// Port 1061: whether the host targets a resolve's clear reaches have one sample a pixel: the headers say so, or the player's
+// msaa_level takes the samples away. Read as the resolve is issued (game thread), as its captured words are.
+bool ResolveClearsSingleSampled(const u32 *targets, u32 flags) {
+  if (banjo::renut_gpu::MsaaLevel() < 2)
+    return true;
+  const auto single = [&](u32 slot) {
+    const u32 va = slot < kResolveTargetWords ? targets[slot] : 0;
+    return !va || ((u32(d3d::SurfaceDescOf(GuestPtr<const u8>(va)).SurfaceInfo) >> 16) & 3u) == 0;
+  };
+  return single(flags & 7u) && single((flags & 7u) == 4u ? 0u : 4u);  // the source, and what is cleared with it
+}
+
+bool JoinClear(ResolveArgs &held, const ResolveArgs &next);  // port 797 (below)
 
 // The held clears queued, in their order (render_thread's third before-push hook, and below).
 void FlushHeldClears() {
   if (!g_held_clears_armed.load(std::memory_order_relaxed) || t_held_clears_push)
     return;
-  std::lock_guard lock(g_held_clears_mutex);
+  const ChainMutex::Hold lock(g_held_clears_mutex, true);
+  if (g_held_clears.count | g_held_clears.copies)
+    FlushHeldLocked();
+}
+void FlushHeldLocked() {  // (something is held)
   HeldClears &h = g_held_clears;
-  if (!h.count && !h.copies)
-    return;
-  g_held_clears_armed.store(false, std::memory_order_release);
+  g_held_clears_armed.store(false, std::memory_order_relaxed);  // (port 1887: read relaxed, or under the lock, which orders the rest)
   // Port 797: the held clears joined, each strip to the one before it when they are next to each other (renut_resolve_clear_joins)
-  static const bool clear_joins_key = REXCVAR_GET(renut_resolve_clear_joins);
+  static std::atomic<int8_t> clear_joins_key_slot{0};  // port 1178
+  const bool clear_joins_key =
+      ::rex::LatchedFlag(clear_joins_key_slot, [] { return bool(REXCVAR_GET(renut_resolve_clear_joins)); });
   u32 clears = h.count;
-  if (clear_joins_key && banjo::renut_gpu::g_ab_off_plain != 622 && h.count > 1) {
+  const bool clear_joins = clear_joins_key && banjo::renut_gpu::g_ab_off_plain != 622;
+  const bool strips_whole = ResolveStripsWholeOn();  // port 1061: single-sampled targets' clears joined too
+  // renut_depth_resolve_late: a multisampled target's clears too when a depth resolve is held with them: it waits for a read
+  // only past one whole clear (four strips' first one would have it drawn).
+  bool late_depth = false;
+  if (h.copies && h.count > 1 && DepthResolveLateOn()) {
+    RENUT_FEW_TURNS
+    for (u32 i = 0; i < h.copies; ++i)
+      late_depth |= (h.copy[i].flags & 7u) == 4u && h.copy[i].dest_texture_va != 0;
+  }
+  // Port 1061: the strips as they came: joined clear k is made of rects[first[k]] .. (a strip only ever joins the one before it)
+  ClearRect rects[kMostHeldClears];
+  u32 first[kMostHeldClears + 1]{};
+  RENUT_FEW_TURNS
+  for (u32 i = 0; i < h.count; ++i) {
+    rects[i] = h.args[i].rect;
+    first[i] = i;
+  }
+  if ((clear_joins || strips_whole || late_depth) && h.count > 1) {
     clears = 1;
     for (u32 i = 1; i < h.count; ++i) {
-      if (JoinClear(*h.args[clears - 1], *h.args[i])) {
-        g_capture_pool.Give(h.args[i]);  // (this thread's give-back)
-        g_resolve_clears_joined.fetch_add(1, std::memory_order_relaxed);
+      if ((clear_joins || late_depth || (h.single_sampled[clears - 1] && h.single_sampled[i])) &&
+          JoinClear(h.args[clears - 1], h.args[i])) {
+        CountHeld(g_resolve_clears_joined);
       } else {
-        h.args[clears++] = h.args[i];
+        first[clears] = i;
+        h.single_sampled[clears] = h.single_sampled[i];
+        if (clears != i)
+          CopyArgs(h.args[clears], h.args[i]);
+        ++clears;
       }
     }
   }
+  first[clears] = h.count;
   t_held_clears_push = true;
   for (u32 i = 0; i < h.copies; ++i)  // the held resolves first (joined ones as one), in their order
     PushResolve(h.copy[i]);
-  for (u32 i = 0; i < clears; ++i)
-    PushResolve(h.args[i]);
+  for (u32 i = 0; i < clears; ++i) {
+    const u32 strips = first[i + 1] - first[i];
+    PushResolve(h.args[i], rects + first[i], strips > 1 ? strips : 0);
+  }
   t_held_clears_push = false;
-  h = {};
-  g_resolve_clear_flushes.fetch_add(1, std::memory_order_relaxed);
+  h.count = h.copies = 0;
+  CountHeld(g_resolve_clear_flushes);
 }
 
 bool RectsApart(const ClearRect &a, const ClearRect &b) {
@@ -5422,13 +8682,8 @@ bool RectsApart(const ClearRect &a, const ClearRect &b) {
 
 // Port 797: the held clear 'next' joined to the held clear 'held' (both without a destination): the same targets, flags, values and
 // stack headers, its rect the next strip across or down. The union is one rect, cleared with the same values.
-bool JoinClear(DrawCapture &held, const DrawCapture &next) {
-  if (held.dest_texture_va || next.dest_texture_va || held.flags != next.flags || !held.has_rect || !next.has_rect ||
-      held.has_color != next.has_color || std::memcmp(held.color, next.color, sizeof(held.color)) != 0 ||
-      std::memcmp(&held.depth, &next.depth, sizeof(held.depth)) != 0 || held.stencil != next.stencil ||
-      std::memcmp(held.resolve_targets, next.resolve_targets, sizeof(held.resolve_targets)) != 0 ||
-      held.stack_headers.count != next.stack_headers.count ||
-      std::memcmp(&held.stack_headers, &next.stack_headers, sizeof(held.stack_headers)) != 0)
+bool JoinClear(ResolveArgs &held, const ResolveArgs &next) {
+  if (held.dest_texture_va || !held.has_rect || !SameSource(held, next) || !SameClear(held, next))
     return false;
   const ClearRect &a = held.rect, &b = next.rect;
   if (b.x1 == a.x2 && b.y1 == a.y1 && b.y2 == a.y2) {
@@ -5444,13 +8699,9 @@ bool JoinClear(DrawCapture &held, const DrawCapture &next) {
 
 // Port 796: 'next' (a resolve that passed) joined to the held resolve 'held': the same targets, flags, destination, level,
 // slice and format, its rect the next strip across or down with the same offset to the destination. The union is one rect.
-bool JoinResolve(DrawCapture &held, const DrawCapture &next) {
-  if (held.dest_texture_va != next.dest_texture_va || !held.dest_texture_va || held.flags != next.flags ||
-      held.dest_level != next.dest_level || held.dest_slice != next.dest_slice || !held.has_rect || !next.has_rect ||
-      held.has_dest_format != next.has_dest_format ||
-      (held.has_dest_format && std::memcmp(&held.dest_format, &next.dest_format, sizeof(held.dest_format)) != 0) ||
-      std::memcmp(held.resolve_targets, next.resolve_targets, sizeof(held.resolve_targets)) != 0 ||
-      held.dest_x - held.rect.x1 != next.dest_x - next.rect.x1 || held.dest_y - held.rect.y1 != next.dest_y - next.rect.y1)
+bool JoinResolve(ResolveArgs &held, const ResolveArgs &next) {
+  if (!held.dest_texture_va || !held.has_rect || !SameSource(held, next) || held.dest_x - held.rect.x1 != next.dest_x - next.rect.x1 ||
+      held.dest_y - held.rect.y1 != next.dest_y - next.rect.y1)
     return false;
   const ClearRect &a = held.rect, &b = next.rect;
   if (b.x1 == a.x2 && b.y1 == a.y1 && b.y2 == a.y2) {
@@ -5463,162 +8714,188 @@ bool JoinResolve(DrawCapture &held, const DrawCapture &next) {
   }
   return false;
 }
+// Port 1417 (host code round, 2026-12-27): what QueueResolve does seldom, or with resolves held, out of its way.
+[[gnu::cold, gnu::noinline]] bool HoldClearsAsk() {
+  const bool on = REXCVAR_GET(renut_resolve_clears_held);
+  if (on)
+    render_thread::SetBeforePushHook3(&FlushHeldClears, &g_held_clears_armed);
+  return on;
+}
+[[gnu::cold, gnu::noinline]] void HeldClearsReport(uint64_t n) {
+  RGPU_INFO("[renut] renut_resolve_clears_held: {} clears made after the resolves that followed them ({} resolves passed held "
+            "clears, {} joined to the one before, {} clears joined, {} flushes)", n,
+            g_resolve_clears_passed.load(std::memory_order_relaxed), g_resolves_joined.load(std::memory_order_relaxed),
+            g_resolve_clears_joined.load(std::memory_order_relaxed), g_resolve_clear_flushes.load(std::memory_order_relaxed));
+}
+// 'args' joined to a held resolve into the same texture, when it is the only held one into it (under g_held_clears_mutex).
+bool JoinHeldResolve(HeldClears &h, const ResolveArgs &args) {
+  ResolveArgs *only = nullptr;
+  for (u32 i = 0; i < h.copies; ++i) {
+    if (h.copy[i].dest_texture_va != args.dest_texture_va)
+      continue;
+    if (only)
+      return false;
+    only = &h.copy[i];
+  }
+  return only && JoinResolve(*only, args);
+}
 }  // namespace
+
+// Port 1720 (d3d/code_ahead.h): the pieces of a Resolve that only this file can name.
+RENUT_CODE_PIECE(g_code_resolve_join, kResolve, &JoinResolve, 8);
+RENUT_CODE_PIECE(g_code_resolve_held, kResolve, &JoinHeldResolve, 2);
+
+// Port 1887 (2026-12-28; renut_direct): a resolve is written once, where it will be read: into its record when nothing of it is held, else behind the
+// held ones. It was put together on the stack with room for five stack headers (464 bytes cleared), copied to its place, and with a clear of its
+// own once more. Every byte of it is set (a held one is compared as one piece). What a resolve that may be held does is a function of its own.
+[[gnu::always_inline]] inline void WriteResolve(ResolveArgs &args, const u8 *device, u32 flags, const ClearRect *source_rect, u32 dest_texture_va,
+                                                const d3d::BaseTexture *header, i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
+                                                const float clear_color[4], float clear_depth, u32 clear_stencil, const ReadbackClaim &claim) {
+  args.rect = source_rect ? *source_rect : ClearRect{};
+  args.dest_x = dest_x;
+  args.dest_y = dest_y;
+  args.flags = flags;
+  args.dest_texture_va = dest_texture_va;
+  args.dest_level = dest_level;
+  args.dest_slice = dest_slice;
+  // blur-nx (2026-11-13, M-35): the eight target words the resolve reads, not the whole device (12.9 KB a resolve on the
+  // Game Master).
+  ReadResolveTargets(device, args.resolve_targets);
+  // The destination header as it is now: the game often builds it on the stack (as for recorded resolves).
+  args.dest_format = header ? header->Format : d3d::TextureFetchConstant{};
+  args.has_rect = source_rect != nullptr;
+  args.has_dest_format = header != nullptr;
+  if (clear_color)
+    std::memcpy(args.color, clear_color, sizeof(args.color));
+  else
+    std::memset(args.color, 0, sizeof(args.color));
+  args.has_color = clear_color != nullptr;
+  args.depth = clear_depth;
+  args.stencil = clear_stencil;
+  args.unused = 0;
+  args.readback_claim = claim;
+  std::memset(args.clear_viewport, 0, sizeof(args.clear_viewport));
+#if defined(NFSMW_MOTOR_BASE)
+  KeepResolveView(args, flags);
+#endif
+  CaptureTargetHeaders(device, args.resolve_targets, args.stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
+}
+// A resolve that may be held (its rect has pixels, renut_resolve_clears_held).
+[[gnu::noinline]] static void QueueResolveHeld(u32 device_va, const u8 *device, u32 flags, const ClearRect *source_rect, u32 dest_texture_va,
+                                               const d3d::BaseTexture *header, i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
+                                               const float clear_color[4], float clear_depth, u32 clear_stencil, const ReadbackClaim &claim) {
+  // port 1061: when nothing is held (any more), this one starts a group of its own
+  const bool starts = ResolveStripsWholeOn();
+  const u32 clears = flags & 0x300u;
+  static std::atomic<int8_t> joins_key_slot{0};  // port 1178
+  const bool joins_key = ::rex::LatchedFlag(joins_key_slot, [] { return bool(REXCVAR_GET(renut_resolve_joins)); });
+  const bool joins = joins_key && banjo::renut_gpu::g_ab_off_plain != 621;  // (in-run A/B 621: the off half joins nothing)
+  uint64_t held_before = 1;
+  {
+    // Port 1634: one hold of the lock (the look at what is held, the look after a flush and the hold itself were three).
+    const ChainMutex::Hold lock(g_held_clears_mutex, true);
+    HeldClears &h = g_held_clears;
+    ResolveArgs *next = &h.copy[h.copies];  // (port 1887: a place nobody has; one more than are ever held)
+    WriteResolve(*next, device, flags, source_rect, dest_texture_va, header, dest_x, dest_y, dest_level, dest_slice, clear_color, clear_depth,
+                 clear_stencil, claim);
+    const bool single_sampled = clears && starts && ResolveClearsSingleSampled(next->resolve_targets, flags);  // port 1061
+    bool passes = (h.count == 0 || h.device_va == device_va) && h.count < kMostHeldClears;
+    for (u32 i = 0; passes && i < h.count; ++i)
+      passes = RectsApart(*source_rect, h.args[i].rect);
+    if (!passes) {
+      if (h.count | h.copies)
+        FlushHeldLocked();
+      if (!starts) {
+        PushResolve(*next);
+        return;
+      }
+      if (next != h.copy)  // (nothing is held any more: the first place)
+        CopyArgs(h.copy[0], *next), next = h.copy;
+    }
+    CountHeld(g_resolve_clears_passed);
+    // Port 796: this resolve goes before the held clears; a clear of its own is held with them (the targets, rect and values as now, no
+    // destination: the renderer clears and copies nothing).
+    next->flags = flags & ~0x300u;
+    // Port 796, second form: the resolve held as well, joined to a held one of the same kind next to it (renut_resolve_joins); a
+    // group is joined only while no other held resolve writes its destination texture, so no write passes another of the same place.
+    if (joins && h.copies && JoinHeldResolve(h, *next)) {
+      CountHeld(g_resolves_joined);
+    } else if (h.copies < kMostHeldClears && (joins || h.copies)) {
+      // held (behind any held resolve: a resolve never passes another one)
+      h.device_va = device_va;
+      ++h.copies;
+    } else if (!h.copies) {  // (not joining, none held: pushed now, ahead of the held clears, as the first form did)
+      t_held_clears_push = true;
+      PushResolve(*next);
+      t_held_clears_push = false;
+    } else {  // (no room: everything held goes first, then this one)
+      FlushHeldLocked();
+      PushResolve(*next);
+    }
+    if (clears) {
+      h.device_va = device_va;
+      h.single_sampled[h.count] = single_sampled;
+      ResolveArgs &held = h.args[h.count++];
+      CopyArgs(held, *next);  // (the surfaces the game described on its stack too, as for the resolve)
+      held.flags = flags;
+      held.dest_x = held.dest_y = 0;
+      held.dest_texture_va = held.dest_level = held.dest_slice = 0;
+      held.dest_format = {};
+      held.has_dest_format = 0;
+      held.readback_claim = {};
+      held_before = CountHeld(g_resolve_clears_held);
+    }
+    if (h.copies || clears)
+      g_held_clears_armed.store(true, std::memory_order_relaxed);  // (port 1887: as it is taken away)
+  }
+  if (held_before % 20000 == 19999 || !held_before) [[unlikely]]  // (the first, and every 20,000th)
+    HeldClearsReport(held_before + 1);
+}
 
 void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 dest_texture_va,
                   i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
                   const float clear_color[4], float clear_depth, u32 clear_stencil) {
-  {  // renut-ultimate (2026-12-18, A/B 749): QueueDraw's inline first looks of the two hooks' fast paths
-    const DrawHot &hot = DrawHotNow();
-    if (!(g_host_round.inline_rc && hot.inline_ok && RecordedVerticesNoneFor(device_va) &&
-          DeferredOf(device_va).load(std::memory_order_relaxed) == 0))
-      FlushDeferredVertices(device_va);
-    if (!(g_host_round.inline_rc && g_delta.ready_inline.load(std::memory_order_relaxed) && CallbacksWaitingNone()))
-      RunReadyCallbacks();
-  }
+  AskResolveRecord();  // port 1639
+  if (render_thread::g_push_look.hold_passes) [[likely]]
+    cold_start::AskResolve(flags, dest_texture_va != 0);  // port 1889
+  HookFirstLooks(device_va);
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
-  // Port 796: may this resolve pass the held clears (its rect apart from all of theirs, the same device)? And may it hold its own?
-  static const bool hold_key = [] {
-    const bool on = REXCVAR_GET(renut_resolve_clears_held);
-    if (on)
-      render_thread::SetBeforePushHook3(&FlushHeldClears, &g_held_clears_armed);
-    return on;
-  }();
-  bool passes = false;
-  // (in-run A/B 620: its off half holds nothing, as before the port)
-  if (hold_key && banjo::renut_gpu::g_ab_off_plain != 620 && source_rect && source_rect->x2 > source_rect->x1 &&
-      source_rect->y2 > source_rect->y1) {
-    std::lock_guard lock(g_held_clears_mutex);
-    const HeldClears &h = g_held_clears;
-    passes = (h.count == 0 || h.device_va == device_va) && h.count < kMostHeldClears;
-    for (u32 i = 0; passes && i < h.count; ++i)
-      passes = RectsApart(*source_rect, h.args[i]->rect);
-  }
-  if (!passes)
-    FlushHeldClears();  // (the push below would do it too: here before this resolve's capture reads anything)
-  // The destination header as it is now: the game often builds it on the
-  // stack (as for recorded resolves).
-  DrawCapture *args = g_capture_pool.Take();  // banjo-nx (2026-10-19): pooled, see DrawCapture
-  // blur-nx (2026-11-13, M-35): the eight target words the resolve reads, not the whole device (12.9 KB a resolve on the
-  // Game Master); args->state is left as the pool had it (not read).
-  ReadResolveTargets(device, args->resolve_targets);
-  args->has_rect = source_rect != nullptr;
-  args->rect = source_rect ? *source_rect : ClearRect{};
-  args->has_color = clear_color != nullptr;
-  if (clear_color)
-    std::memcpy(args->color, clear_color, sizeof(args->color));
-  const auto *header = GuestPtr<const d3d::BaseTexture>(dest_texture_va);
-  args->has_dest_format = header != nullptr;
-  if (header)
-    args->dest_format = header->Format;
+  const auto *const header = GuestPtr<const d3d::BaseTexture>(dest_texture_va);
 #if defined(NFSMW_MOTOR_BASE)
   NotarResolveLuminancia(dest_texture_va);  // nfsmw-nx (lecturas_resueltas.h: LuminanciaAlDia)
 #endif
-  args->flags = flags;
-  args->dest_texture_va = dest_texture_va;
-  args->dest_x = dest_x;
-  args->dest_y = dest_y;
-  args->dest_level = dest_level;
-  args->dest_slice = dest_slice;
-  args->depth = clear_depth;
-  args->stencil = clear_stencil;
-  CaptureStackHeaders(device, args->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
-#if defined(NFSMW_MOTOR_BASE)
-  // nfsmw-nx (2026-12-09, nfsmw_tapados): a depth resolve may be the scene's; a colour resolve that clears its depth
-  // after may be the road reflection's or a cube face's (the view the game asked about since the last one).
-  args->vp_vista = (flags & 7) == 4 ? 0 : (flags & 0x200) ? tapados::VistaDelBorrado() : -1;
-  args->vp_ok = args->vp_vista >= 0 && tapados::LeerVP(args->vp_vista, args->vp);
-#endif
-  if (!passes) {
-    PushResolve(args);
-    return;
+  ReadbackClaim claim;
+  // Port 1251 (a joined strip's goes with it: the first one's, the oldest, stays). Port 1721 (speed round, 2026-12-27): asked only
+  // where the header does not say already that the picture is far too large to be read back (resolve_readback_rule.h).
+  if (header) {
+    const ClearRect rect = source_rect ? *source_rect : ClearRect{};
+    if (!ResolveReadbackNever(u32(header->Format.dword[1]), u32(header->Format.dword[2]), u32(header->Format.dword[3]),
+                              u32(header->Format.dword[5]), dest_level, source_rect != nullptr, rect.x1, rect.y1, rect.x2, rect.y2, dest_x,
+                              dest_y))
+      claim = detail::ClaimResolveReadback(dest_texture_va, header->Format, source_rect, dest_x, dest_y, dest_level, dest_slice);
   }
-  // Port 796: this resolve goes before the held clears; a clear of its own is held with them (a capture of its own: the targets,
-  // rect and values as now, no destination: the renderer clears and copies nothing).
-  DrawCapture *held = nullptr;
-  if (flags & 0x300) {
-    held = g_capture_pool.Take();
-    ReadResolveTargets(device, held->resolve_targets);
-    held->has_rect = true;
-    held->rect = *source_rect;
-    held->has_color = args->has_color;
-    std::memcpy(held->color, args->color, sizeof(held->color));
-    held->has_dest_format = false;
-    held->flags = flags;
-    held->dest_texture_va = 0;
-    held->dest_x = held->dest_y = 0;
-    held->dest_level = held->dest_slice = 0;
-    held->depth = clear_depth;
-    held->stencil = clear_stencil;
-    held->stack_headers = args->stack_headers;  // (the surfaces the game described on its stack, as for the resolve)
-#if defined(NFSMW_MOTOR_BASE)
-    // nfsmw-nx (2026-12-18): the clear brings the view too (a pooled capture keeps the last one's); the depth is reduced
-    // once a frame a view, whichever of the two runs first.
-    held->vp_vista = args->vp_vista;
-    held->vp_ok = args->vp_ok;
-    std::memcpy(held->vp, args->vp, sizeof(held->vp));
-#endif
-    args->flags = flags & ~0x300u;
-  }
-  g_resolve_clears_passed.fetch_add(1, std::memory_order_relaxed);
-  {
-    // Port 796, second form: the resolve held as well, joined to a held one of the same kind next to it (renut_resolve_joins); a
-    // group is joined only while no other held resolve writes its destination texture, so no write passes another of the same place.
-    static const bool joins_key = REXCVAR_GET(renut_resolve_joins);
-    const bool joins = joins_key && banjo::renut_gpu::g_ab_off_plain != 621;  // (in-run A/B 621: the off half joins nothing)
-    std::unique_lock lock(g_held_clears_mutex);
-    HeldClears &h = g_held_clears;
-    bool joined = false;
-    if (joins && h.copies) {
-      DrawCapture &last_same = *h.copy[h.copies - 1];
-      for (u32 i = 0; i < h.copies && !joined; ++i) {
-        DrawCapture &c = *h.copy[i];
-        if (c.dest_texture_va != args->dest_texture_va)
-          continue;
-        bool alone = true;  // the only held resolve into this texture
-        for (u32 j = 0; j < h.copies; ++j)
-          alone = alone && (j == i || h.copy[j]->dest_texture_va != args->dest_texture_va);
-        joined = alone && JoinResolve(c, *args);
-      }
-      (void)last_same;
-    }
-    if (joined) {
-      g_capture_pool.Give(args);  // (the game thread's give-back: Give(.., true) is the render thread's own list)
-      g_resolves_joined.fetch_add(1, std::memory_order_relaxed);
-    } else if (h.copies < kMostHeldClears && (joins || h.copies)) {
-      // held (behind any held resolve: a resolve never passes another one)
-      h.device_va = device_va;
-      h.copy[h.copies++] = args;
-    } else if (!h.copies) {  // (not joining, none held: pushed now, ahead of the held clears, as the first form did)
-      lock.unlock();
-      t_held_clears_push = true;
-      PushResolve(args);
-      t_held_clears_push = false;
-      lock.lock();
-    } else {  // (no room: everything held goes first, then this one)
-      lock.unlock();
-      FlushHeldClears();
-      PushResolve(args);
-      lock.lock();
-    }
-    if (h.copies)
-      g_held_clears_armed.store(true, std::memory_order_release);
-  }
-  if (held) {
-    std::lock_guard lock(g_held_clears_mutex);
-    HeldClears &h = g_held_clears;
-    h.device_va = device_va;
-    h.args[h.count++] = held;
-    g_held_clears_armed.store(true, std::memory_order_release);
-    const uint64_t n = g_resolve_clears_held.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n == 1 || n % 20000 == 0)
-      RGPU_INFO("[renut] renut_resolve_clears_held: {} clears made after the resolves that followed them ({} resolves passed held "
-                "clears, {} joined to the one before, {} clears joined, {} flushes)", n,
-                g_resolve_clears_passed.load(std::memory_order_relaxed), g_resolves_joined.load(std::memory_order_relaxed),
-                g_resolve_clears_joined.load(std::memory_order_relaxed), g_resolve_clear_flushes.load(std::memory_order_relaxed));
-  }
+  // Port 796: may this resolve pass the held clears (its rect apart from all of theirs, the same device)? And may it hold its own?
+  static std::atomic<int8_t> hold_key_slot{0};  // (port 1887: without a guard to wait for)
+  const bool hold_key = ::rex::LatchedFlag(hold_key_slot, HoldClearsAsk);
+  // (in-run A/B 620: its off half holds nothing, as before the port)
+  if (hold_key && banjo::renut_gpu::g_ab_off_plain != 620 && source_rect && source_rect->x2 > source_rect->x1 &&
+      source_rect->y2 > source_rect->y1)
+    return QueueResolveHeld(device_va, device, flags, source_rect, dest_texture_va, header, dest_x, dest_y, dest_level, dest_slice, clear_color,
+                            clear_depth, clear_stencil, claim);
+  render_thread::QueueHeld();  // (what is held, and the other held work, before the lock)
+  const ChainMutex::Hold lock(g_held_clears_mutex, true);
+  if (g_held_clears.count | g_held_clears.copies) [[unlikely]]
+    FlushHeldLocked();
+  ResolveRecord *const record = StraightBegins() ? nullptr : NewResolveRecord();  // (null, port 1813: made here)
+  ResolveArgs &args = record ? record->args : g_held_clears.copy[0];
+  WriteResolve(args, device, flags, source_rect, dest_texture_va, header, dest_x, dest_y, dest_level, dest_slice, clear_color, clear_depth,
+               clear_stencil, claim);
+  if (record) [[likely]]
+    return PushRecord(record, &RunResolveRecord);
+  RunResolve(args, nullptr, 0);
+  render_thread::EndDirect();
 }
 
 } // namespace renut::gpu

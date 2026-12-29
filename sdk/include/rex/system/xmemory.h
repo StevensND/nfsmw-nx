@@ -18,11 +18,14 @@
 #include <utility>
 #include <vector>
 
+#include <rex/hot_data.h>  // port 1493: REX_IN_PROGRAM
 #include <rex/memory/utils.h>
 #include <rex/platform.h>  // port 655: REX_PLATFORM_SWITCH (the card groups)
 #include <rex/ppc/func.h>  // PPCFunc type
 #include <rex/system/access_gen_rule.h>  // port 863
 #include <rex/system/mmio_handler.h>
+#include <rex/system/page_bits.h>  // port 1692: UsedPages
+#include <rex/system/page_entry.h>
 #include <rex/thread/mutex.h>
 
 namespace rex::stream {
@@ -49,6 +52,17 @@ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
 #endif
 }
 
+/// Port 1487 (host code round, 2026-12-27): the host's page size where it is known when this is compiled: 4 KB on the
+/// Switch (core/memory_switch.cpp: page_size() and allocation_granularity() return that constant), the smallest guest
+/// page (memory_switch.cpp asserts that they agree). 0 elsewhere: asked at the start.
+constexpr u32 FixedHostPageSize() noexcept {
+#if REX_PLATFORM_SWITCH
+  return 0x1000u;
+#else
+  return 0u;
+#endif
+}
+
 }  // namespace rex::memory::detail
 
 namespace rex::memory {
@@ -70,7 +84,7 @@ class Memory;
 // it checks to 1 and proves its cached vertex and index copies by them (banjo_renut_store_cards). The guest window's
 // base: nullptr before Memory::Initialize. Data of the runtime: code outside it (the app; on Windows the runtime is a
 // DLL) passes the guest window's base (Memory::virtual_membase) to MarkStoreCardsAt instead.
-extern u8* g_store_cards;
+REX_IN_PROGRAM extern u8* g_store_cards;  // (port 1493: hidden, no load through the GOT)
 
 // pgr4-nx (2026-12-08, the user's 24.4 ms goal; the card groups): a byte for each 64 cards (one 64-byte card line),
 // indexed by the card's offset >> 6 (the cards end at 0xFFFFF: 0x4000 groups). A writer that zeroes a card zeroes its
@@ -82,7 +96,7 @@ extern u8* g_store_cards;
 // tree's card marks, the hot copies, Renut) cannot name; there every writer marks its card as before and
 // renut_card_groups stays off (app/src/cpu/banjo_hot_guest.cpp: g_banjo_card_groups).
 #if REX_PLATFORM_SWITCH
-extern "C" u8 rex_card_groups[0x4000];
+extern "C" REX_IN_PROGRAM u8 rex_card_groups[0x4000];
 
 // The groups of cards first..last (card offsets), after the cards' zeros: the barrier, then each group's zero.
 inline void MarkCardGroupsAfterCards(u32 first, u32 last) noexcept {
@@ -205,6 +219,18 @@ inline void RexStoreCardsReportMiss(const void*, size_t) {}
 
 namespace rex::memory {
 
+// Port 1737 (memory_export_write_cards, on): a kernel export or CRT hook wrote `length` bytes of guest memory from the host: their
+// store cards, AFTER the bytes and behind a store barrier (a card before its bytes can be taken back by the renderer between
+// the two). By the pointer the export was given (in the guest window; any other pointer is left alone), or by a physical address:
+// Memory::TranslatePhysical's pointers lie outside the window, and MarkStoreCardsHost says nothing about them.
+// Every export that fills a buffer calls one of them, or stands in tools/tests/export_cards.txt with the reason (export_cards_test.py asks).
+void MarkExportWrite(const void* host, size_t length) noexcept;
+void MarkExportWritePhysical(u32 physical_address, size_t length) noexcept;
+
+// Port 994 (memory_stacks_top_down, off): AllocRange's top_down for a guest stack (XThread, the CRT's CreateThread hook,
+// MmCreateKernelStack).
+bool StacksTopDown();
+
 enum SystemHeapFlag : uint32_t {
   kSystemHeapVirtual = 1 << 0,
   kSystemHeapPhysical = 1 << 1,
@@ -254,31 +280,11 @@ struct HeapAllocationInfo {
   uint32_t protect;
 };
 
-// Describes a single page in the page table.
-union PageEntry {
-  uint64_t qword;
-  struct {
-    // Base address of the allocated region in 4k pages.
-    uint32_t base_address : 20;
-    // Total number of pages in the allocated region in 4k pages.
-    uint32_t region_page_count : 20;
-    // Protection bits specified during region allocation.
-    // Composed of bits from MemoryProtectFlag.
-    uint32_t allocation_protect : 4;
-    // Current protection bits as of the last Protect.
-    // Composed of bits from MemoryProtectFlag.
-    uint32_t current_protect : 4;
-    // Allocation state of the page as a MemoryAllocationFlag bit mask.
-    uint32_t state : 2;
-    uint32_t reserved : 14;
-  };
-};
-
 // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo): raised at the start and the end (base port 260) of every heap
 // operation that can take read access from a page (Decommit, Release, Protect, Reset, Restore, AllocFixed without
 // read access): an answer that a range was readable holds while it is unchanged (the renderer's vertex fills keep
 // such answers instead of walking the page table).
-extern std::atomic<uint64_t> g_page_access_generation;
+REX_IN_PROGRAM extern std::atomic<uint64_t> g_page_access_generation;
 
 // Heap abstraction for page-based allocation.
 class BaseHeap {
@@ -320,11 +326,15 @@ class BaseHeap {
 
   // Offset added to the virtual addresses to convert them to host addresses
   // (not including membase).
+#if REX_PLATFORM_SWITCH
+  static constexpr uint32_t host_address_offset() { return 0; }  // port 1487: PhysicalHostOffset (PhysicalHeap::Initialize checks it)
+#else
   uint32_t host_address_offset() const { return host_address_offset_; }
+#endif
 
   template <typename T = uint8_t*>
   inline T TranslateRelative(size_t relative_address) const {
-    return reinterpret_cast<T>(membase_ + heap_base_ + host_address_offset_ + relative_address);
+    return reinterpret_cast<T>(membase_ + heap_base_ + host_address_offset() + relative_address);
   }
 
   // Disposes and decommits all memory and clears the page table.
@@ -401,6 +411,12 @@ class BaseHeap {
  protected:
   BaseHeap();
 
+#if REX_PLATFORM_SWITCH
+  // Port 1487: a host page is never larger than a guest page here (detail::FixedHostPageSize), so there is nothing to
+  // reconcile and no lock to take for it: what the three below answer in that case.
+  static constexpr bool SyncHostPageAccess(uint32_t, uint32_t) { return true; }
+  static std::unique_lock<std::recursive_mutex> AcquireHostPageReconcileLock() { return {}; }
+#else
   // Callers must hold the global critical region - see
   // AcquireHostPageReconcileLock.
   bool SyncHostPageAccess(uint32_t start_page_number, uint32_t end_page_number);
@@ -425,6 +441,7 @@ class BaseHeap {
   // protection, so silently unprotecting here would disable the watch forever.
   // Only PhysicalHeap tracks this; every other heap has no watch state.
   virtual bool IsHostPageWriteWatched(uint32_t host_page_number) const { return false; }
+#endif
 
   void Initialize(memory::Memory* memory, uint8_t* membase, HeapType heap_type, uint32_t heap_base,
                   uint32_t heap_size, uint32_t page_size, uint32_t host_address_offset = 0);
@@ -443,8 +460,20 @@ class BaseHeap {
   std::vector<PageEntry> page_table_;
   // Port 474 (heap_used_bitmap): a bit per page of page_table_, set while its state is not 0 (rex/system/page_bits.h),
   // kept wherever a state goes to or from 0 (AllocFixed, AllocRange, Release, Restore, Reset); AllocRange searches it.
-  std::vector<uint64_t> used_bits_;
+  rex::memory::page_bits::UsedPages used_bits_;  // (port 1692: with a row above them)
   void RebuildUsedBits();
+
+  // Port 1507: the steps AllocFixed and AllocRange share, and AllocRange's rare ways (xmemory.cpp).
+  bool HostAlloc(uint32_t start_page_number, uint32_t page_count, uint32_t allocation_type, uint32_t protect);
+  bool FinishAlloc(uint32_t start_page_number, uint32_t page_count, uint32_t allocation_type, uint32_t protect);
+  uint32_t ScanFreeRun(uint32_t low_page_number, uint32_t high_page_number, uint32_t page_count, uint32_t page_scan_stride,
+                       bool top_down) const;
+  struct AllocFailure {
+    const char* why;
+    uint32_t pages, low_page, high_page, low_address, high_address, size, alignment, allocation_type;
+    bool top_down;
+  };
+  void LogAllocFailure(const AllocFailure& f);
   std::atomic<uint64_t> page_access_generation_{1};  // port 863
   std::atomic<uint64_t> chunk_access_gen_[kAccessGenChunks];
 };
@@ -500,6 +529,7 @@ class PhysicalHeap : public BaseHeap {
   uint32_t GetPhysicalAddress(uint32_t address) const;
 
  protected:
+#if !REX_PLATFORM_SWITCH  // port 1487: BaseHeap has the Switch's
   bool IsHostPageWriteWatched(uint32_t host_page_number) const override;
 
   // Allocation on these heaps delegates to parent_heap_, whose own reconcile
@@ -507,6 +537,11 @@ class PhysicalHeap : public BaseHeap {
   // parent will need it, so the ordering holds even for a heap whose own guest
   // pages are large enough to skip reconciling but whose parent's are not.
   std::unique_lock<std::recursive_mutex> AcquireHostPageReconcileLock() const override;
+#endif
+
+  uint32_t system_page_size() const {  // port 1487: a constant where it is one, so that no page number takes a division
+    return detail::FixedHostPageSize() ? detail::FixedHostPageSize() : system_page_size_;
+  }
 
   VirtualHeap* parent_heap_;
 
@@ -592,7 +627,14 @@ class Memory {
 
   // Translates a host address to a guest virtual address.
   // Note that the contents at the returned host address are big-endian.
+#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
   uint32_t HostToGuestVirtual(const void* host_address) const;
+#else
+  // Port 1487: as TranslateVirtual above, the plain difference: no heap has a host offset here.
+  uint32_t HostToGuestVirtual(const void* host_address) const {
+    return uint32_t(reinterpret_cast<size_t>(host_address) - reinterpret_cast<size_t>(virtual_membase_));
+  }
+#endif
 
   // Returns the guest physical address for the guest virtual address, or
   // UINT32_MAX if it can't be obtained.
@@ -760,9 +802,14 @@ class Memory {
 
   bool AccessViolationCallback(std::unique_lock<std::recursive_mutex> global_lock_locked_once,
                                void* host_address, bool is_write);
+  bool UnansweredAccess(BaseHeap* heap, uint32_t virtual_address, void* host_address, bool is_write);  // port 1507
   static bool AccessViolationCallbackThunk(
       std::unique_lock<std::recursive_mutex> global_lock_locked_once, void* context,
       void* host_address, bool is_write);
+
+  uint32_t system_page_size() const {  // port 1487
+    return detail::FixedHostPageSize() ? detail::FixedHostPageSize() : system_page_size_;
+  }
 
   std::filesystem::path file_name_;
   uint32_t system_page_size_ = 0;
@@ -809,6 +856,11 @@ class Memory {
     PhysicalHeap vC0000000;
     PhysicalHeap vE0000000;
   } heaps_;
+  // Port 1487: LookupHeap's answers by the address's first digit.
+  BaseHeap* const heap_at_[16] = {&heaps_.v00000000, &heaps_.v00000000, &heaps_.v00000000, &heaps_.v00000000,
+                                  &heaps_.v40000000, &heaps_.v40000000, &heaps_.v40000000, &heaps_.v40000000,
+                                  &heaps_.v80000000, &heaps_.v90000000, &heaps_.vA0000000, &heaps_.vA0000000,
+                                  &heaps_.vC0000000, &heaps_.vC0000000, &heaps_.vE0000000, &heaps_.vE0000000};
 
   friend class BaseHeap;
 

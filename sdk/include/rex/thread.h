@@ -265,6 +265,16 @@ inline std::pair<WaitResult, size_t> WaitAny(
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682396(v=vs.85).aspx
 class Event : public WaitHandle {
  public:
+  // Port 1671: the event's state in one word (rex/thread/event_word.h), where the platform has it (the Switch), else null.
+  virtual class EventWord* event_word() { return nullptr; }
+  // Port 1674: a thread that was blocked on that word when it was closed, still counted: the rest of its wait (rex/thread/
+  // unheld_wait.h). start: the mark it began waiting at.
+  virtual WaitResult GoOnWaiting(uint32_t start, bool infinite, std::chrono::steady_clock::time_point deadline) {
+    (void)start, (void)infinite, (void)deadline;
+    return WaitResult::kFailed;
+  }
+  // Port 1914: Set, for a caller that has found the event's word closed (it stays so).
+  virtual void SetClosed() { Set(); }
   // Creates a manual-reset event object, which requires the use of the
   // Reset function to set the event state to nonsignaled.
   // If initial_state is true the event will start in the signaled state.
@@ -295,7 +305,14 @@ class Event : public WaitHandle {
   // The ultimate rebase: on the Switch's address-wait events with thread_event_pulse_exact (PulseExact).
   using PulseLatchHook = void (*)(const char* name, int kind, uint64_t total);
   virtual void EnablePulseLatch(const char* name, PulseLatchHook hook) {}
+
+  // Port 1298 (2026-12-27): whether the event is signaled now, read without changing it: no wait that takes the signal of an
+  // auto-reset event, no Set that gives it back. False: the platform cannot tell, and nothing was written.
+  virtual bool ReadState(bool* out_signaled) { return false; }
 };
+
+enum class SemaphoreStep : uint8_t;  // rex/thread/semaphore_word.h
+enum class HeldStep : uint8_t;
 
 // Models a Win32-like semaphore object.
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682438(v=vs.85).aspx
@@ -304,6 +321,12 @@ class Semaphore : public WaitHandle {
   // Game-code batch 4, idea 255: the count's word when waits and releases may change it without the mutex (Switch with
   // thread_semaphore_fast), else null.
   virtual class SemaphoreWord* fast_word() { return nullptr; }
+  // Port 1677 (WaitOnSemaphoreWord's under_mutex): a waiting thread's step on that word where a wait on several objects has the
+  // say over the units, under the semaphore's mutex.
+  virtual SemaphoreStep StepUnderMutex(HeldStep at, uint32_t* seen, std::chrono::steady_clock::time_point deadline) {
+    (void)at, (void)seen, (void)deadline;
+    return SemaphoreStep{};
+  }
   // Creates a new semaphore object.
   // The initial_count must be greater than or equal to zero and less than or
   // equal to maximum_count. The state of a semaphore is signaled when its count

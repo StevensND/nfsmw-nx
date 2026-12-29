@@ -124,7 +124,7 @@ namespace {
 
 }
 
-bool accept(const cache::Loaded& cache, const Request& request, Plan& out, Rejection& why) {
+[[gnu::cold]] bool accept(const cache::Loaded& cache, const Request& request, Plan& out, Rejection& why) {
     out = Plan{};
     why = Rejection{};
 
@@ -273,7 +273,7 @@ bool accept(const cache::Loaded& cache, const Request& request, Plan& out, Rejec
     return true;
 }
 
-bool load(
+[[gnu::cold]] bool load(
     const std::string_view root,
     const Digest& key,
     const Request& request,

@@ -73,6 +73,9 @@ namespace os::switch_cpu_profiler
     // writer held stderr's lock (and the profiler its thread list).
     void WriteLog(const char* text, size_t size);
     inline void WriteLog(const std::string& text) { WriteLog(text.data(), text.size()); }
+    // Port 1508 (host code round, 2026-12-27): a formatted piece (at most 383 characters) behind a report's text. One function
+    // for the some fifty places that wrote into a buffer and then put the buffer behind the text.
+    void Append(std::string& out, const char* format, ...) __attribute__((format(printf, 2, 3)));
     // banjo-nx: printf-style line for the same log (replaces Unleashed's fprintf(stderr, ...)).
     void WriteLogF(const char* format, ...) __attribute__((format(printf, 1, 2)));
 }

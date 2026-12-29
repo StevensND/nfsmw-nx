@@ -103,15 +103,6 @@ u32 LevelBytes(const TextureLevelLayout &level, TextureDimension dimension, u32 
 
 } // namespace
 
-TextureFetch TextureFetch::FromHeader(const d3d::TextureFetchConstant &header) {
-  TextureFetch fetch = FromGuest(header);
-  if (fetch.BasePage())
-    fetch.dword[1] = (fetch.dword[1] & 0xFFFu) | (d3d::CpuToGpuAddress(fetch.dword[1] & ~0xFFFu) & ~0xFFFu);
-  if (fetch.MipPage())
-    fetch.dword[5] = (fetch.dword[5] & 0xFFFu) | (d3d::CpuToGpuAddress(fetch.dword[5] & ~0xFFFu) & ~0xFFFu);
-  return fetch;
-}
-
 void TextureFetch::Size(u32 &width, u32 &height, u32 &depth) const {
   const u32 add = (Border() ? 2u : 0u) + 1;
   const u32 size = dword[2];

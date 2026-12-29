@@ -25,7 +25,9 @@ constexpr rex::input::DeviceId kNopDevice = static_cast<rex::input::DeviceId>(0x
 }  // namespace
 
 NopInputDriver::NopInputDriver(rex::ui::Window* window, size_t window_z_order)
-    : InputDriver(window, window_z_order) {}
+    : InputDriver(window, window_z_order) {
+  set_always_idle();  // port 1472
+}
 
 NopInputDriver::~NopInputDriver() = default;
 

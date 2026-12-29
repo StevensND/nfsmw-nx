@@ -16,6 +16,7 @@
 #include <rex/assert.h>
 #include <rex/bit.h>
 #include <rex/dbg.h>
+#include <rex/graphics/page_bits.h>  // port 2046
 #include <rex/graphics/shared_memory.h>
 #include <rex/math.h>
 #include <rex/memory.h>
@@ -278,6 +279,16 @@ bool SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocations,
       "Sparse host GPU memory allocation has been initialized, but the "
       "implementation doesn't provide AllocateSparseHostGpuMemoryRange");
   return false;
+}
+
+bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) {  // port 2046
+  if (length == 0 || start >= kBufferSize) {
+    return true;
+  }
+  length = std::min(length, kBufferSize - start);
+  auto global_lock = global_critical_region_.Acquire();
+  return AllPagesSet(system_page_flags_valid_.data(), system_page_flags_valid_.size(), start >> page_size_log2_,
+                     (start + length - 1) >> page_size_log2_);
 }
 
 void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu) {

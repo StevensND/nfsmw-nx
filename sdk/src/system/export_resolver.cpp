@@ -20,16 +20,6 @@ ExportResolver::Table::Table(const std::string_view module_name,
                              const std::vector<Export*>* exports_by_ordinal)
     : exports_by_ordinal_(exports_by_ordinal) {
   module_name_ = rex::string::utf8_find_base_name_from_guest_path(module_name);
-
-  exports_by_name_.reserve(exports_by_ordinal_->size());
-  for (size_t i = 0; i < exports_by_ordinal_->size(); ++i) {
-    auto export_entry = exports_by_ordinal_->at(i);
-    if (export_entry) {
-      exports_by_name_.push_back(export_entry);
-    }
-  }
-  std::sort(exports_by_name_.begin(), exports_by_name_.end(),
-            [](Export* a, Export* b) { return std::strcmp(a->name, b->name) < 0; });
 }
 
 ExportResolver::ExportResolver() = default;
@@ -38,17 +28,9 @@ ExportResolver::~ExportResolver() = default;
 
 void ExportResolver::RegisterTable(const std::string_view module_name,
                                    const std::vector<rex::runtime::Export*>* exports) {
+  // Port 1468 (host code round, 2026-12-27; idea 6663): the exports by name (one table a module and one of all, both sorted
+  // here at every start) are gone: nothing asked for them, every look-up is by ordinal.
   tables_.emplace_back(module_name, exports);
-
-  all_exports_by_name_.reserve(all_exports_by_name_.size() + exports->size());
-  for (size_t i = 0; i < exports->size(); ++i) {
-    auto export_entry = exports->at(i);
-    if (export_entry) {
-      all_exports_by_name_.push_back(export_entry);
-    }
-  }
-  std::sort(all_exports_by_name_.begin(), all_exports_by_name_.end(),
-            [](Export* a, Export* b) { return std::strcmp(a->name, b->name) < 0; });
 }
 
 Export* ExportResolver::GetExportByOrdinal(const std::string_view module_name, uint16_t ordinal) {

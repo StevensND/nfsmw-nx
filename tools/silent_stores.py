@@ -35,6 +35,8 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import guest_count  # noqa: E402  port 1221
+
 RULES = os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', 'silent_stores.txt')
 FUNC = re.compile(r'^DEFINE_REX_FUNC\w*\(sub_([0-9A-F]{8})\) \{')
 NOTE = re.compile(r'^\t// [a-z][\w.]*(?: |$)')
@@ -106,6 +108,10 @@ def mark(text, rules, done):
         m = FUNC.match(l)
         if m:
             func, k = int(m.group(1), 16), 0
+        elif l.startswith('}'):
+            func = None
+        elif func is not None and l.startswith('loc_'):
+            k = guest_count.at_label(l, func, k)  # port 1221
         elif func is not None and NOTE.match(l):
             at = func + 4 * k
             k += 1

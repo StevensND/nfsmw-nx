@@ -254,6 +254,16 @@ REXCVAR_DEFINE_INT32(switch_stream_free_core3, 1, "Banjo/Enhancements",
                      "Frame Tap works on core 3). 1 = only while one is, 2 = always, 0 = never")
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1157 (2026-12-26): the SDK reads these two by name as well (port 792's interval; kanelynch-nx's census in
+// exception_handler_switch.cpp, spongebob-nx's finding), and nothing defined them, so they could not be set.
+REXCVAR_DEFINE_BOOL(switch_profile_exact_interval, true, "Banjo/Enhancements",
+                    "Switch: rex_profile.log's report covers the time since the counters were last read. false: since the "
+                    "end of the last report, as before port 792 (its rates then read up to ~12 % high)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(switch_read_fault_census, false, "Banjo/Enhancements",
+                    "Switch: rex_profile.log also names the guest pages read through the fault handler's emulation most "
+                    "often, the code that read them, and how many of those reads removed a watch; a diagnostic")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // blur-nx (2026-11-17, the Renut audit's #29): read by name by the SDK's profiler thread (switch_perf.cpp).
 REXCVAR_DEFINE_BOOL(switch_perf_count_calls, true, "Banjo/Enhancements",
                     "Switch: the wrapped libnx calls (kicks, GPU mappings, cache cleans, yields and sleeps) counted for "
@@ -261,6 +271,11 @@ REXCVAR_DEFINE_BOOL(switch_perf_count_calls, true, "Banjo/Enhancements",
                     "config that reads no reports)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(switch_overlay_sliding_fps, true, "Banjo/Enhancements",
+                    "Switch, port 1243 (from nfsmw-nx): the FPS a console overlay (Status Monitor) shows are the presents of the last "
+                    "second, renewed at each pass of the profiler's thread, the same in both its rows. false: once a second, and an "
+                    "average of ten single present intervals, which jumps when presents come in bursts")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 758 (NFSMW-Renut, StevensND): read by name by the SDK's overlay thread (switch_perf.cpp, OverlayMain).
 REXCVAR_DEFINE_BOOL(switch_overlay_own_thread, false, "Banjo/Enhancements",
                     "Switch: Status Monitor's frame rate published by a thread of its own, not by the profiler's, which "
@@ -276,10 +291,18 @@ REXCVAR_DEFINE_INT32(switch_overlay_core_gap_ms, 20, "Banjo/Enhancements",
 
 // The native copies of hot game functions (src/cpu/banjo_hot_guest.cpp, from sa2-nx): one key per function
 // (banjo_cpu_native_<function>, CPU group), defined by the list tools/localize_native.py writes. Calls `row` for each.
+namespace banjo::hand {
+void FixedKeysCheck();  // port 1291, banjo_hot_guest.cpp
+}
 namespace banjo::hot {
 void ForEachKey(void (*row)(void* user, const char* key, bool own), void* user);
 }  // namespace banjo::hot
 
+#if defined(RENUT_RESET_GUARD)
+namespace rex::reset_guard {
+void ReadKeys();  // cpu/banjo_hot_guest.cpp
+}
+#endif
 namespace banjo {
 
 namespace {
@@ -339,6 +362,10 @@ void ApplyMasterSwitches() {
   g_rex_guest_cas_seq_cst = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(blur_guest_cas_relaxed)) ? 0 : 1;
   g_rex_guest_fence_full = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(blur_guest_fences_split)) ? 0 : 1;
 #endif
+#if defined(RENUT_RESET_GUARD)
+  rex::reset_guard::ReadKeys();
+#endif
+  hand::FixedKeysCheck();  // port 1291
   CodegenChecksInit();
 #if defined(REX_STACK_RANGE_CHECK)
   LateFormsTell();  // RENUT_LATE_FORMS_CHECK's test builds: how many it compared, every 30 s

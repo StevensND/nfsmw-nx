@@ -1,0 +1,154 @@
+// Port 1866 (2026-12-28): temporal anti-aliasing, the pass
+// that makes the picture. The scene is drawn shifted by a part of a pixel, another one each frame (port 1342); here the new picture is laid over the
+// frames before, each pixel's from where its surface was then: by the motion of the nearest of the depths around (an edge moves with what is in front),
+// the camera's or that of a thing which moves by itself (port 1344). What no longer fits is held to the colours around: a box of their mean and
+// deviation, in luma and one chroma. A pixel like its four neighbours is its own answer (on the console a third to a half of a picture).
+// Colours two channels at a time, in halves (dk_h2op: uam patch 15); what is linear over the picture comes from taa_resolve_vs.
+// Of taa_resolve_ps and its kin: OWN: things move by themselves; NEARER: min, or max for a depth whose larger values are the nearer ones; PART: the
+// history is a part of its texture (dynamic resolution), or the camera has a part of the picture (a split screen's: port 1867); OVER: a scene laid
+// over another (port 1867), whose depth says which pixels are its own: those and one around them; the others get alpha 0, and stay as they are.
+layout(binding = 0) uniform sampler2D t_color;    // point; the scene, shifted
+layout(binding = 1) uniform sampler2D t_depth;    // point
+layout(binding = 2) uniform sampler2D t_history;  // linear, 0 outside: no history there. Alpha: how much the next frame may keep of it, thirds
+#ifdef OWN
+layout(binding = 3) uniform sampler2D t_motion;   // point; fsr3_object_ps's (0: none here)
+#endif
+// MARKS (port 1976), in OWN's place: no vectors, but the number of the thing in the stencil wherever its depth is (0: none that moves by itself), and
+// where its pixels were the frame before in a table (render/fsr3_rules.h Things).
+#ifdef MARKS
+layout(binding = 3) uniform usampler2D t_marks;   // point
+struct Thing { vec4 r0, r1, r2; };  // three rows: (u, v, depth, 1) as they are drawn to (u, v, 1) times w
+layout(std140, binding = 6) uniform TaaThings
+{
+    uvec4 things;  // how many (in the place of number 0)
+    uvec4 none[2];
+    Thing thing[255];
+};
+#endif
+#ifndef OVER
+layout(location = 0) noperspective in vec4 v0;    // the pixel's middle; three quarters of a pixel left of and above it
+layout(location = 1) noperspective in vec2 v1;    // right of and below it
+layout(location = 2) noperspective in vec3 v2;    // the camera's rows, without the depth's part
+#endif
+layout(location = 0) out vec4 o;                  // rgb10a2, as the history
+#ifndef PART
+layout(location = 1) out vec4 p;                  // port 1977: the scene's picture itself, with the alpha it had (no second target: not written)
+#endif
+
+#define FU(x) floatBitsToUint(x)
+#define F(x) uintBitsToFloat(x)
+#define ADD2(a, b) dk_h2op(0u, a, b, 0u)
+#define SUB2(a, b) dk_h2op(0x80u, a, b, 0u)
+#define MUL2(a, b) dk_h2op(1u, a, b, 0u)
+#define FMA2(a, b, c) dk_h2op(2u, a, b, c)
+#define FMA2F(a, f, c) dk_h2op(0x12u, a, FU(f), c)  // f: a float for both
+#define FMA2FF(a, f, g) dk_h2op(0x412u, a, FU(f), FU(g))
+#define FMA2X(a, k, c) dk_h2op(0x22u, a, k, c)      // the first of k for both
+#define FMA2Y(a, k, c) dk_h2op(0x32u, a, k, c)
+#define ADDX(a, b) F(dk_h2op(0x4028u, a, b, 0u))    // the first ones' sum, a float
+#define ADDY(a, b) F(dk_h2op(0x403Cu, a, b, 0u))
+#define SQX(a, c) F(dk_h2op(0x482Au, a, a, c))      // a * a + c
+#define SQY(a, c) F(dk_h2op(0x4C3Eu, a, a, c))
+#define ABSX(a, f) F(dk_h2op(0x4119u, a, FU(f), 0u))  // |a| * f
+#define ABSY(a, f) F(dk_h2op(0x411Du, a, FU(f), 0u))
+#define FX(a) F(dk_h2op(0x4000u, a, 0u, 0u))
+#define FY(a) F(dk_h2op(0x400Cu, a, 0u, 0u))
+// (r + 2 g + b, r - g / 4 - b) of (r, g) and (b, -)
+#define YC(rg, b) dk_h2op(0xEu, rg, 0xB4004000u, dk_h2op(0x80Au, b, 0xBC003C00u, rg))
+#define GM(rg, yc) F(dk_h2op(0x581Eu, rg, FU(4.0), yc))  // 2 g - r - b, of (r, g) and its YC
+#define K 0x3266C400u  // (-4, 0.2)
+#define READ(t, n, q) uint n##_rg, n##_b; { vec4 t_ = texture(t, q); n##_rg = dk_h2op(0x8000u, FU(t_.x), FU(t_.y), 0u); n##_b = dk_h2op(0x8000u, FU(t_.z), FU(t_.w), 0u); }
+// (-1,0) (0,0) (0,-1) (-1,-1); (0,1) (1,1) (1,0) (0,0)
+#define DEPTHS vec4 a = textureGather(t_depth, v0.zw), b = textureGather(t_depth, v1); float dn = NEARER(NEARER(NEARER(a.x, b.z), NEARER(a.z, b.x)), a.y);
+
+void main()
+{
+#ifdef OVER
+    // (port 1971: out of the pixel's place, not over the triangle: the same bits whichever way the pixel is reached. taa_resolve_vs has the sums)
+    vec4 v0;
+    v0.xy = gl_FragCoord.xy * lr.zw;
+    v0.zw = v0.xy - 0.75 * lr.zw;
+    vec2 v1 = v0.xy + 0.75 * lr.zw;
+#endif
+    READ(t_color, c, v0.xy)
+#ifdef OVER
+    DEPTHS
+    if (dn == jit.z)
+        o = vec4(FX(c_rg), FY(c_rg), FX(c_b), 0.0);
+    else
+    {
+#endif
+    READ(t_color, l, v0.zy) READ(t_color, r, vec2(v1.x, v0.y)) READ(t_color, u, v0.xw) READ(t_color, d, vec2(v0.x, v1.y))
+    // the differences across the middle; how far the four around are from it, times four; ten times the spread in luma and chroma, nearly
+    uint x_rg = SUB2(l_rg, r_rg), x_b = SUB2(l_b, r_b), y_rg = SUB2(u_rg, d_rg), y_b = SUB2(u_b, d_b);
+    uint s_rg = FMA2X(c_rg, K, ADD2(ADD2(l_rg, r_rg), ADD2(u_rg, d_rg))), s_b = FMA2X(c_b, K, ADD2(ADD2(l_b, r_b), ADD2(u_b, d_b)));
+    uint X = YC(x_rg, x_b), Y = YC(y_rg, y_b), S = YC(s_rg, s_b), V = FMA2(Y, Y, MUL2(X, X));
+    float luma = SQX(S, V), chroma = SQY(S, V);
+    if (luma + chroma <= 0.00244140625)
+        o = vec4(FX(c_rg), FY(c_rg), FX(c_b), 1.0);
+    else
+    {
+#ifdef OVER
+        vec3 h_ = vec3(v0.xy - jit.xy, 1.0);
+        float w_ = dot(cam2.xyw, h_);
+        vec3 v2 = vec3(dot(cam0.xyw, h_) + jit.x * w_, dot(cam1.xyw, h_) + jit.y * w_, w_);
+#else
+        DEPTHS
+#endif
+        vec3 R = v2 + dz.xyz * dn;
+#ifdef MARKS
+        // (the one of the five that the depth is of: the mark is that pixel's. One at the side before one above or below)
+        float across = float(b.z == dn) - float(a.x == dn), down = float(b.x == dn) - float(a.z == dn);
+        vec2 to = vec2(across, down - down * (across * across)) * lr.zw, aside = vec2(0.0);
+        uint n = texture(t_marks, v0.xy + to).x;
+#ifdef OVER
+        if (n - 1u < things.x)
+#else
+        if (n - 1u < things.x && dn != jit.z)  // (where nothing was drawn the mark is an older picture's)
+#endif
+        {
+            aside = to;
+            vec2 q = v0.xy + to;
+#define ROW(r) (r.w + r.z * dn + r.y * q.y) + r.x * q.x
+            R = vec3(ROW(thing[n - 1u].r0), ROW(thing[n - 1u].r1), ROW(thing[n - 1u].r2));
+        }
+        vec2 pu = R.xy * (1.0 / R.z) - aside;
+#else
+        vec2 pu = R.xy * (1.0 / R.z);
+#endif
+#ifdef OWN
+        vec4 own = texture(t_motion, v0.xy + vec2(float(b.z == dn) - float(a.x == dn), float(b.x == dn) - float(a.z == dn)) * lr.zw);
+        float at = dn > 0.5 ? dn - 1.0 : dn;
+        pu = mix(pu, v0.xy + own.xy, bvec2(abs(own.z - at) < abs(at * 0.002)));
+#endif
+        vec2 mv = pu - v0.xy;
+        float slow = clamp((abs(mv.x) + abs(mv.y)) * keep.x, 0.0, 1.0);
+#ifdef PART
+        vec2 q = min(pu * his.xy, his.zw), off = abs(pu * part.xy - part.zw);
+        READ(t_history, h, q)
+        float held = FY(h_b) * float(max(off.x, off.y) <= 0.5);
+#else
+        READ(t_history, h, pu)
+        float held = FY(h_b);
+#endif
+        uint m_rg = FMA2Y(s_rg, K, c_rg), m_b = FMA2Y(s_b, K, c_b), f_rg = SUB2(h_rg, m_rg), f_b = SUB2(h_b, m_b), P = YC(f_rg, f_b);
+        float far_out = max(ABSX(P, inversesqrt(luma)), ABSY(P, inversesqrt(chroma)));
+#ifdef OVER
+        // and green against magenta: the picture behind a still thing moves on, and what an edge keeps of it can lie between the two colours of now in
+        // luma and in the one chroma, and still be neither (a green rim around grey before blue). A whole picture gains nothing by it.
+        float gx = GM(x_rg, X), gy = GM(y_rg, Y), gs = GM(s_rg, S);
+        far_out = max(far_out, abs(GM(f_rg, P)) * inversesqrt(gx * gx + (gy * gy + gs * gs)));
+#endif
+        float k = min(held, keep.y - keep.z * slow), w = 1.0 - k, t = clamp((dz.w - keep.w * slow) * (1.0 / far_out), 0.0, 1.0) * k;
+        // from the mean: the history's share, and the new colour's; the rounding to 10 bits another in every frame, right on average
+        uint D_rg = FMA2F(f_rg, t, FMA2F(y_rg, fil.z * w, FMA2F(x_rg, fil.y * w, FMA2FF(s_rg, fil.x * w, fil.w))));
+        uint D_b = FMA2F(f_b, t, FMA2F(y_b, fil.z * w, FMA2F(x_b, fil.y * w, FMA2FF(s_b, fil.x * w, fil.w))));
+        o = vec4(ADDX(m_rg, D_rg), ADDY(m_rg, D_rg), ADDX(m_b, D_b), held + 1.0 / 3.0);
+    }
+#ifndef PART
+    p = vec4(o.xyz, FY(c_b));
+#endif
+#ifdef OVER
+    }
+#endif
+}

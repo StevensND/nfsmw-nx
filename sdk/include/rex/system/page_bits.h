@@ -171,6 +171,92 @@ inline uint32_t LastFree(const std::vector<uint64_t>& bits, uint32_t first, uint
   }
 }
 
+// Port 1692 (host code round, 2026-12-27): the bits with a row above them, a bit for each word that has a free page. The two walks past used
+// pages (LastFree at every top-down allocation of a packed heap: 100 MB of 4 KB pages are 400 words, 50 lines) step over 64 full words, 16 MB of
+// 4 KB pages, at a time. The same answers: a word without a bit has no free page, which is what the walk found out one by one.
+struct UsedPages {
+  std::vector<uint64_t> bits;
+  std::vector<uint64_t> open;
+
+  // From bits, after they were written from outside.
+  void CountOpen() {
+    open.assign((bits.size() + 63) / 64, 0);
+    for (size_t i = 0; i < bits.size(); ++i) {
+      open[i >> 6] |= uint64_t(bits[i] != ~0ull) << (i & 63);
+    }
+  }
+};
+
+inline void Mark(UsedPages& pages, uint32_t first, uint32_t count, bool used) {
+  Mark(pages.bits, first, count, used);
+  const size_t words = pages.bits.size();
+  if (!count || (first >> 6) >= words) {
+    return;
+  }
+  const size_t last_word = size_t(std::min<uint64_t>((uint64_t(first) + count - 1) >> 6, words - 1));
+  for (size_t word = first >> 6; word <= last_word; ++word) {
+    const uint64_t bit = 1ull << (word & 63);
+    uint64_t& row = pages.open[word >> 6];
+    row = pages.bits[word] != ~0ull ? (row | bit) : (row & ~bit);
+  }
+}
+
+inline uint32_t FirstUsed(const UsedPages& pages, uint32_t first, uint32_t last) { return FirstUsed(pages.bits, first, last); }
+inline uint32_t LastUsed(const UsedPages& pages, uint32_t first, uint32_t last) { return LastUsed(pages.bits, first, last); }
+
+inline uint32_t FirstFree(const UsedPages& pages, uint32_t first, uint32_t last) {
+  if (first > last || (first >> 6) >= pages.bits.size()) {
+    return kNone;  // (past the end: used)
+  }
+  size_t word = first >> 6;
+  uint64_t w = ~pages.bits[word] & (~0ull << (first & 63));
+  if (!w) {  // on to the next word with a free page
+    const size_t from = word + 1;
+    size_t row = from >> 6;
+    if (row >= pages.open.size()) {
+      return kNone;
+    }
+    uint64_t r = pages.open[row] & (~0ull << (from & 63));
+    while (!r) {
+      if (++row >= pages.open.size() || row > (size_t(last) >> 12)) {
+        return kNone;
+      }
+      r = pages.open[row];
+    }
+    word = row * 64 + size_t(std::countr_zero(r));
+    w = ~pages.bits[word];
+  }
+  const uint64_t page = uint64_t(word) * 64 + uint32_t(std::countr_zero(w));
+  return page <= last ? uint32_t(page) : kNone;
+}
+
+inline uint32_t LastFree(const UsedPages& pages, uint32_t first, uint32_t last) {
+  if (first > last || pages.bits.empty()) {
+    return kNone;
+  }
+  last = uint32_t(std::min<uint64_t>(last, uint64_t(pages.bits.size()) * 64 - 1));  // (past the end: used)
+  size_t word = last >> 6;
+  uint64_t w = ~pages.bits[word] & (~0ull >> (63 - (last & 63)));
+  if (!w) {  // back to the next word with a free page
+    if (!word) {
+      return kNone;
+    }
+    const size_t from = word - 1;
+    size_t row = from >> 6;
+    uint64_t r = pages.open[row] & (~0ull >> (63 - (from & 63)));
+    while (!r) {
+      if (row <= (size_t(first) >> 12)) {
+        return kNone;
+      }
+      r = pages.open[--row];
+    }
+    word = row * 64 + 63 - size_t(std::countl_zero(r));
+    w = ~pages.bits[word];
+  }
+  const uint32_t page = uint32_t(word * 64 + 63 - uint32_t(std::countl_zero(w)));
+  return page >= first ? page : kNone;
+}
+
 // The base page of `count` free pages in [low, high] (the run inside it), on the scan's alignment `stride` (pages),
 // as BaseHeap::AllocRange's linear scan finds it, or kNone. low <= high, count >= 1, stride >= 1.
 // Port 616 (f3-nx v1.0.2; heap_used_bitmap_skip_runs): `skip_used_runs` steps past a whole run of used pages at a used
@@ -178,7 +264,9 @@ inline uint32_t LastFree(const std::vector<uint64_t>& bits, uint32_t first, uint
 // physical memory, Fallout 3's loads) is crossed a word at a time. Every base it skips holds a used page, so the answer is
 // the same (tools/tests/heap_used_bitmap_test.cpp checks both forms against the scan). The stride's rounding is a mask
 // when it is a power of two. false: the steps as before.
-inline uint32_t FindFreeRun(const std::vector<uint64_t>& bits, uint32_t low, uint32_t high, uint32_t count,
+// (Port 1692: Bits is the vector or UsedPages.)
+template <typename Bits>
+inline uint32_t FindFreeRun(const Bits& bits, uint32_t low, uint32_t high, uint32_t count,
                             uint32_t stride, bool top_down, bool skip_used_runs = true) {
   if (!count || !stride || high < low || uint64_t(count) > uint64_t(high) - low + 1) {
     return kNone;

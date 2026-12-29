@@ -86,6 +86,20 @@ MACROS = MARKER + '''
 #define REX_PROMOTED_IS(x, target) ((uint32_t)(x) == (target))
 #endif
 #endif
+// Batch 10, ideas 3603x / 3604x (tools/trusted_calls.py): how sure a promoted call's one target is: 1 the image, the function's own
+// object; 2 the image; 3 the census alone. CMake RENUT_TRUSTED_CALLS=<level>: up to it the call is made without the look (NOT EXACT);
+// not defined: the look, as ever. With RENUT_TRUSTED_CALLS_VERIFY the look is made: a call that would have gone wrong goes right and is named.
+#ifndef REX_TRUSTED_CALL
+#if !defined(RENUT_TRUSTED_CALLS) || defined(REX_PROMOTED_CALLS_OFF)
+#define REX_TRUSTED_CALL(x, target, function, site, level) REX_PROMOTED_IS(x, target)
+#elif defined(RENUT_TRUSTED_CALLS_VERIFY)
+extern "C" __attribute__((cold, noinline)) bool RexTrustedMiss(unsigned function, unsigned site, unsigned target, unsigned went_to) noexcept;  // false
+#define REX_TRUSTED_CALL(x, target, function, site, level) \
+  (REX_PROMOTED_IS(x, target) || ((level) <= RENUT_TRUSTED_CALLS && RexTrustedMiss((function), (site), (target), (uint32_t)(x))))
+#else
+#define REX_TRUSTED_CALL(x, target, function, site, level) ((level) <= RENUT_TRUSTED_CALLS || REX_PROMOTED_IS(x, target))
+#endif
+#endif
 #ifndef REX_CALL_INDIRECT_FUNC_AT
 #if defined(__SWITCH__) && !defined(REX_SITE_CACHE_OFF)
 // blur-nx (2026-11-17, CG-08 of docs/codegen-ideas-3.md): a one-entry cache per site. The dispatch table is 2 bytes per
@@ -103,10 +117,11 @@ extern "C" unsigned char g_rex_site_cache_dirty;
 extern "C" __attribute__((visibility("hidden"))) unsigned char g_rex_site_cache_dirty;
 #endif
 #if defined(REX_INDIRECT_SHARED)
-[[gnu::noinline, gnu::used]] inline void RexSiteAnchor(PPCContext& ctx, uint8_t* base) {  // (reached by a call of address 0 only)
-  ctx.last_indirect_target = 0;
-  rex::runtime::ResolveIndirectFunction(0)(ctx, base);
-}
+// Port 1041 (Street12-NX F1, spongebob-nx F2, 2026-12-25): one function for the whole program, on a page of its own, at the end of
+// sdk/src/system/function_dispatcher.cpp. It was an inline function here: a game's other modules linked into the NRO have their
+// hidden symbols made local (sdk/cmake/rexglue_switch.cmake), so each module had its own, while the words of rex_targets are shared:
+// a word one module wrote sent another module's call to a wrong address.
+extern "C" __attribute__((visibility("hidden"))) void RexSiteAnchor(PPCContext& ctx, uint8_t* base);
 #else
 [[gnu::noinline, gnu::used]] inline void RexSiteAnchor(PPCContext&, uint8_t*) {}
 #endif

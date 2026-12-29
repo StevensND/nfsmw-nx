@@ -17,7 +17,8 @@
 #include "renut_engine/gpu/stage_census.h"  // blur-nx (2026-11-17, the Renut audit's census)
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
 #include "renut_engine/display_sync.h"
-#include "renut_engine/gpu/render/pipeline.h"  // banjo-nx (2026-10-20): SyncPipelineListLocked
+#include "renut_engine/step_keeper_rule.h"  // port 1765 (tested: tools/tests/step_keeper_rule_test.cpp)
+#include "renut_engine/gpu/d3d/fence_tag_rule.h"  // port 1319 (tested: tools/tests/fence_tag_rule_test.cpp)
 #include "renut_engine/gpu/render/draw.h"  // port 601: kDeviceOwnDeclarationBegin
 #include <algorithm>
 #include <array>
@@ -31,6 +32,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <optional>
 #include <vector>
 
 #include <rex/hook.h>
@@ -44,6 +46,8 @@
 #endif
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/ppc.h>
+#include <rex/system/wait_trace.h>  // port 1185
+#include <rex/system/xthread.h>  // port 1406: X_KPCR, X_KTHREAD
 #include <rex/system/xvideo.h>
 #include <rex/types.h>
 
@@ -52,23 +56,29 @@
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"
+#include "renut_engine/gpu/d3d/d3d_native_setters.h"  // port 1406: RENUT_QUICK_HOOK
+#include "renut_engine/gpu/d3d/code_ahead.h"  // port 1720
 #include "renut_engine/gpu/d3d/auto_front_buffer_rule.h"  // port 951
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/guest/guest_records.h"
+#include "renut_engine/gpu/guest/vblank.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/memory_report.h"
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/render/surfaces.h"
+#include "renut_engine/gpu/render/cpu_spike.h"  // port 1190
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/backend/video.h"
 
 #include <rex/cvar.h>
+#include <rex/latched_switch.h>  // port 1178
 
 // banjo-nx (2026-10-20, from sa2-nx): the SDK's Switch core layout (sdk/src/system/xthread.cpp).
 extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_mask, int others_preferred);
 void renutFrameLimit();  // katamari_keys.cpp: the player's frame_cap
+extern std::atomic<int> g_renut_lsfg_hold_fps;  // katamari_keys.cpp (port 742), for port 1765
 void renutSetPresentationInterval(uint32_t interval);  // katamari_keys.cpp (pgr3-nx): frame_cap "Game"
 extern std::atomic<uint64_t> g_banjo_game_frames;  // katamari_keys.cpp: game frames swapped (D3DDevice_Swap_hook)
 
@@ -118,6 +128,12 @@ REX_IMPORT(__imp__KeQueryPerformanceFrequency, KeQueryPerformanceFrequency, u32(
 REX_IMPORT(__imp__KeGetCurrentProcessType, KeGetCurrentProcessType, u32());
 REX_IMPORT(__imp__VdGetCurrentDisplayGamma, VdGetCurrentDisplayGamma, void(u32, u32));
 
+// Port 1319 (PES18-NX, JohnJames29, 2026-12-27): fence_tag_rule.h.
+REXCVAR_DEFINE_BOOL(renut_fence_tag_start, true, "Renut",
+                    "The device's fence tags start at 3 and its completion word at 1, as the console's D3D starts them: no fence is "
+                    "0, which means none. false: at 0, as before: the first kick's resources are never busy, and a game that waits "
+                    "for a non-zero fence hangs at its start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 441 (2026-11-30; Theft4-NX's R3: GTA IV ran its console runs with a 1 MiB sink, its guest physical memory short).
 REXCVAR_DEFINE_INT32(renut_ring_sink_mb, 4, "Renut",
                      "The guest ring sink's size in MiB (where the game's inline packet writers write): 1 to 16. A port "
@@ -203,6 +219,15 @@ constexpr u32 kE_OUTOFMEMORY = 0x8007000Eu;
 u32 g_ring_sink = 0;
 u32 g_ring_data = 0;
 std::atomic<u32> g_ring_data_offset{0};
+// Port 1406 (host code round, 2026-12-27): the three words RewindRing gives a device, as the device holds them (guest order), worked
+// out once where the sink is made: 0 until then. It runs at every KickOff, Swap and draw that asks for ring space, and
+// the device holds these very words nearly always.
+struct RingWords {
+  u64 ring_and_limit = 0;  // m_pRing, m_pRingLimit
+  u32 guarantee = 0;       // m_pRingGuarantee
+};
+RingWords g_ring_words;
+static_assert(native::off::RingLimit == native::off::Ring + 4 && native::off::RingGuarantee == native::off::Ring + 8);
 
 // Device blocks of released devices, for the next Direct3D_CreateDevice (the
 // records heap never frees physical blocks). N&B creates and releases a pair
@@ -227,12 +252,16 @@ std::atomic<u32> g_queued_fence{0};
 // fence completes when the render thread has read that work's data (and
 // written its memexport results): until then the game must not reuse it.
 // Without completing no resource tagged with a fence would stop being busy.
-void KickFence(u8 *bytes) {
+// Port 1652: 'with_flush': the kick's flush is not queued yet and goes into the ring with the fence, right before it (banjo_renut_checks.h).
+void KickFence(u8 *bytes, bool with_flush) {
   const u32 fence = *reinterpret_cast<const be_u32 *>(bytes + d3d::kDeviceOffsetFenceTag);
   const u32 completion = *reinterpret_cast<const be_u32 *>(bytes + kDeviceOffsetFenceCompletion);
   WriteU32(bytes, d3d::kDeviceOffsetFenceTag, fence + 2);
   g_queued_fence.store(fence, std::memory_order_release);
-  render_thread::QueueFenceCompletion(completion, fence, LastCallback());
+  if (with_flush) [[likely]]
+    banjo::renut_gpu::checks::QueueKickFlushAndFence(completion, fence, LastCallback());
+  else
+    render_thread::QueueFenceCompletion(completion, fence, LastCallback());
 }
 
 // IsFencePending's test.
@@ -240,7 +269,7 @@ bool FencePending(const u8 *bytes, u32 fence) {
   const u32 tag = *reinterpret_cast<const be_u32 *>(bytes + d3d::kDeviceOffsetFenceTag);
   const u32 completion = *reinterpret_cast<const be_u32 *>(bytes + kDeviceOffsetFenceCompletion);
   const auto *word = GuestPtr<const be_u32>(completion);
-  return word && tag - fence < tag - u32(*word);
+  return word && FenceIsPending(tag, fence, u32(*word));
 }
 
 // ---------------------------------------------------------------------------
@@ -503,8 +532,15 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
   const u32 device_va = block_va;
   const u32 side_buffer_va = block_va ? device_va + d3d::kDeviceAllocSize : 0;
   const u32 fence_va = block_va ? device_va + kFenceOffset : 0;
-  if (!g_ring_sink)
+  if (!g_ring_sink) {
     g_ring_sink = records::AllocPhysicalBlock(RingSinkSize());
+    if (g_ring_sink) {  // port 1406
+      const be_u32 words[2] = {g_ring_sink, g_ring_sink + RingSinkSize()};
+      std::memcpy(&g_ring_words.ring_and_limit, words, sizeof(words));
+      const be_u32 guarantee = g_ring_sink + RingSinkSize() - kRingSinkGuaranteeMargin;
+      std::memcpy(&g_ring_words.guarantee, &guarantee, sizeof(guarantee));
+    }
+  }
   if (!g_ring_data)
     g_ring_data = records::AllocPhysicalBlock(kRingDataSize);
   if (!device_va || !g_ring_sink || !g_ring_data) {
@@ -514,7 +550,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
   std::memset(GuestPtr<u8>(device_va), 0, kBlockSize);
   std::memset(GuestPtr<u8>(g_ring_sink), 0, RingSinkSize());
 
-  const native::Device d = native::DeviceAt(device_va);
+  const native::Device d = native::DeviceOf(device_va);
   auto *device = GuestPtr<d3d::Device>(device_va);
   auto *bytes = d.bytes;
   const bool title_device = device_type != kDeviceTypeNoHardware;
@@ -526,6 +562,12 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
   WriteU32(bytes, d3d::kDeviceOffsetIsTitleProcess, 0);  // KeGetCurrentProcessType() != 2
   WriteU32(bytes, kDeviceOffsetSideBuffer, side_buffer_va);
   WriteU32(bytes, kDeviceOffsetFenceCompletion, fence_va);
+  if (title_device && REXCVAR_GET(renut_fence_tag_start)) {  // port 1319
+    if (auto *completion = GuestPtr<be_u32>(fence_va)) {
+      completion[0] = CompletedBefore(kFirstFenceTag);
+      WriteU32(bytes, d3d::kDeviceOffsetFenceTag, kFirstFenceTag);
+    }
+  }
   if (title_device) {
     // The original's default when no ring configuration is requested.
     if (!(behavior_flags & 0x100) && !(behavior_flags & 0x3F000000))
@@ -582,7 +624,8 @@ u32 D3DDevice_Release_hook(u32 device_va) {
     return count - 1;
   }
   FlushDeferredVertices(device_va);
-  UninitializeDevice(native::DeviceAt(device_va));
+  vblank::ForgetDevice(device_va);  // port 1106
+  UninitializeDevice(native::DeviceOf(device_va));
   device->m_ReferenceCount = 0u;
   RGPU_INFO("Guest D3D device at {:#010x} released", device_va);
   // The title device stays the renderer's until another replaces it.
@@ -598,13 +641,16 @@ u32 D3DDevice_Release_hook(u32 device_va) {
 // them. Memexport results reach guest memory later, once the GPU has finished
 // the frame (detail::CompleteMemExportsLocked); draws that read them sooner
 // wait for them (DrawStateLocked).
-void KickDevice(d3d::Device *device, u32 device_va) {
+// (Port 1409: the device it looked for is the caller's too, whose next step is RewindRing.)
+native::Device KickDevice(d3d::Device *device, u32 device_va) {
+  native::CodeStep(native::CodeSite::kKick);  // port 1720
   FlushDeferredVertices(device_va);
   // banjo-nx (package 27c): the texture fills too (they were read at the submit, after this fence had let the game
   // rewrite them).
-  banjo::renut_gpu::checks::QueueKickFlush();
-  KickFence(reinterpret_cast<u8 *>(device));
-  native::DeviceAt(device_va).Touch(d3d::kDeviceOffsetFenceTag);  // banjo-nx (2026-10-26, banjo_renut_tags)
+  KickFence(reinterpret_cast<u8 *>(device), banjo::renut_gpu::checks::KickFlushWaits());
+  native::Device d = native::DeviceOf(device_va);
+  d.Touch(d3d::kDeviceOffsetFenceTag);  // banjo-nx (2026-10-26, banjo_renut_tags)
+  return d;
 }
 
 // PRING CDevice::KickOff() [0x821DFFF0]: hand the ring to the GPU. Nothing
@@ -616,11 +662,12 @@ u32 KickOff_hook(u32 device_va) {
   auto *device = GuestPtr<d3d::Device>(device_va);
   if (!device)
     return 0;
-  if (!IsRecordingCommandBuffer(device_va)) {
+  if (IsRecordingCommandBuffer(device_va)) {
+    native::RewindRing(native::DeviceOf(device_va));
+  } else {
     RunReadyCallbacks();
-    KickDevice(device, device_va);
+    native::RewindRing(KickDevice(device, device_va));
   }
-  native::RewindRing(native::DeviceAt(device_va));
   return device->m_pRing;
 }
 
@@ -629,25 +676,23 @@ void KickOffSegment_hook(u32 device_va) {
   auto *device = GuestPtr<d3d::Device>(device_va);
   if (!device)
     return;
-  if (!IsRecordingCommandBuffer(device_va))
-    KickDevice(device, device_va);
-  native::RewindRing(native::DeviceAt(device_va));
+  native::RewindRing(IsRecordingCommandBuffer(device_va) ? native::DeviceOf(device_va) : KickDevice(device, device_va));
 }
 
 // PRING CDevice::BeginRingBig(DWORD Count) [0x821C7360]: room for Count
 // dwords, kicking when the segment is full.
 u32 BeginRingBig_hook(u32 device_va, u32 count) {
-  const native::Device d = native::DeviceAt(device_va);
+  const native::Device d = native::ReadDevice(device_va);
   if (!d)
     return 0;
   if (d.W(native::off::Ring) + count * 4 > d.W(native::off::RingLimit))
-    native::RewindRing(d);
+    native::RewindRing(native::DeviceOf(device_va));
   return d.W(native::off::Ring);
 }
 
 // PRING CDevice::BeginRingManual() [0x82A6DD88]
 u32 BeginRingManual_hook(u32 device_va) {
-  const native::Device d = native::DeviceAt(device_va);
+  const native::Device d = native::ReadDevice(device_va);
   return d ? d.W(native::off::Ring) : 0;
 }
 
@@ -705,10 +750,12 @@ std::mutex g_fence_callers_mutex;
 std::unordered_map<uint64_t, FenceCallerStat> g_fence_callers;  // key: type << 56 | lr1 hash ^ lr
 std::unordered_map<uint64_t, std::array<u32, 4>> g_fence_caller_names;
 std::chrono::steady_clock::time_point g_fence_callers_next{};
-void NoteFenceCaller(u32 type, u32 fence, double ms) {
-  static const bool on = REXCVAR_GET(sasrt_diag_fence_callers);
-  if (!on)
-    return;
+// (Port 1409: BlockOnFence_hook asks for the switch; the rest is out of its way.)
+[[gnu::always_inline]] inline bool FenceCallersOn() {
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  return ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(sasrt_diag_fence_callers)); });
+}
+[[gnu::cold, gnu::noinline]] void NoteFenceCaller(u32 type, u32 fence, double ms) {
   u32 lr = 0, c1 = 0, c2 = 0;
   if (auto *ts = rex::runtime::ThreadState::Get()) {
     const PPCContext &c = *ts->context();
@@ -783,7 +830,9 @@ u32 BlockOnFence_hook(u32 device_va, u32 fence, u32 type, u32 /*no_kick*/) {
   const auto waiting = std::chrono::steady_clock::now();
   const bool hb_census = ::renut::gpu::host_batch::CensusOn();  // blur-nx (2026-11-18, the census's #8)
   const uint64_t hb_t0 = hb_census ? ::renut::gpu::host_batch::Ticks() : 0;
-  static const bool snapshot = REXCVAR_GET(renut_fence_wait_snapshot);  // port 563 (fnv-nx)
+  // port 563 (fnv-nx)
+  static std::atomic<int8_t> snapshot_slot{0};  // port 1178
+  const bool snapshot = ::rex::LatchedFlag(snapshot_slot, [] { return bool(REXCVAR_GET(renut_fence_wait_snapshot)); });
   for (;;) {
     // Port 563: the count before the check, so a completion between the check and the wait is seen.
     const uint64_t progress = snapshot ? render_thread::FenceProgress() : 0;
@@ -803,7 +852,8 @@ u32 BlockOnFence_hook(u32 device_va, u32 fence, u32 type, u32 /*no_kick*/) {
   }
   const double waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waiting).count();
   renut::frame_stats::OnGameThreadWait(waited_ms);
-  NoteFenceCaller(type, fence, waited_ms);  // sasrt-nx (2026-12-03, sasrt_diag_fence_callers)
+  if (FenceCallersOn()) [[unlikely]]
+    NoteFenceCaller(type, fence, waited_ms);  // sasrt-nx (2026-12-03, sasrt_diag_fence_callers)
   return 0;
 }
 
@@ -864,12 +914,12 @@ void ConfigureForOnePassZPass(native::Device d, bool flag, u32 tile_count, u32 w
   for (u32 i = 0; i < tile_count; ++i) {
     const u32 x = d.W(native::off::TileOrigins + i * 8);
     const u32 y = d.W(native::off::TileOrigins + i * 8 + 4);
-    d.SetW(0x3330 + i * 4, (y / tile_height) * tiles_per_row + x / tile_width);  // katamari-nx: 0x3340->0x3330
+    d.SetW(native::off::OnePassTileIndex + i * 4, (y / tile_height) * tiles_per_row + x / tile_width);
   }
-  d.SetW(0x336C, pitch);  // katamari-nx: 0x337C->0x336C
+  d.SetW(native::off::OnePassPitch, pitch);  // port 1099: named (d3d_native.h)
   d.SetW(native::off::SurfaceInfo, native::Insert(d.W(native::off::SurfaceInfo), pitch, 18, 14));
   d.Dirty(2, 0x100);
-  d.SetW(0x3370, ((unit + width - 1) / unit) * unit);  // katamari-nx: 0x3380->0x3370
+  d.SetW(native::off::OnePassSurfacePitch, ((unit + width - 1) / unit) * unit);
   u64 predicated = d.Q(native::off::PredicatedPending2);
   if ((d.B(native::off::Flags3) & 0x20) || (d.W(0x2E44) & 0xE0000) != 0x40000)  // katamari-nx: 0x2E54->0x2E44
     predicated |= 0x100;
@@ -888,7 +938,7 @@ u32 D3DDevice_BeginCommandBuffer_hook(u32 device_va, u32 command_buffer, u32 fla
                                       u32 inherit_tags, u32 tiling_rects, u32 tile_count) {
   // A Begin*Vertices draw recorded into the previous buffer.
   FlushDeferredVertices(device_va);
-  native::Device d = native::DeviceAt(device_va);
+  native::Device d = native::DeviceOf(device_va);
   auto *buffer = GuestPtr<be_u32>(command_buffer);
   if (!d || !buffer)
     return 0;
@@ -900,6 +950,7 @@ u32 D3DDevice_BeginCommandBuffer_hook(u32 device_va, u32 command_buffer, u32 fla
     bw(kBufferFence) = 0u;
   }
   d.SetW(native::off::CommandBuffer, command_buffer);
+  PlainDrawsWhileRecording(device_va, true);  // port 1637
   bw(kBufferFlags) = u32(bw(kBufferFlags)) & ~0x70u;
   for (u32 offset : {0x7Cu, 0x80u, 0x84u, 0x70u, 0x90u, 0x74u, 0x78u})
     bw(offset) = 0u;
@@ -965,8 +1016,8 @@ u32 D3DDevice_BeginCommandBuffer_hook(u32 device_va, u32 command_buffer, u32 fla
     }
     d.SetW(native::off::TilingExtent, extent_x);
     d.SetW(native::off::TilingExtent + 4, extent_y);
-    d.SetW(0x337C, 0);  // katamari-nx: 0x338C->0x337C
-    d.SetW(0x31A8, 2);  // katamari-nx: 0x31B8->0x31A8
+    d.SetW(native::off::TilingFlags, 0);
+    d.SetW(native::off::TilingState, 2);
     if (flags & 0x40) {
       ConfigureForOnePassZPass(d, (flags >> 7) & 1, tile_count, extent_x);
       bw(kBufferFlags) = u32(bw(kBufferFlags)) | 0x20000;
@@ -974,10 +1025,10 @@ u32 D3DDevice_BeginCommandBuffer_hook(u32 device_va, u32 command_buffer, u32 fla
   }
   if (flags & 4) {
     d.SetB(native::off::Flags, d.B(native::off::Flags) | 0x40);
-    d.SetW(0x3198, native::Extract(d.W(native::off::DepthControl), 4, 3));  // katamari-nx: 0x31A8->0x3198
+    d.SetW(native::off::OnePassZFunc, native::Extract(d.W(native::off::DepthControl), 4, 3));
     if (d.B(native::off::Flags3) & 0x20) {
       u64 predicated = d.Q(native::off::PredicatedPending2) | (u64(1) << 37);
-      if (d.W(0x3370) != (d.W(native::off::SurfaceInfo) & 0x3FFF))  // katamari-nx: 0x3380->0x3370
+      if (d.W(native::off::OnePassSurfacePitch) != (d.W(native::off::SurfaceInfo) & 0x3FFF))
         predicated |= u64(1) << 57;
       d.SetQ(native::off::PredicatedPending2, predicated);
     }
@@ -1013,7 +1064,7 @@ u32 D3DDevice_BeginCommandBuffer_hook(u32 device_va, u32 command_buffer, u32 fla
 // buffer until the next Begin.
 u32 D3DDevice_EndCommandBuffer_hook(u32 device_va) {
   FlushDeferredVertices(device_va);
-  native::Device d = native::DeviceAt(device_va);
+  native::Device d = native::DeviceOf(device_va);
   if (!d)
     return 0;
   auto *buffer = GuestPtr<be_u32>(d.W(native::off::CommandBuffer));
@@ -1030,6 +1081,7 @@ u32 D3DDevice_EndCommandBuffer_hook(u32 device_va) {
       buffer[0x78 / 4] = 0u;  // its ring allocation list: none
   }
   d.SetW(native::off::CommandBuffer, 0);
+  PlainDrawsWhileRecording(device_va, false);  // port 1637
   if (buffer) {
     const u32 end = d.W(native::off::Ring) + 4;
     buffer[0x88 / 4] = end;
@@ -1055,9 +1107,91 @@ void D3DDevice_RunCommandBuffer_hook(u32 device_va, u32 command_buffer,
     return;
   if (IsRecordingCommandBuffer(device_va)) {
     RecordRun(device_va, command_buffer);
+  } else if (render_thread::UnseenDevice() == device_va && device_va) {  // port 1765: a step without its picture
+    FlushDeferredVertices(device_va);
+    RunReadyCallbacks();
   } else {
     RunReadyCallbacks();
     QueueRunCommandBuffer(device_va, command_buffer);
+  }
+}
+
+// Port 1696 (host code round, 2026-12-27): the frame's switches, read at the first Swap: one line and one test for what were five, each a
+// guard and a value somewhere else. The render thread reads them in the frames that Swap hands it.
+struct SwapSwitches {
+  bool made = false;
+  bool after = false;          // banjo_renut_bookkeeping_after_present
+  bool crop = false;           // banjo_renut_scaler_crop
+  bool hold = false;           // street12_present_two_refreshes, held before the present
+  bool hold_at_queue = false;  // held inside it (street12_present_after_submit)
+};
+static constinit SwapSwitches g_swap_switches;
+
+// Port 1696: what a Swap hands the render thread, in a ring: as captures (56 bytes) they were a block from the heap a frame, made on the
+// game's thread and given back on the render thread (blur_small_alloc.cpp's dearest way). QueueFrame returns only when kMaxFramesAhead
+// frames at most are not done, so three places are in use at the most.
+struct alignas(64) SwapArgs {
+  u32 front_buffer = 0;
+  std::optional<d3d::TextureFetchConstant> front_format;  // (port 1252)
+  uint64_t ordinal = 0;
+  std::array<i32, 4> scaler{};
+};
+static SwapArgs g_swap_args[8];
+static_assert(std::size(g_swap_args) >= render_thread::kMaxFramesAhead + 2);
+
+// D3DDevice_Swap's first call (port 1409: out of the way of the others).
+[[gnu::cold, gnu::noinline]] static void SetCoreLayoutOnce() {
+  SwapSwitches &s = g_swap_switches;
+  s.after = REXCVAR_GET(banjo_renut_bookkeeping_after_present);
+  s.crop = REXCVAR_GET(banjo_renut_scaler_crop);
+  s.hold_at_queue = banjo::display_sync::HoldPresentAtQueue();
+  s.hold = !s.hold_at_queue && banjo::display_sync::HoldsPresents();
+  s.made = true;
+#if REX_PLATFORM_SWITCH
+  if (REXCVAR_GET(banjo_renut_core_layout)) {
+    const uint32_t moved = RexSetGuestThreadCoreLayout(0, 0x6, 2);
+    RGPU_INFO("[renut] banjo_renut_core_layout: the guest main thread on core 0, the other guest threads on cores "
+              "1-2 ({} threads set)", moved);
+  }
+#endif
+}
+
+// Port 1765 (svr2007-nx, seaman-271, 2026-12-27; step_keeper_rule.h): a game that moves a fixed step a frame keeps its speed when it cannot
+// draw every frame: it goes on without the limiter's wait while it is behind the clock, and a step that begins a whole step late
+// is played without its draws, clears, resolves and present. (Not while LSFG holds the game to a rate of its own.)
+REXCVAR_DEFINE_INT32(renut_keep_speed, 0, "Renut",
+                     "The steps a second of a game that moves a fixed step a frame (60 or 30): when its frames are late, a step is "
+                     "played without its picture, never two in a row, so that the game keeps its speed and only looks less smooth. "
+                     "Such a step's draws, clears and resolves are left out: a game that draws something once, or counts pixels "
+                     "with occlusion queries, may show a fault. 0 (the default): the game slows down with its frames, as on "
+                     "the Xbox 360")
+    .range(0, 120)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::cold, gnu::noinline]] static void KeepSpeed(u32 device_va, int rate) {
+  using Clock = std::chrono::steady_clock;
+  static renut::StepKeeper keeper;  // (the thread that swaps)
+  static Clock::time_point last = Clock::now();
+  static u32 steps = 0, unseen_steps = 0;
+  const double step_ms = 1000.0 / double(rate);
+  const auto since = [] { return std::chrono::duration<double, std::milli>(Clock::now() - last).count(); };
+  const bool held = g_renut_lsfg_hold_fps.load(std::memory_order_relaxed) > 0;
+  if (held || !keeper.Late(since(), step_ms))
+    renutFrameLimit();
+  const double took_ms = since();
+  last = Clock::now();
+  bool unseen = false;
+  if (held)
+    keeper.Reset();
+  else
+    unseen = keeper.Release(took_ms, step_ms);
+  render_thread::g_unseen_device.store(unseen ? device_va : 0, std::memory_order_relaxed);
+  if (unseen)
+    PausePlainDraws();
+  unseen_steps += unseen;
+  if (++steps == 600) {
+    if (unseen_steps)
+      RGPU_INFO("[renut] renut_keep_speed: {} of the last 600 steps played without their picture", unseen_steps);
+    steps = unseen_steps = 0;
   }
 }
 
@@ -1070,18 +1204,11 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_core_layout, the Switch): once, the guest main thread alone on core 0,
   // the other guest threads on cores 1-2 (preferring 2: the render thread is pinned to core 1 at a higher priority).
   // Before, every guest thread could run on any core, time-sliced at their priority (0x3B).
-  static bool core_layout_done = false;
-  if (!core_layout_done) {
-    core_layout_done = true;
-#if REX_PLATFORM_SWITCH
-    if (REXCVAR_GET(banjo_renut_core_layout)) {
-      const uint32_t moved = RexSetGuestThreadCoreLayout(0, 0x6, 2);
-      RGPU_INFO("[renut] banjo_renut_core_layout: the guest main thread on core 0, the other guest threads on cores "
-                "1-2 ({} threads set)", moved);
-    }
-#endif
-  }
+  if (!g_swap_switches.made) [[unlikely]]
+    SetCoreLayoutOnce();
   renut::frame_stats::OnGameFrame();
+  rex::system::waitreg::WaitTraceSwap();  // port 1185 (renut_wait_trace_s)
+  native::CodeStep(native::CodeSite::kSwap);  // port 1720
   native::HeaderSeqFrame();  // pgr4-nx (2026-12-10, A/B 598): the setters' header sequence, a frame on
   native::RefSeqFrame();     // renut-ultimate (2026-12-18, A/B 701 / 703): the refcount sequence and switches
   // blur-nx (2026-11-17): the game frames the captures' video waits on (banjo_video_s) and the D3D census reads, counted
@@ -1105,13 +1232,12 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     const u32 fence_tag = word(d3d::kDeviceOffsetFenceTag);
     word(d3d::kDeviceOffsetSwapFenceTag) = fence_tag;
     word(d3d::kDeviceOffsetPresentFenceTag) = fence_tag;
-    native::DeviceAt(device_va).Touch(d3d::kDeviceOffsetSwapFenceTag);  // banjo-nx (2026-10-26, banjo_renut_tags)
+    native::DeviceOf(device_va).Touch(d3d::kDeviceOffsetSwapFenceTag);  // banjo-nx (2026-10-26, banjo_renut_tags)
     device[d3d::kDeviceOffsetSwapFlags] &= u8(~d3d::kSwapFlagPending);
     // banjo-nx (package 27c): the frame's last vertex and texture fills are read here, before the Swap's fence
     // completes. They were read at the present, after it: the game, told the frame was done, could rewrite a dynamic
     // buffer for the next frame first, and the frame's last draws (the composite, the HUD) took the new bytes.
-    banjo::renut_gpu::checks::QueueKickFlush();
-    KickFence(device);
+    KickFence(device, banjo::renut_gpu::checks::KickFlushWaits());
     // banjo-nx (2026-10-20, banjo_renut_game_gamma): the device's gamma ramp (StoreGamma's +0x3A9C) for the present.
     Video::NoteGameGamma(device + kDeviceOffsetGammaRamp, g_gamma_piecewise);  // katamari-nx: 0x3A9C->0x3A84; halo3-nx: the form
   }
@@ -1121,23 +1247,40 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // after the present: the frame goes to the GPU and the display first, and the bookkeeping runs while the GPU draws
   // it (fnxf_xiii's vsync timing: 15-37 ms spikes in it held the submit back, and the frame missed its refresh). It
   // still comes before the next frame's commands (one render thread).
-  static const bool after = REXCVAR_GET(banjo_renut_bookkeeping_after_present);
   // Port 169 (banjo_renut_scaler_crop): the scaler's source rect, given (D3DVIDEO_SCALER_PARAMETERS: a D3DRECT first) or
   // the device's own (SetScalerParameters' copy at +0x3584).
-  static const bool crop = REXCVAR_GET(banjo_renut_scaler_crop);
-  std::array<i32, 4> scaler{};
+  const bool crop = g_swap_switches.crop;
+  SwapArgs &args = g_swap_args[swap_ordinal % std::size(g_swap_args)];
+  args.front_buffer = front_buffer;
+  args.ordinal = swap_ordinal;
+  args.scaler = {};
   if (crop) {
     const be_u32 *p = parameters ? GuestPtr<const be_u32>(parameters)
                                  : (device_va ? GuestPtr<const be_u32>(device_va + kDeviceOffsetScalerParameters)
                                               : nullptr);
     if (p)
       for (int i = 0; i < 4; ++i)
-        scaler[i] = i32(u32(p[i]));
+        args.scaler[i] = i32(u32(p[i]));
   }
-  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler] {
+  cpu_spike::AtSwap();  // port 1190 (renut_diag_cpu_spike_ms, 0: none)
+  // Port 1252 (nfsmw-nx): the front buffer's header as the game gives it.
+  args.front_format.reset();
+  if (const auto *header = PresentResolvedAliasOn() ? GuestPtr<const d3d::BaseTexture>(front_buffer) : nullptr)
+    args.front_format = header->Format;
+  if (render_thread::UnseenDevice() == device_va && device_va) [[unlikely]]  // port 1765: nothing was drawn, nothing is shown
+    render_thread::QueueFrame([](void *) {}, nullptr, false);
+  else render_thread::QueueFrame([](void *swap) {
+    const SwapArgs &args = *static_cast<const SwapArgs *>(swap);
+    const u32 swap_buffer = args.front_buffer;
+    const std::optional<d3d::TextureFetchConstant> &front_format = args.front_format;
+    const std::array<i32, 4> &scaler = args.scaler;
+    const uint64_t swap_ordinal = args.ordinal;
+    const auto [made, after, crop, hold, hold_at_queue] = g_swap_switches;  // port 1696
     PresentImage image;
     {
       std::lock_guard lock(State().mutex);
+      // (port 1252: the texture the frame was resolved through, for all that looks the front buffer up from here on)
+      const u32 front_buffer = front_format ? PresentTextureVaLocked(swap_buffer, *front_format) : swap_buffer;
       image = crop ? FrontBufferImageLocked(front_buffer, scaler.data()) : FrontBufferImageLocked(front_buffer);
       if (image.texture)
         State().last_front_buffer = front_buffer;
@@ -1148,45 +1291,39 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       }
     }
     if (!after) {
-      MaybeReportMemory();
-      ReleaseIdlePrebuiltPipelines();  // banjo-nx (2026-10-28, the heap)
-      ReleaseSpareBuffersWhenHeapShort();
+      MaybeLookAtHeap();  // port 1699: the memory report, the idle prebuilt pipelines, the spare command buffers
     }
     // The front buffer is the texture the game resolved the frame into.
     Video::NotePresentingSwap(swap_ordinal);  // banjo-nx (2026-10-20): the probe's "input -> GPU done"
     // Port 957 (street12_present_after_submit, off): the hold is made inside the present, after the submit, where the image is queued.
-    static const bool hold_at_queue = banjo::display_sync::HoldPresentAtQueue();
-    if (!hold_at_queue)
+    if (hold)
       banjo::display_sync::HoldPresentForCadence(swap_ordinal);  // port 697 (street12_present_two_refreshes, off): even 30 fps steps
     Video::Present(image.texture ? &image : nullptr, hold_at_queue ? swap_ordinal : 0);
+    cpu_spike::AfterPresent(swap_ordinal);  // port 1190
     if (after) {
       rex::latency::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, input latency)
       banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
       {
         std::lock_guard lock(State().mutex);
-        ::renut::gpu::SyncPipelineListLocked();  // banjo-nx (2026-10-20): the list's new records to the card
         AdvanceTextureFrameLocked();
         AdvanceStreamCacheFrameLocked();
         LatchResolutionScaleLocked();
       }
-      MaybeReportMemory();
-      ReleaseIdlePrebuiltPipelines();  // banjo-nx (2026-10-28, the heap)
-      ReleaseSpareBuffersWhenHeapShort();
+      MaybeLookAtHeap();  // (port 1699)
       return;
-    }
-    {
-      std::lock_guard lock(State().mutex);
-      ::renut::gpu::SyncPipelineListLocked();  // banjo-nx (2026-10-20): the list's new records to the card
     }
     rex::latency::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, input latency)
     banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
-  });
+  }, &args);
   RunReadyCallbacks();
 
   if (device) {
-    native::RewindRing(native::DeviceAt(device_va));
-    native::ResetAllState(native::DeviceAt(device_va));
+    const native::Device d = native::DeviceOf(device_va);
+    native::RewindRing(d);
+    native::ResetAllState(d);
   }
+  if (static const int rate = REXCVAR_GET(renut_keep_speed); rate > 0) [[unlikely]]
+    return KeepSpeed(device_va, rate);  // port 1765
   renutFrameLimit();  // katamari-nx: the player's frame_cap; the game's frames end here (it never calls Present)
 }
 
@@ -1224,7 +1361,7 @@ constexpr u32 kFusionVa = 0;      // non-zero on a Fusion GPU
 
 // ULONG D3DDevice_AddRef(D3DDevice*) [0x82634AD0]
 u32 D3DDevice_AddRef_hook(u32 device_va) {
-  native::Device d = native::DeviceAt(device_va);
+  native::Device d = native::DeviceOf(device_va);
   if (!d)
     return 0;
   const u32 count = d.W(kDeviceOffsetReferenceCount) + 1;
@@ -1234,14 +1371,22 @@ u32 D3DDevice_AddRef_hook(u32 device_va) {
 
 // void D3DDevice_AcquireThreadOwnership(D3DDevice*) [0x82634B40]
 void D3DDevice_AcquireThreadOwnership_hook(u32 device_va) {
-  native::Device d = native::DeviceAt(device_va);
+  native::Device d = native::DeviceOf(device_va);
   if (d)
     d.SetW(kDeviceOffsetOwnerThread, GuestGetCurrentThreadId());
 }
 
+// Port 1406 (host code round, 2026-12-27): the running guest thread's id where the game's GetCurrentThreadId reads it, without a call
+// of the game: r13 is the thread's control region, +0x100 its current thread's object (X_KPCR), +0x14C the id
+// (X_KTHREAD): the kernel's own layout (rex/system/xthread.h), the same in every game.
+[[gnu::always_inline]] inline u32 GuestThreadId(const native::setters::PlainDevice &d, u32 r13) {
+  static_assert(offsetof(rex::system::X_KPCR, prcb_data) == 0x100 && offsetof(rex::system::X_KTHREAD, thread_id) == 0x14C);
+  return d.Guest(d.Guest(r13 + 0x100)[0] + 0x14C)[0];
+}
+
 // void D3DDevice_ReleaseThreadOwnership(D3DDevice*) [0x82634B80]
 void D3DDevice_ReleaseThreadOwnership_hook(u32 device_va) {
-  native::Device d = native::DeviceAt(device_va);
+  native::Device d = native::DeviceOf(device_va);
   std::atomic_thread_fence(std::memory_order_seq_cst);  // eieio
   if (d)
     d.SetW(kDeviceOffsetOwnerThread, 0);
@@ -1258,7 +1403,7 @@ void D3DDevice_GetDeviceCaps_hook(u32 /*device*/, u32 caps_va) {
 // void D3DDevice_GetDisplayMode(D3DDevice*, UINT iSwapChain, D3DDISPLAYMODE*)
 // [0x82641498]: width, height, refresh rate, format.
 void D3DDevice_GetDisplayMode_hook(u32 device_va, u32 /*swap_chain*/, mapped_u32 mode) {
-  const native::Device d = native::DeviceAt(device_va);
+  const native::Device d = native::ReadDevice(device_va);
   if (!d || !mode)
     return;
   mode[0] = d.W(0x34D0);  // katamari-nx: 0x34E8->0x34D0
@@ -1278,7 +1423,7 @@ void D3DDevice_BlockOnFence_hook(u32 fence) {
 // its swap callback (SwapCallback) and the waits around it go into the ring;
 // the swap is then pending.
 void D3D_SynchronizeToPresentationInterval_hook(u32 device_va, u32 /*immediate*/) {
-  native::Device d = native::DeviceAt(device_va);
+  native::Device d = native::DeviceOf(device_va);
   if (!d)
     return;
   native::SetPredication(d, 0);
@@ -1423,7 +1568,7 @@ void ReadRamp(u32 ramp_va, u16 (&ramp)[768]) {
 // void D3DDevice_SetGammaRamp(D3DDevice*, const D3DGAMMARAMP*) [0x8261FA08]
 // (TU3's build dropped the unused Flags between them)
 void D3DDevice_SetGammaRamp_hook(u32 device_va, u32 ramp_va) {
-  native::Device d = native::DeviceAt(device_va);
+  native::Device d = native::DeviceOf(device_va);
   if (!d || !ramp_va)
     return;
   u16 ramp[768];
@@ -1449,7 +1594,7 @@ void D3DDevice_SetPWLGamma_hook(u32 device_va, u32 pwl_va);
 // void D3DDevice_SetPWLGamma(D3DDevice*, const D3DPWLGAMMA*) [0x8261FAD0]
 // (TU3's build dropped the unused Flags between them)
 void D3DDevice_SetPWLGamma_hook(u32 device_va, u32 pwl_va) {
-  native::Device d = native::DeviceAt(device_va);
+  native::Device d = native::DeviceOf(device_va);
   if (!d || !pwl_va)
     return;
   u16 pwl[768];
@@ -1460,10 +1605,10 @@ void D3DDevice_SetPWLGamma_hook(u32 device_va, u32 pwl_va) {
 // The D3D internals Direct3D_CreateDevice and D3DDevice_Release run, for any
 // other caller.
 void D3D_XenonGpu_Initialize_hook(u32 device) {
-  XenonGpuInitialize(native::DeviceAt(device));
+  XenonGpuInitialize(native::DeviceOf(device));
 }
 void D3D_InitializeApiState_hook(u32 device) {
-  InitializeApiState(native::DeviceAt(device));
+  InitializeApiState(native::DeviceOf(device));
 }
 u32 D3D_InitializePresentationParameters_hook(u32 device, u32 parameters) {
   // Port 512 (vivapinata-nx 7cd9761f, 2026-12-02): port 496's frame_cap "Game" read the presentation interval only in
@@ -1473,10 +1618,10 @@ u32 D3D_InitializePresentationParameters_hook(u32 device, u32 parameters) {
   // parameters too). frame_cap "Off" or a number still decides as before.
   if (parameters)
     renutSetPresentationInterval(LoadGuestU32(parameters + 52));
-  return InitializePresentationParameters(native::DeviceAt(device), parameters) ? 1 : 0;
+  return InitializePresentationParameters(native::DeviceOf(device), parameters) ? 1 : 0;
 }
 void D3D_CDevice_Uninitialize_hook(u32 device) {
-  UninitializeDevice(native::DeviceAt(device));
+  UninitializeDevice(native::DeviceOf(device));
 }
 
 } // namespace
@@ -1484,7 +1629,16 @@ void D3D_CDevice_Uninitialize_hook(u32 device) {
 namespace renut::gpu::native {
 
 void RewindRing(Device device) {
-  if (!device || !g_ring_sink)
+  if (!device)
+    return;
+  // Port 1406: all three there already and compare-on-set on: SetW would write nothing.
+  u64 ring_and_limit;
+  u32 guarantee;
+  std::memcpy(&ring_and_limit, device.bytes + off::Ring, sizeof(ring_and_limit));
+  std::memcpy(&guarantee, device.bytes + off::RingGuarantee, sizeof(guarantee));
+  if (ring_and_limit == g_ring_words.ring_and_limit && guarantee == g_ring_words.guarantee && g_setter_hot.touch_compare) [[likely]]
+    return;
+  if (!g_ring_sink)
     return;
   device.SetW(off::Ring, g_ring_sink);
   device.SetW(off::RingLimit, g_ring_sink + RingSinkSize());
@@ -1517,7 +1671,7 @@ void SetFence(u32 device_va) {
   if (!bytes)
     return;
   if (bytes[kDeviceOffsetFlags2] & kDeviceFlagImmediateFences) {
-    Device d = DeviceAt(device_va);
+    Device d = DeviceOf(device_va);
     const u32 fence = d.W(off::FenceTag);
     if (!d.W(off::FenceNoWrite)) {  // port 435: named in d3d_native.h
       if (auto *completion = GuestPtr<be_u32>(d.W(off::FenceCompletion))) {
@@ -1533,6 +1687,15 @@ void SetFence(u32 device_va) {
 }
 
 } // namespace renut::gpu::native
+
+// Port 1406: the two that a game's draw thread calls around its work, for the drawing device.
+namespace banjo::renut_gpu {
+RENUT_QUICK_HOOK(D3DDevice_AddRef_hook, const u32 count = d.W(kDeviceOffsetReferenceCount) + 1;
+                 d.SetW(kDeviceOffsetReferenceCount, count); ctx.r3.u64 = count; return true;)
+RENUT_QUICK_HOOK(D3DDevice_AcquireThreadOwnership_hook, d.SetW(kDeviceOffsetOwnerThread, GuestThreadId(d, ctx.r13.u32)); return true;)
+RENUT_QUICK_HOOK(D3DDevice_ReleaseThreadOwnership_hook, std::atomic_thread_fence(std::memory_order_seq_cst);  // eieio
+                 d.SetW(kDeviceOffsetOwnerThread, 0); return true;)
+}  // namespace banjo::renut_gpu
 
 BANJO_RENUT_HOOK(sub_824E0590, D3DDevice_InsertCallback_hook);  // D3DDevice_InsertCallback  // katamari-nx: N&B sub_821CAF18, signature 0.88 (next 0.59)
 BANJO_RENUT_HOOK(sub_824D01C8, D3DDevice_AddRef_hook);  // D3DDevice_AddRef  // katamari-nx: N&B sub_82634AD0, signature 1.00 (next 0.43)
@@ -1552,6 +1715,19 @@ BANJO_RENUT_HOOK(sub_824ED278, D3D_XenonGpu_Initialize_hook);  // D3D_XenonGpu_I
 BANJO_RENUT_HOOK(sub_824E11A0, D3D_InitializeApiState_hook);  // D3D_InitializeApiState  // katamari-nx: N&B sub_82641BC8, D3D_InitializeApiState: called by the device init; reads PresentInterval +13572 and BehaviorFlags +22264; sig 0.58/0.25
 BANJO_RENUT_HOOK(sub_824E1408, D3D_InitializePresentationParameters_hook);  // D3D_InitializePresentationParameters  // katamari-nx: N&B sub_82641EA8, D3D_InitializePresentationParameters: makes the auto surfaces (+14800..14808) with CreateTexture / CreateSurface; sig 0.65/0.27
 BANJO_RENUT_HOOK(sub_824E1B50, D3D_CDevice_Uninitialize_hook);  // D3D_CDevice_Uninitialize  // katamari-nx: N&B sub_82642568, D3D_CDevice_Uninitialize: VdShutdownEngines, VdSetGraphicsInterruptCallback; sig 0.40/0.26
+// Port 1720 (gpu/d3d/code_ahead.h): what a kick and a Swap run.
+RENUT_CODE_PIECE(g_code_kick_device, kKick, &KickDevice, 4);
+RENUT_CODE_PIECE(g_code_kick_off, kKick, &renut::gpu::native::KickOff, 4);
+RENUT_CODE_PIECE(g_code_kick_fence, kKick, &banjo::renut_gpu::checks::QueueKickFlushAndFence, 2);
+RENUT_CODE_PIECE(g_code_kick_here, kKick, &renut::gpu::render_thread::KickHere, 10);  // port 1889: what a kick runs since port 1885
+RENUT_CODE_PIECE(g_code_kick_callbacks, kKick, &renut::gpu::RunReadyCallbacks, 4);
+RENUT_CODE_PIECE(g_code_kick_ring, kKick, &renut::gpu::native::RewindRing, 2);
+RENUT_CODE_PIECE(g_code_swap, kSwap, &D3DDevice_Swap_hook, 17);
+RENUT_CODE_PIECE(g_code_swap_queue, kSwap, &renut::gpu::render_thread::QueueFrame, 10);
+RENUT_CODE_PIECE(g_code_swap_stats, kSwap, &renut::frame_stats::OnGameFrame, 23);
+RENUT_CODE_PIECE(g_code_swap_fence, kSwap, &banjo::renut_gpu::checks::QueueKickFlushAndFence, 2);
+RENUT_CODE_PIECE(g_code_swap_here, kSwap, &renut::gpu::render_thread::KickHere, 10);
+RENUT_CODE_PIECE(g_code_swap_callbacks, kSwap, &renut::gpu::RunReadyCallbacks, 4);
 BANJO_RENUT_HOOK(sub_824E0298, KickOff_hook);  // D3D_CDevice_KickOff  // katamari-nx: N&B sub_821DFFF0, signature 0.80 (next 0.41)
 BANJO_RENUT_HOOK(sub_824E0110, KickOffSegment_hook);  // D3D_CDevice_KickOffSegment  // katamari-nx: N&B sub_821DFC08, D3D_CDevice_KickOffSegment: sig 0.71/0.31; CommandBuffer +13492, InKickOff +13216 as the zones say
 BANJO_RENUT_HOOK(sub_824E04B0, BeginRingBig_hook);  // D3D_CDevice_BeginRingBig  // katamari-nx: N&B sub_821C7360, D3D_CDevice_BeginRingBig: sig 0.67/0.32

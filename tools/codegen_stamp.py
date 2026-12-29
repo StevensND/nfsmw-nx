@@ -43,6 +43,11 @@ def digest(tools, script='post_codegen.py'):
             todo += [m.split(' as ')[0].strip() + '.py' for m in ([a] if a else b.split(','))]
         if name == script:
             todo += [m + '.py' for m in STEP.findall(text)]
+    if 'codegen_batch9.py' in seen:  # port 1291: its rules lie in a folder of their own
+        folder = os.path.join(tools, 'batch9')
+        for n in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
+            if n.endswith(('.py', '.txt')):
+                seen['batch9/' + n] = open(os.path.join(folder, n), encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
     h = hashlib.sha256()
     for name in sorted(seen):
         h.update(name.encode() + b'\0' + seen[name].encode() + b'\0')

@@ -276,11 +276,13 @@ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
 
 	m_info.optLevel = optLevel;
 	// banjo-nx (2026-10-19): UAM_IR_DEBUG=1 prints the final nv50 IR (NV50_IR_DEBUG_BASIC); tooling only.
+#ifndef __SWITCH__  // Renut patch 29
 	if (const char* dbg = getenv("UAM_IR_DEBUG"))
 	{
 		m_info.dbgFlags = (uint8_t)strtoul(dbg, nullptr, 0);
 		fprintf(stderr, "uam: IR debug flags %u\n", (unsigned)m_info.dbgFlags);
 	}
+#endif
 
 	m_info.io.auxCBSlot      = 17;            // Driver constbuf c[0x0]. Note that codegen was modified to transform constbuf ids like such: final_id = (raw_id + 1) % 18
 	m_info.io.drawInfoBase   = 0x000;         // This is used for gl_BaseVertex, gl_BaseInstance and gl_DrawID (in that order)
@@ -680,13 +682,40 @@ void DekoCompiler::GenerateHeaders()
 extern "C" unsigned nv50_ir_get_banjo_flags();
 extern "C" void nv50_ir_set_banjo_flags(unsigned flags);
 extern "C" int nv50_ir_banjo_last_final_clobbered();  // renut-ultimate (2026-12-18): nv50_ir.cpp
+extern "C" unsigned nv50_ir_get_banjo_flags2();       // port 1205
+extern "C" unsigned nv50_ir_banjo_acted();            // port 1941
 // renut-ultimate (2026-12-18): every pressure and rescue flag (port 163's 2048-524288, dmc_devil-nx's 8388608).
 static constexpr unsigned kBanjoPressureFlags = 2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u | 262144u |
 	524288u | 8388608u;
 
 extern "C" void nv50_ir_set_banjo_gpr_cap(int cap);
 
+// Port 1206 (fh1-nx, KazekiKitten, 2026-12-26): "#define DK_MIN_GPRS N" in a shader's text raises the register count in its
+// program header to N (tools/min_gprs_shaders.txt puts it there). The code is the same, and so is every pixel: the GPU only
+// keeps fewer warps in flight. A pass that reads many texels a pixel can be faster that way, because more warps read more
+// places at once and push each other's lines out of the texture cache (fh1-nx's console, a 16-fetch pass at 1280x720 with
+// the GPU at 307 MHz: 15 registers 3.20 ms, 32 2.81, 64 1.83, 96 1.60, 128 1.60). Every way out of CompileBest ends here,
+// after the choices that go by the count the code needs.
+void DekoCompiler::RaiseGprs(const char* glsl)
+{
+	const char* const define = strstr(glsl, "#define DK_MIN_GPRS ");
+	if (!define)
+		return;
+	const unsigned long wanted = strtoul(define + sizeof("#define DK_MIN_GPRS ") - 1, nullptr, 10);
+	const uint32_t floor = uint32_t(wanted > 255 ? 255 : wanted);
+	if (m_dkph.num_gprs < floor)
+		m_dkph.num_gprs = floor;
+}
+
 std::unique_ptr<DekoCompiler> DekoCompiler::CompileBest(pipeline_stage stage, const char* glsl, int optLevel)
+{
+	std::unique_ptr<DekoCompiler> best = ChooseBest(stage, glsl, optLevel);
+	if (best)
+		best->RaiseGprs(glsl);
+	return best;
+}
+
+std::unique_ptr<DekoCompiler> DekoCompiler::ChooseBest(pipeline_stage stage, const char* glsl, int optLevel)
 {
 	// banjo-nx (2026-10-19, banjo_deko3d_gpr32): a variant with constant 910 = 1 (plume writes its define ahead of the
 	// text) is compiled with 32 GPRs at most: every warp slot of the SM, spilling what does not fit.
@@ -708,23 +737,64 @@ std::unique_ptr<DekoCompiler> DekoCompiler::CompileBest(pipeline_stage stage, co
 		uam_logf("uam: %d colour output writes overwritten with the pressure passes: compiled without them\n",
 			nv50_ir_banjo_last_final_clobbered());
 		nv50_ir_set_banjo_flags(flags & ~kBanjoPressureFlags);
-		std::unique_ptr<DekoCompiler> plain = CompileBest(stage, glsl, optLevel);
+		std::unique_ptr<DekoCompiler> plain = ChooseBest(stage, glsl, optLevel);
 		nv50_ir_set_banjo_flags(flags);
 		return plain;
 	}
 	if (stage != pipeline_stage_fragment || !(flags & 16))
 		return TryRescue(std::move(best), stage, optLevel, flags, glsl);  // port 163 (nothing without flag 2048)
 	static const unsigned drops[] = { 8, 32, 40, 512 };
+	// Port 1941 (host code round, 2026-12-28): a run that can only repeat one of this shader's is left out. Every run notes which
+	// of these flags changed its program (nv50_ir_banjo_acts); a run whose flags differ from an earlier one's only by flags which that one
+	// had and which did nothing there makes the same program, and the same program is never taken (neither fewer registers
+	// nor smaller code). With flags 1471, 242 of the 507 further runs of Katamari's 169 pixel shaders are such. Bit 16384
+	// of the second word: all are run, as before.
+	struct Run { unsigned flags, acted; } runs[1 + sizeof(drops) / sizeof(*drops)] = {{ flags, nv50_ir_banjo_acted() }};
+	unsigned numRuns = 1;
+	const bool skip = !(nv50_ir_get_banjo_flags2() & 16384u);
+#ifndef __SWITCH__
+	// UAM_CHECK_REPEATS (the PC tool): what would be left out is run all the same, and a compile fails if it is not the
+	// same DKSH as the run it repeats.
+	static const bool check = getenv("UAM_CHECK_REPEATS") != nullptr;
+	std::vector<uint8_t> dksh[1 + sizeof(drops) / sizeof(*drops)];
+	if (check)
+		best->WriteDksh(dksh[0]);
+#else
+	constexpr bool check = false;
+#endif
 	for (unsigned drop : drops)
 	{
 		if ((flags & drop) != drop)
+			continue;
+		const Run* same = nullptr;
+		for (unsigned i = 0; i < numRuns && !same; i ++)
+			if (!((runs[i].flags ^ (flags & ~drop)) & (~runs[i].flags | runs[i].acted)))
+				same = &runs[i];
+		if (same && skip && !check)
 			continue;
 		nv50_ir_set_banjo_flags(flags & ~drop);
 		std::unique_ptr<DekoCompiler> alt(new DekoCompiler(stage, optLevel));
 		const bool ok = alt->CompileTgsiOf(*best);
 		nv50_ir_set_banjo_flags(flags);
+#ifndef __SWITCH__
+		if (check)
+		{
+			std::vector<uint8_t> made;
+			if (ok)
+				alt->WriteDksh(made);
+			if (same && made != dksh[same - runs])
+			{
+				uam_logf("error: UAM_CHECK_REPEATS: the run without flag %u should repeat the one with flags %u, but its program is "
+					"another: a use of flag 8, 32 or 512 does not call nv50_ir_banjo_acts\n", drop, same->flags);
+				return nullptr;
+			}
+			if (ok)
+				dksh[numRuns] = made;
+		}
+#endif
 		if (!ok)
 			continue;
+		runs[numRuns ++] = { flags & ~drop, nv50_ir_banjo_acted() };
 		const uint32_t bb = (best->m_dkph.num_gprs + 7) / 8, ba = (alt->m_dkph.num_gprs + 7) / 8;
 		// without the clustering only for a step of registers fewer (its few moves more or less are not the point)
 		if (ba < bb || (drop != 512 && ba == bb && alt->m_codeSize < best->m_codeSize))
@@ -749,8 +819,14 @@ std::unique_ptr<DekoCompiler> DekoCompiler::TryRescue(std::unique_ptr<DekoCompil
 	// dmc_devil-nx (e3cbf45e, its #37, banjo flag 8388608: "TryRescue <= 40 + flag bit 64u"): from 40 registers (48 warps
 	// an SM) instead of 56, and both sets with DomCSE for the costly operations only (64), which keeps fewer values alive.
 	// The kept variant is still the one with fewer register steps (then smaller code). Without the flag: 56 and no 64.
-	const unsigned limit = (flags & 8388608u) ? 40u : 56u;
-	const unsigned costly = (flags & 8388608u) ? 64u : 0u;
+	// Port 1205 (fh1-nx, 2026-12-26; the second flags word's bit 1024, OFF: its author measured nothing for it alone, and
+	// port 1206's figures show that more warps are not always faster): from 32 registers. A warp's registers come in eights
+	// and an SM holds 64 warps at 32, 48 at 40: a shader of 33 to 48 registers takes the other compile only when that
+	// crosses into 32 or fewer (from 33-40) or 40 or fewer (from 41-48), needs no more scratch memory, and its code is at
+	// most a sixth longer. Above 48 the choice is as before.
+	const bool steps = (nv50_ir_get_banjo_flags2() & 1024u) != 0;
+	const unsigned limit = steps ? 32u : (flags & 8388608u) ? 40u : 56u;
+	const unsigned costly = steps || (flags & 8388608u) ? 64u : 0u;
 	if (!best || !(flags & 2048) || best->m_dkph.num_gprs <= limit || strstr(glsl, "SPIRV_CROSS_CONSTANT_ID_910 1u"))
 		return best;
 	static const unsigned add = 2048u | 4096u | 65536u | 131072u | 262144u | 524288u;
@@ -769,7 +845,12 @@ std::unique_ptr<DekoCompiler> DekoCompiler::TryRescue(std::unique_ptr<DekoCompil
 		if (!ok)
 			continue;
 		const uint32_t bb = (best->m_dkph.num_gprs + 7) / 8, ba = (alt->m_dkph.num_gprs + 7) / 8;
-		if (ba < bb || (ba == bb && alt->m_codeSize < best->m_codeSize))
+		bool take = ba < bb || (ba == bb && alt->m_codeSize < best->m_codeSize);
+		if (steps && best->m_dkph.num_gprs <= 48u)  // port 1205
+			take = alt->m_dkph.num_gprs <= (best->m_dkph.num_gprs <= 40u ? 32u : 40u) &&
+				alt->m_dkph.per_warp_scratch_sz <= best->m_dkph.per_warp_scratch_sz &&
+				alt->m_codeSize <= best->m_codeSize + best->m_codeSize / 6;
+		if (take)
 		{
 			alt->TakeGlslProgram(*best);
 			best = std::move(alt);

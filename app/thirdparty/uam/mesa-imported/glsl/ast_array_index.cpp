@@ -25,6 +25,7 @@
 #include "compiler/glsl_types.h"
 #include "ir.h"
 
+#ifndef UAM_NO_DUMP
 void
 ast_array_specifier::print(void) const
 {
@@ -35,6 +36,7 @@ ast_array_specifier::print(void) const
       printf("] ");
    }
 }
+#endif
 
 /**
  * If \c ir is a reference to an array for which we are tracking the max array

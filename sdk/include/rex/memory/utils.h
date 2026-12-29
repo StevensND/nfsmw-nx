@@ -151,6 +151,13 @@ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::pat
 void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
                   size_t file_offset);
 bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length);
+
+#if REX_PLATFORM_SWITCH
+/// Port 993 (switch_lazy_commit_min_mb): clears a committed range of the guest window whose memory is partly not there yet
+/// (it comes, zero-filled, at the first touch) without touching that part. false: all of it is there, or not the guest
+/// window: the caller clears it itself, as always.
+bool ZeroLazyCommit(void* base_address, size_t length);
+#endif
 #if REX_PLATFORM_SWITCH
 // Base where a mapping ended up. Switch only: Horizon picks the address of the guest window and
 // xmemory.cpp has to query it instead of fixing it.

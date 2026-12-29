@@ -35,6 +35,7 @@ class MnkInputDriver final : public InputDriver,
   X_STATUS Setup() override;
 
   void EnumerateDevices(std::vector<DeviceInfo>& out) override;
+  bool LookForDevices() override;  // port 1910
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
   X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
                                  X_INPUT_CAPABILITIES* out_caps) override;
@@ -58,6 +59,7 @@ class MnkInputDriver final : public InputDriver,
 
  private:
   bool IsEnabled() const;
+  bool was_there_ = false;  // port 1910: at the last look (InputSystem's lock)
   void SetKeyState(uint16_t vk, bool down);
   void EnqueueKeystroke(uint16_t vk_pad, bool down);
 

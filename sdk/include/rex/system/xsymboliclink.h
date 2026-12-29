@@ -29,7 +29,7 @@ class XSymbolicLink : public XObject {
 
   void Initialize(const std::string_view path, const std::string_view target);
 
-  bool Save(stream::ByteStream* stream) override;
+  bool Save(stream::ByteStream* stream);
   static object_ref<XSymbolicLink> Restore(KernelState* kernel_state, stream::ByteStream* stream);
 
   const std::string& path() const { return path_; }

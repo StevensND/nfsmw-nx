@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 
@@ -64,6 +65,41 @@ inline std::string ListText(uint64_t bits, const uint16_t (&at)[64]) {
       }
     }
   }
+  return text;
+}
+
+// Port 1272 (MPayne3-nx, maafeu, 2026-12-26): the 32-bit words of a chunk that differ, big-endian as the game wrote them,
+// with their offsets from the chunk's start ("+0x10: 40000000 was 00000002; ..."), at most 'most' of them.
+inline std::string ChangedWordsText(const uint8_t *now, const uint8_t *was, uint32_t bytes, uint32_t most = 6) {
+  static const char digits[] = "0123456789ABCDEF";
+  std::string text;
+  uint32_t shown = 0, more = 0;
+  for (uint32_t at = 0; at + 4 <= bytes; at += 4) {
+    if (now[at] == was[at] && now[at + 1] == was[at + 1] && now[at + 2] == was[at + 2] && now[at + 3] == was[at + 3])
+      continue;
+    if (shown == most) {
+      ++more;
+      continue;
+    }
+    ++shown;
+    text += text.empty() ? "+0x" : "; +0x";
+    if (at >= 256)
+      text += digits[(at >> 8) & 15u];
+    if (at >= 16)
+      text += digits[(at >> 4) & 15u];
+    text += digits[at & 15u];
+    text += ": ";
+    for (const uint8_t *side : {now, was}) {
+      for (uint32_t b = 0; b < 4; ++b) {
+        text += digits[side[at + b] >> 4];
+        text += digits[side[at + b] & 15u];
+      }
+      if (side == now)
+        text += " was ";
+    }
+  }
+  if (more)
+    text += "; ...";
   return text;
 }
 

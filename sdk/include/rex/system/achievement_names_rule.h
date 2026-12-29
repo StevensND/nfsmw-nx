@@ -68,70 +68,82 @@ inline size_t Utf8SequenceLength(std::string_view s, size_t i) {
   return n;
 }
 
-// A TOML basic string, quotes included.
-inline std::string TomlBasicString(std::string_view s) {
-  std::string out = "\"";
-  out.reserve(s.size() + 2);
+// Port 1468 (host code round, 2026-12-27; idea 6665): the text grows in place, by one append a letter or a piece, where every
+// line was made of five or six strings added together (9.9 KB of machine code for the function below). The same text.
+[[gnu::noinline]] inline void AppendPiece(std::string &out, const char *text) { out.append(text); }
+
+// A TOML basic string, quotes included, behind `out`.
+[[gnu::noinline]] inline void AppendTomlBasicString(std::string &out, std::string_view s) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  static constexpr char kEscaped[] = "\"\\\b\t\n\f\r", kLetter[] = "\"\\btnfr";  // \" \\ \b \t \n \f \r
+  out.push_back('"');
   for (size_t i = 0; i < s.size();) {
     const unsigned char c = static_cast<unsigned char>(s[i]);
-    const size_t n = Utf8SequenceLength(s, i);
+    size_t n = Utf8SequenceLength(s, i);
+    char piece[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 15]};
+    const char *from = piece;
+    size_t length = 6;
     if (n == 0) {
-      out += "\xEF\xBF\xBD";  // U+FFFD for a byte that starts no valid sequence
-      ++i;
-      continue;
+      from = "\xEF\xBF\xBD";  // U+FFFD for a byte that starts no valid sequence
+      length = 3;
+      n = 1;
+    } else if (const char *at = c ? std::char_traits<char>::find(kEscaped, sizeof(kEscaped) - 1, char(c)) : nullptr) {
+      piece[1] = kLetter[at - kEscaped];
+      length = 2;
+    } else if (c >= 0x20 && c != 0x7F) {
+      from = s.data() + i;
+      length = n;
     }
-    if (n > 1) {
-      out.append(s.data() + i, n);
-      i += n;
-      continue;
-    }
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\t': out += "\\t"; break;
-      case '\n': out += "\\n"; break;
-      case '\f': out += "\\f"; break;
-      case '\r': out += "\\r"; break;
-      default:
-        if (c < 0x20 || c == 0x7F) {
-          static constexpr char kHex[] = "0123456789ABCDEF";
-          out += "\\u00";
-          out += kHex[c >> 4];
-          out += kHex[c & 15];
-        } else {
-          out += static_cast<char>(c);
-        }
-    }
-    ++i;
+    out.append(from, length);
+    i += n;
   }
-  out += '"';
+  out.push_back('"');
+}
+
+inline std::string TomlBasicString(std::string_view s) {
+  std::string out;
+  AppendTomlBasicString(out, s);
   return out;
 }
 
 // The whole file. Languages the game lacks are left out of every table.
 inline std::string AchievementNamesToml(uint32_t title_id, const std::vector<AchievementNameEntry> &entries) {
-  static constexpr char kHex[] = "0123456789ABCDEF";
-  std::string id8;
-  for (int shift = 28; shift >= 0; shift -= 4)
-    id8 += kHex[(title_id >> shift) & 15];
-  std::string out =
+  std::string out;
+  AppendPiece(out,
       "# The game's achievements from default.xex (its XDBF), written by the rexglue runtime at each start beside the\n"
-      "# unlock file <TitleID>.toml, for launchers and stores (PortZone's names.toml). Not read by the game.\n\n";
-  out += "title_id = \"" + id8 + "\"\n";
+      "# unlock file <TitleID>.toml, for launchers and stores (PortZone's names.toml). Not read by the game.\n\n"
+      "title_id = \"");
+  for (int shift = 28; shift >= 0; shift -= 4)
+    out.push_back("0123456789ABCDEF"[(title_id >> shift) & 15]);
+  AppendPiece(out, "\"\n");
   for (const AchievementNameEntry &e : entries) {
-    out += "\n[[achievements]]\n";
-    out += "id = " + std::to_string(e.id) + "\n";
-    out += "gamerscore = " + std::to_string(e.gamerscore) + "\n";
-    out += "flags = " + std::to_string(e.flags) + "\n";
+    const uint32_t numbers[] = {e.id, e.gamerscore, e.flags};
+    static constexpr const char *kNumbers[] = {"\n[[achievements]]\nid = ", "\ngamerscore = ", "\nflags = "};
+    for (size_t i = 0; i < 3; ++i) {
+      AppendPiece(out, kNumbers[i]);
+      char digits[11];
+      char *at = digits + 10;
+      *at = 0;
+      uint32_t n = numbers[i];
+      do
+        *--at = char('0' + n % 10);
+      while (n /= 10);
+      AppendPiece(out, at);
+    }
+    AppendPiece(out, "\n");
     for (size_t l = 0; l < kAchievementNameLanguageCount; ++l) {
       const AchievementNameText &t = e.text[l];
       if (!t.present)
         continue;
-      const std::string key = kAchievementNameLanguages[l];
-      out += "label_" + key + " = " + TomlBasicString(t.label) + "\n";
-      out += "description_" + key + " = " + TomlBasicString(t.description) + "\n";
-      out += "locked_" + key + " = " + TomlBasicString(t.locked) + "\n";
+      const std::string *const texts[] = {&t.label, &t.description, &t.locked};
+      static constexpr const char *kTexts[] = {"label_", "description_", "locked_"};
+      for (size_t i = 0; i < 3; ++i) {
+        AppendPiece(out, kTexts[i]);
+        AppendPiece(out, kAchievementNameLanguages[l]);
+        AppendPiece(out, " = ");
+        AppendTomlBasicString(out, *texts[i]);
+        AppendPiece(out, "\n");
+      }
     }
   }
   return out;

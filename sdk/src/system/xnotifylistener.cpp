@@ -13,6 +13,7 @@
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/latched_switch.h>  // port 1178
 #include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
@@ -32,7 +33,11 @@ namespace rex::system {
 
 XNotifyListener::XNotifyListener(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
-XNotifyListener::~XNotifyListener() {}
+constinit std::atomic<uint32_t> XNotifyListener::waiting_anywhere_{0};
+
+XNotifyListener::~XNotifyListener() {
+  waiting_anywhere_.fetch_sub(waiting_.load(std::memory_order_relaxed), std::memory_order_relaxed);  // port 1694
+}
 
 void XNotifyListener::Initialize(uint64_t mask, uint32_t max_version) {
   assert_false(wait_handle_);
@@ -57,10 +62,11 @@ void XNotifyListener::EnqueueNotification(XNotificationID id, uint32_t data) {
   }
   auto global_lock = global_critical_region_.Acquire();
   notifications_.push_back(std::pair<XNotificationID, uint32_t>(id, data));
+  CountWaiting();
   wait_handle_->Set();
 }
 
-bool XNotifyListener::DequeueNotification(XNotificationID* out_id, uint32_t* out_data) {
+bool XNotifyListener::DequeueWaiting(XNotificationID* out_id, uint32_t* out_data) {
   auto global_lock = global_critical_region_.Acquire();
   bool dequeued = false;
   if (notifications_.size()) {
@@ -69,6 +75,7 @@ bool XNotifyListener::DequeueNotification(XNotificationID* out_id, uint32_t* out
     *out_id = it->first;
     *out_data = it->second;
     notifications_.erase(it);
+    CountWaiting();
     if (!notifications_.size()) {
       wait_handle_->Reset();
     }
@@ -76,7 +83,7 @@ bool XNotifyListener::DequeueNotification(XNotificationID* out_id, uint32_t* out
   return dequeued;
 }
 
-bool XNotifyListener::DequeueNotification(XNotificationID id, uint32_t* out_data) {
+bool XNotifyListener::DequeueWaiting(XNotificationID id, uint32_t* out_data) {
   auto global_lock = global_critical_region_.Acquire();
   if (!notifications_.size()) {
     return false;
@@ -89,13 +96,16 @@ bool XNotifyListener::DequeueNotification(XNotificationID id, uint32_t* out_data
     dequeued = true;
     *out_data = it->second;
     notifications_.erase(it);
+    CountWaiting();
     if (!notifications_.size()) {
       wait_handle_->Reset();
     }
     break;
   }
   // Port 523 (lp3-nx, lp3_notify_unmatched_reset): none of that id, others waiting: the signal cleared, the others kept.
-  static const bool unmatched_reset = REXCVAR_GET(lp3_notify_unmatched_reset);
+  static std::atomic<int8_t> unmatched_reset_slot{0};  // port 1178
+  const bool unmatched_reset =
+      ::rex::LatchedFlag(unmatched_reset_slot, [] { return bool(REXCVAR_GET(lp3_notify_unmatched_reset)); });
   if (!dequeued && unmatched_reset && wait_handle_) {
     wait_handle_->Reset();
     static std::atomic<int> logged{0};
@@ -139,6 +149,7 @@ object_ref<XNotifyListener> XNotifyListener::Restore(KernelState* kernel_state,
     pair.second = stream->Read<uint32_t>();
     notify->notifications_.push_back(pair);
   }
+  notify->CountWaiting();
 
   return object_ref<XNotifyListener>(notify);
 }

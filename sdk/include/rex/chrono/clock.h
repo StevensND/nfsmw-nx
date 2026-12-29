@@ -87,4 +87,11 @@ class Clock {
   static void ScaleGuestDurationTimeval(int32_t* tv_sec, int32_t* tv_usec);
 };
 
+// Port 1912 (host code round, 2026-12-28): Clock::ScaleGuestDurationMillis for the runtime's own files: at the clock's own speed it gives back what
+// it gets, whatever its keys, and that is asked in line.
+extern double guest_time_scalar_;  // clock.cpp
+[[gnu::always_inline]] inline uint32_t ScaleGuestMillis(uint32_t guest_ms) {
+  return guest_time_scalar_ == 1.0 ? guest_ms : Clock::ScaleGuestDurationMillis(guest_ms);
+}
+
 }  // namespace rex::chrono

@@ -165,15 +165,13 @@ struct PipelineInputs {
 // Built pipeline for the key, compiling it on first use unless the pipeline
 // list (below) built it ahead. nullptr on failure (logged once per key).
 plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs);
+// Port 1344 (FSR 3.1): one for the caller alone, kept in no cache and no list (render/fsr3_objects.cpp).
+std::unique_ptr<plume::RenderPipeline> BuildPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs);
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): GetPipelineLocked's calls so far, and the prebuild epoch.
 uint64_t PipelineLookupsLocked();
 // pgr4-nx (2026-12-09, the inlining pass): inline (a 16-byte call, 0.25 % of PGR4's line-bench render thread in e95).
 extern std::atomic<uint64_t> g_prebuild_epoch;  // (alignas(64) where defined, pipeline.cpp)
 inline uint64_t PrebuildEpochLocked() { return g_prebuild_epoch.load(std::memory_order_relaxed); }
-
-// banjo-nx (2026-10-20): the pipeline list's last records synced to the card once they are a second old (the render
-// thread, once a frame: a game closed with HOME keeps them).
-void SyncPipelineListLocked();
 
 // The pipeline list: every pipeline a draw needed is written to a file
 // (renut_pipeline_list), and at the next start worker threads build the ones
@@ -204,6 +202,7 @@ PipelineCounts PipelineCountsLocked();
 bool LastPipelineProvisionalLocked();
 // banjo-nx (2026-10-28, the heap): the prebuilt pipelines no draw has taken for banjo_renut_prebuild_release_s go
 // back to the heap (their jobs stay: built again if a draw asks). Render thread, once a frame (checks every 20 s).
-void ReleaseIdlePrebuiltPipelines();
+// Port 1699: 'now' and the answer, when to come again, in rex::chrono::RawTicks (backend/memory_report.h LookAtHeap); UINT64_MAX: never.
+uint64_t ReleaseIdlePrebuiltPipelines(uint64_t now_ticks);
 
 } // namespace renut::gpu

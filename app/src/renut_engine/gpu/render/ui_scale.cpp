@@ -29,6 +29,7 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/render/bound_textures.h"  // pgr4-nx (2026-12-11): FXAA's bound source
+#include "renut_engine/gpu/render/fsr3.h"            // port 1341
 #include "renut_engine/gpu/render/fxaa.h"            // pgr4-nx (2026-12-11): FxaaToUiLocked
 #include "renut_engine/gpu/render/surfaces.h"
 
@@ -387,7 +388,7 @@ HostSurface *UiDepthAfterCompositeLocked(HostSurface *depth) {
 // ssasr-nx (2026-12-01, ssasr_cascade_layers): the same pass one to one: 'fb' (a depth target of 'depth_format', w x h)
 // takes the float texture in 'source_slot' (the same size) as its depth, texel for texel.
 bool UiDepthCopyLocked(plume::RenderFramebuffer *fb, plume::RenderFormat depth_format, uint32_t source_slot, uint32_t w,
-                       uint32_t h) {
+                       uint32_t h, uint32_t source_w, uint32_t source_h) {
   VideoState &s = State();
   if (!fb || source_slot == kInvalidDescriptor || !s.command_list)
     return false;
@@ -395,11 +396,13 @@ bool UiDepthCopyLocked(plume::RenderFramebuffer *fb, plume::RenderFormat depth_f
   if (!pipeline)
     return false;
   plume::RenderCommandList *cmd = s.command_list;
+  if (!source_w || !source_h)
+    source_w = w, source_h = h;
   UtilityPush push{};
-  push.scale[0] = 1.0f / float(w);
-  push.scale[1] = 1.0f / float(h);
-  push.translate[0] = float(w);
-  push.translate[1] = float(h);
+  push.scale[0] = 1.0f / float(source_w);
+  push.scale[1] = 1.0f / float(source_h);
+  push.translate[0] = float(source_w);
+  push.translate[1] = float(source_h);
   push.texture_index = source_slot;
   push.sampler_index = kPointClampSamplerSlot;
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
@@ -497,6 +500,12 @@ bool UiScaleWillRunLocked(const HostSurface *surface) {
 bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override, bool fxaa, uint32_t smaa_weights) {
   NoteCompositeLocked();
   VideoState &s = State();
+  if (Fsr3Chosen()) [[unlikely]] {  // port 1341 (FSR 3.1; render/fsr3.cpp): failing it, the upscale of renut_fsr3_fallback
+    if (surface && surface->texture && !UiRedirectedLocked() && s.command_list && Fsr3UpscaleLocked(surface))
+      return true;
+  } else {
+    Fsr3LeaveLocked();
+  }
   if (g_pass.failed || !surface || surface->depth || !surface->texture ||
       surface->samples != plume::RenderSampleCount::COUNT_1 || surface->scale == UiScale() || UiRedirectedLocked() ||
       !s.command_list) {
@@ -511,7 +520,12 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
   // pgr4-nx (2026-12-11, renut_fxaa_fused): 'fxaa', FXAA folded into the bilinear pass (fxaa_upscale_ps.hlsl), as filter 0.
   // (renut_smaa_fused: 'smaa_weights', SMAA's weights texture: its blend folded in, smaa_upscale_ps.hlsl, as filter 0)
   const bool smaa = smaa_weights != kInvalidDescriptor;
-  const int filter_key = fxaa || smaa ? 0 : banjo::renut_gpu::UpscaleFilter();
+  int filter_key = fxaa || smaa ? 0 : banjo::renut_gpu::UpscaleFilter();
+  if (filter_key == 7) [[unlikely]]
+    filter_key = Fsr3Fallback();  // port 1341
+  if ((filter_key == 2 || filter_key >= 5) &&
+      banjo::renut_gpu::ShrinksPlain(int32_t(surface->scale.Size(surface->height)), int32_t(UiScale().Size(surface->height)))) [[unlikely]]
+    filter_key = 0;  // port 1997
   // The user (2026-12-18): 6, MAKO Scaler, its fast form unless renut_mako_fast is off (failing the fast form's shader or
   // pipeline, the plain form; failing that, the bilinear pass).
   uint32_t filter = fxaa ? 2u : smaa ? 3u : filter_key == 1 ? 1u

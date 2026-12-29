@@ -32,11 +32,14 @@
 #include <toml++/toml.hpp>
 
 #include <rex/cvar.h>
+#include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/platform/env.h>
 #include <rex/sys_counters.h>
 #include <rex/thread.h>
+
+#include "log_runs.h"  // port 2048
 
 #if REX_PLATFORM_SWITCH
 #include "threading_switch.h"
@@ -90,6 +93,11 @@ REXCVAR_DEFINE_INT32(log_max_file_size_mb, 5, "Log", "Max log file size in MB be
     .range(1, 100)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 2048 (brazuca-nx, xsaja, 2026-12-28): a release that writes a log at every start fills its folder by a file a run for ever.
+REXCVAR_DEFINE_INT32(log_keep_runs, 0, "Log",
+                     "How many runs' logs stay in the logs folder, this one's among them: at a start this program's older numbered logs are deleted. 0: all stay")
+    .range(0, 1000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(log_max_files, 20, "Log", "Max number of rotated log files to keep")
     .range(1, 100)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -184,6 +192,31 @@ bool g_early_initialized = false;
 bool g_initialized = false;
 std::mutex g_mutex;
 LogConfig g_config;
+bool g_built_in_added = false;  // g_mutex
+
+// Port 1492: the categories with constant numbers (rex::log::core() ...) take the first places, before anything else is
+// registered or looked up. Once: ShutdownLogging empties the table for good, as it did. g_mutex held.
+void AddBuiltInCategories() {
+  if (g_built_in_added)
+    return;
+  g_built_in_added = true;
+  for (const char* name : kBuiltInLogCategories) {
+    LogCategoryEntry entry;
+    entry.name = name;
+    g_registry.push_back(std::move(entry));
+  }
+}
+
+// Port 1492: the byte each log statement looks at (rex/logging/api.h), after any change of a logger or of its level. A
+// category without a logger has 0: the statement asks LogWrite, which makes the loggers if nobody has yet.
+void SetLogGates() {
+#if REX_LOG_OUT_OF_LINE
+  for (size_t i = 0; i < std::min(kLogGates, g_registry.size()); ++i) {
+    const auto& logger = g_registry[i].logger;
+    __atomic_store_n(&g_log_gate[i], logger ? uint8_t(logger->level()) : uint8_t(0), __ATOMIC_RELAXED);
+  }
+#endif
+}
 
 // log_file_writer (see the cvar): the rotating file log, written by a thread of its own. The logging thread
 // formats the line and copies it to pending_; the writer thread swaps pending_ for an empty buffer and writes
@@ -368,14 +401,18 @@ std::shared_ptr<WriterFileSink> g_file_writer;  // the same sink as g_file_sink 
 
 std::filesystem::path NextSequentialLogPath(const std::filesystem::path& logs_dir,
                                             std::string_view app_name) {
-  std::filesystem::create_directories(logs_dir);
+  rex::filesystem::MakeFolders(logs_dir);
 
   int max_seq = 0;
+  std::vector<std::pair<int, std::filesystem::path>> runs;  // port 2048 (log_keep_runs)
   std::string prefix = std::string(app_name) + "_";
   std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(logs_dir, ec)) {
-    if (!entry.is_regular_file())
-      continue;
+  rex::filesystem::WalkFolder(logs_dir, ec, [&](const std::filesystem::directory_entry& entry) {  // port 2071
+    std::error_code ask;
+    if (!entry.is_regular_file(ask))
+      return true;
+    if (const int run = log_runs::RunOf(entry.path().filename().string(), app_name))
+      runs.emplace_back(run, entry.path());
     auto stem = entry.path().stem().string();
     if (stem.starts_with(prefix)) {
       auto num_str = stem.substr(prefix.size());
@@ -384,6 +421,12 @@ std::filesystem::path NextSequentialLogPath(const std::filesystem::path& logs_di
       if (parse_ec == std::errc() && ptr == num_str.data() + num_str.size())
         max_seq = std::max(max_seq, num);
     }
+    return true;
+  });
+
+  if (const int keep = REXCVAR_GET(log_keep_runs); keep > 0) {
+    for (const auto& [run, path] : runs)
+      if (log_runs::Old(run, max_seq + 1, keep)) std::filesystem::remove(path, ec);  // (one that will not go stays)
   }
 
   return logs_dir / fmt::format("{}_{:03d}.log", app_name, max_seq + 1);
@@ -501,10 +544,49 @@ std::shared_ptr<spdlog::logger> CreateCategoryLogger(const std::string& name) {
 
 }  // namespace
 
+#if REX_LOG_OUT_OF_LINE
+uint8_t g_log_gate[kLogGates] = {};
+
+namespace {
+// Port 1492: a statement's format and arguments, read inside spdlog's own formatting, so that a formatter's exception
+// is caught and reported where it always was (logger::log_).
+struct LateText {
+  fmt::string_view format;
+  fmt::format_args args;
+};
+}  // namespace
+}  // namespace rex
+
+template <>
+struct fmt::formatter<rex::LateText> {
+  constexpr auto parse(fmt::format_parse_context& ctx) { return ctx.begin(); }
+  auto format(const rex::LateText& text, fmt::format_context& ctx) const {
+    return fmt::vformat_to(ctx.out(), text.format, text.args);
+  }
+};
+
+namespace rex {
+
+// Port 1492: a log statement whose level is wanted (rex/logging/api.h). The level is asked again: a category without a
+// byte, or a statement before the loggers exist, has not been asked yet.
+void LogWrite(const LogSite& site, LogCategoryId category, fmt::string_view format, fmt::format_args args) noexcept {
+  spdlog::logger* logger = GetLoggerRaw(category);
+  if (logger && logger->should_log(site.level))
+    logger->log(spdlog::source_loc{site.file, int(site.line), site.function}, site.level, "{}", LateText{format, args});
+}
+
+void LogText(const LogSite& site, LogCategoryId category, fmt::string_view text) noexcept {
+  spdlog::logger* logger = GetLoggerRaw(category);
+  if (logger && logger->should_log(site.level))
+    logger->log(spdlog::source_loc{site.file, int(site.line), site.function}, site.level, text);
+}
+#endif
+
 void InitLoggingEarly() {
   std::lock_guard lock(g_mutex);
   if (g_early_initialized || g_initialized)
     return;
+  AddBuiltInCategories();
 
 #if REX_PLATFORM_WIN32
   auto sink = std::make_shared<spdlog::sinks::msvc_sink_mt>();
@@ -531,10 +613,12 @@ void InitLoggingEarly() {
     }
   }
   g_early_initialized = true;
+  SetLogGates();
 }
 
 void InitLogging(const LogConfig& config) {
   std::lock_guard lock(g_mutex);
+  AddBuiltInCategories();
 
   if (g_initialized) {
     g_config = config;
@@ -546,6 +630,7 @@ void InitLogging(const LogConfig& config) {
       if (g_config.category_levels.count(entry.name))
         entry.has_explicit_level = true;
     }
+    SetLogGates();
     return;
   }
 
@@ -606,11 +691,19 @@ void InitLogging(const LogConfig& config) {
                                            static_cast<size_t>(REXCVAR_GET(log_file_writer_buffer_kb)) * 1024);
       sink = g_file_writer;
     }
-    if (!sink)
-      sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(resolved_path, max_size, max_files, false);
-    sink->set_level(spdlog::level::trace);
-    sink->set_pattern(config.file_pattern);
-    g_file_sink = sink;
+    // Port 2071: no file can be made (a full or protected card): the game runs without a log, where the exception ended it.
+    if (!sink) {
+      try {
+        sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(resolved_path, max_size, max_files, false);
+      } catch (const spdlog::spdlog_ex& e) {
+        std::fprintf(stderr, "no log file: %s\n", e.what());
+      }
+    }
+    if (sink) {
+      sink->set_level(spdlog::level::trace);
+      sink->set_pattern(config.file_pattern);
+      g_file_sink = sink;
+    }
   }
 
   g_extra_sinks = config.extra_sinks;
@@ -653,6 +746,7 @@ void InitLogging(const LogConfig& config) {
     }
   }
   g_initialized = true;
+  SetLogGates();
 
   // Periodic flush
   int flush_interval = REXCVAR_GET(log_flush_interval);
@@ -681,6 +775,11 @@ void ShutdownLogging() {
   spdlog::shutdown();  // also joins the async pool thread
   g_async_ready = false;
   g_registry.clear();
+#if REX_LOG_OUT_OF_LINE
+  // Port 1492: no category, so no logger: nothing is wanted (as GetLoggerRaw's nullptr answered).
+  for (uint8_t& gate : g_log_gate)
+    __atomic_store_n(&gate, uint8_t(255), __ATOMIC_RELAXED);
+#endif
   g_console_sink.reset();
   g_file_sink.reset();
   g_file_writer.reset();
@@ -701,6 +800,7 @@ void FlushLogging() {
 
 LogCategoryId RegisterLogCategory(const char* name) {
   std::lock_guard lock(g_mutex);
+  AddBuiltInCategories();
 
   // Check for duplicates
   for (size_t i = 0; i < g_registry.size(); ++i) {
@@ -716,11 +816,13 @@ LogCategoryId RegisterLogCategory(const char* name) {
     entry.logger = CreateCategoryLogger(name);
   }
   g_registry.push_back(std::move(entry));
+  SetLogGates();
   return LogCategoryId{id};
 }
 
 LogCategoryId RegisterLogSubcategory(const char* name, LogCategoryId parent) {
   std::lock_guard lock(g_mutex);
+  AddBuiltInCategories();
 
   std::string parent_name;
   if (parent.id < g_registry.size())
@@ -742,11 +844,13 @@ LogCategoryId RegisterLogSubcategory(const char* name, LogCategoryId parent) {
       entry.has_explicit_level = true;
   }
   g_registry.push_back(std::move(entry));
+  SetLogGates();
   return LogCategoryId{id};
 }
 
 std::optional<LogCategoryId> FindCategory(const std::string& name) {
   std::lock_guard lock(g_mutex);
+  AddBuiltInCategories();
   for (size_t i = 0; i < g_registry.size(); ++i) {
     if (g_registry[i].name == name) {
       return LogCategoryId{static_cast<uint16_t>(i)};
@@ -789,6 +893,7 @@ void SetCategoryLevel(LogCategoryId category, spdlog::level::level_enum level) {
       logger->set_level(level);
     }
   }
+  SetLogGates();
 }
 
 void SetAllLevels(spdlog::level::level_enum level) {
@@ -796,6 +901,7 @@ void SetAllLevels(spdlog::level::level_enum level) {
     if (entry.logger)
       entry.logger->set_level(level);
   }
+  SetLogGates();
 }
 
 void SetRootLevel(LogCategoryId root, spdlog::level::level_enum level) {
@@ -805,11 +911,13 @@ void SetRootLevel(LogCategoryId root, spdlog::level::level_enum level) {
         entry.logger)
       entry.logger->set_level(level);
   }
+  SetLogGates();
 }
 
 void RegisterLogLevelCallback() {
   rex::cvar::RegisterChangeCallback("log_level", [](std::string_view, std::string_view value) {
     if (auto level = ParseLogLevel(std::string(value))) {
+      if (*level < spdlog::level::warn) syscount::ReportsMayCome();  // port 1696: the 10 s report has a reader from here on
       for (size_t i = 0; i < g_registry.size(); ++i) {
         auto& entry = g_registry[i];
         if (!entry.parent.has_value() && entry.logger && !entry.has_explicit_level)
@@ -945,7 +1053,7 @@ LogConfig BuildLogConfig(const char* log_file, const std::string& cli_level,
 std::map<std::string, std::string> ParseCategoryLevelsFromConfig(
     const std::filesystem::path& config_path) {
   std::map<std::string, std::string> result;
-  if (!std::filesystem::exists(config_path))
+  if (rex::filesystem::Missing(config_path))
     return result;
 
   try {

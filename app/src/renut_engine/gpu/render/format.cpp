@@ -72,10 +72,6 @@ bool FloatDepthAsUnormOn() {
 
 // sasrt-nx (2026-11-11, port 75; its formats batch, row 38 and the diagnostic): the 32-bit float formats the Xenos
 // cannot filter (renut_float32_point_filter), and the formats' names for renut_diag_formats' lines.
-bool IsFloat32TextureFormat(GpuTextureFormat format) {
-  return format == GpuTextureFormat::Fmt32_Float || format == GpuTextureFormat::Fmt32_32_Float ||
-         format == GpuTextureFormat::Fmt32_32_32_32_Float || format == GpuTextureFormat::Fmt32_32_32_Float;
-}
 const char *GpuTextureFormatName(u32 format) {
   switch (format & 0x3F) {
   case 2: return "8";
@@ -106,7 +102,12 @@ const char *GpuTextureFormatName(u32 format) {
   }
 }
 
-plume::RenderFormat ColorTargetFormat(GpuColorFormat format) {
+plume::RenderFormat g_color_target_formats[16];
+static plume::RenderFormat MakeColorTargetFormat(GpuColorFormat format);
+[[gnu::cold, gnu::noinline]] plume::RenderFormat ColorTargetFormatMake(GpuColorFormat format) {
+  return g_color_target_formats[u32(format) & 15] = MakeColorTargetFormat(format);
+}
+static plume::RenderFormat MakeColorTargetFormat(GpuColorFormat format) {
   switch (format) {
   case GpuColorFormat::Fmt8_8_8_8:
   case GpuColorFormat::Fmt8_8_8_8_Gamma:
@@ -178,7 +179,23 @@ plume::RenderFormat DepthTargetFormat(u32 d3d_format) {
   return DepthTargetFormat();
 }
 
-plume::RenderBlend ConvertBlendFactor(u32 factor) {
+// Port 1104 (gracemeria-nx, 2026-12-26): D3DBLEND_CONSTANTALPHA and INVCONSTANTALPHA read the constant's alpha; they were given
+// as the constant's colour with the alpha put in its rgb, wrong for a draw that reads both. Vulkan and deko3d have the
+// factors; Direct3D 12 only as an optional feature, so it stays as it was.
+REXCVAR_DEFINE_BOOL(renut_blend_constant_alpha, true, "Renut",
+                    "The blend factors that read the blend constant's alpha use the host's own (deko3d, Vulkan), so a draw "
+                    "that also reads the constant's colour blends as on the console. false: the alpha in the constant's "
+                    "rgb, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// (port 1439: noinline, or ConvertBlendFactor would carry its static's guard)
+[[gnu::noinline]] bool SeparateConstantAlpha() {
+  static const bool on = REXCVAR_GET(renut_blend_constant_alpha) && (IsDeko3D() || IsVulkan());
+  return on;
+}
+
+// Port 1439 (host code round, 2026-12-27): ConvertBlendFactor by a table made from this switch when compiled (it was a jump
+// table, four times a pipeline looked up). The constant's alpha here as if kept apart (port 1104).
+static constexpr plume::RenderBlend BlendFactorOf(u32 factor) {
   switch (static_cast<D3DBlend>(factor)) {
   case D3DBlend::Zero:
     return plume::RenderBlend::ZERO;
@@ -201,16 +218,37 @@ plume::RenderBlend ConvertBlendFactor(u32 factor) {
   case D3DBlend::InvDestAlpha:
     return plume::RenderBlend::INV_DEST_ALPHA;
   case D3DBlend::BlendFactor:
-  case D3DBlend::ConstantAlpha:
     return plume::RenderBlend::BLEND_FACTOR;
   case D3DBlend::InvBlendFactor:
-  case D3DBlend::InvConstantAlpha:
     return plume::RenderBlend::INV_BLEND_FACTOR;
+  case D3DBlend::ConstantAlpha:  // port 1104
+    return plume::RenderBlend::CONSTANT_ALPHA;
+  case D3DBlend::InvConstantAlpha:
+    return plume::RenderBlend::INV_CONSTANT_ALPHA;
   case D3DBlend::SrcAlphaSat:
     return plume::RenderBlend::SRC_ALPHA_SAT;
   default:
     return plume::RenderBlend::ONE;
   }
+}
+static constexpr u32 kBlendFactors = u32(D3DBlend::SrcAlphaSat) + 1;  // (the last with a meaning of its own)
+static constexpr struct BlendTable {
+  uint8_t of[kBlendFactors] = {};
+  constexpr BlendTable() {
+    for (u32 i = 0; i < kBlendFactors; ++i)
+      of[i] = uint8_t(BlendFactorOf(i));
+  }
+} kBlendTable;
+static_assert(BlendFactorOf(kBlendFactors) == plume::RenderBlend::ONE && BlendFactorOf(~0u) == plume::RenderBlend::ONE &&
+              u32(plume::RenderBlend::INV_CONSTANT_ALPHA) < 256);
+
+plume::RenderBlend ConvertBlendFactor(u32 factor) {
+  if (factor >= kBlendFactors) [[unlikely]]
+    return plume::RenderBlend::ONE;
+  const plume::RenderBlend blend = plume::RenderBlend(kBlendTable.of[factor]);
+  if ((factor == u32(D3DBlend::ConstantAlpha) || factor == u32(D3DBlend::InvConstantAlpha)) && !SeparateConstantAlpha()) [[unlikely]]
+    return factor == u32(D3DBlend::ConstantAlpha) ? plume::RenderBlend::BLEND_FACTOR : plume::RenderBlend::INV_BLEND_FACTOR;
+  return blend;
 }
 
 plume::RenderBlendOperation ConvertBlendOp(u32 op) {

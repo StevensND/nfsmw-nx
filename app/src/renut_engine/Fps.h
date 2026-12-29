@@ -5,6 +5,8 @@ REXCVAR_DECLARE(bool, deadpool_fps_overlay_skip_empty);  // renut_engine/FPS.cpp
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/keybinds.h>
 #include "imgui.h"
+#include "renut_engine/fps_window.h"  // port 1257
+#include "renut_engine/gpu/backend/lsfg_status.h"  // port 1118
 #include "renut_engine/overlays/app_imgui.h"  // renut-ultimate (port 66)
 #include <chrono>
 #include <deque>
@@ -98,8 +100,14 @@ public:
         // nfsmw-nx (2026-12-08): the frames of the last finished second, the number the log's [fotogramas] line writes
         // (nfsmw_render's FrameStats); the counter's own rate only until the first second closes.
         const uint32_t segundo = nfsmw::contador::FotogramasUltimoSegundo();
+        // Port 1118 (evil_within-nx 1.1.0, 2026-12-26): with frame generation the "Shown" counter counts the game's own
+        // frames only (30 where the screen shows 60). While frames are generated it shows the rate on screen, and the
+        // real one beneath; 0 (not generating, or a build without LSFG): the counter as it was.
+        const float lsfgShown = renut::gpu::lsfg_status::g_shown_fps.load(std::memory_order_relaxed);
+        const float lsfgReal = renut::gpu::lsfg_status::g_real_fps.load(std::memory_order_relaxed);
         for (auto& counter : fpsManager->counters) {
-            float fps = segundo ? float(segundo) : counter->FpsNow();
+            float fps = lsfgShown > 0.5f && counter->name == "Shown" ? lsfgShown
+                        : segundo ? float(segundo) : counter->FpsNow();
             ImVec4 color;
             if (fps < 30.0f) color = ImVec4(1.0f, 0.15f, 0.15f, 1.0f);
             else if (fps < 60.0f) color = ImVec4(1.0f, 0.9f, 0.0f, 1.0f);
@@ -111,6 +119,10 @@ public:
             ImGui::TextColored(color, "%.0f FPS", fps);
             if (cpuMS > 0.0) ImGui::TextColored(color,"cpu: %.1fms", cpuMS);
             if (gpuMS > 0.0) ImGui::TextColored(color,"gpu: %.1fms", gpuMS);
+        }
+
+        if (lsfgShown > 0.5f) {
+            ImGui::TextColored(ImVec4(0.45f, 0.9f, 1.0f, 1.0f), "LSFG (%.0f real)", lsfgReal);
         }
 
         if (hostFps > 0.5f) {

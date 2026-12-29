@@ -193,9 +193,17 @@ glsl_type::glsl_type(const char *subroutine_name) :
    this->name = ralloc_strdup(this->mem_ctx, subroutine_name);
 }
 
-glsl_type::~glsl_type()
+// Renut patch 33: see glsl_types.h
+glsl_type::FreeAtEnd::~FreeAtEnd()
 {
-    ralloc_free(this->mem_ctx);
+    ralloc_free(type.mem_ctx);
+}
+
+void
+glsl_type_free(glsl_type *type)
+{
+    ralloc_free(type->mem_ctx);
+    delete type;
 }
 
 bool
@@ -465,7 +473,7 @@ hash_free_type_function(struct hash_entry *entry)
    if (type->is_array())
       free((void*)entry->key);
 
-   delete type;
+   glsl_type_free(type);
 }
 
 void
@@ -1132,6 +1140,7 @@ glsl_type::get_record_instance(const glsl_struct_field *fields,
                                const char *name)
 {
    const glsl_type key(fields, num_fields, name);
+   const FreeAtEnd free_key = { key };
 
    mtx_lock(&glsl_type::hash_mutex);
 
@@ -1166,6 +1175,7 @@ glsl_type::get_interface_instance(const glsl_struct_field *fields,
                                   const char *block_name)
 {
    const glsl_type key(fields, num_fields, packing, row_major, block_name);
+   const FreeAtEnd free_key = { key };
 
    mtx_lock(&glsl_type::hash_mutex);
 
@@ -1196,6 +1206,7 @@ const glsl_type *
 glsl_type::get_subroutine_instance(const char *subroutine_name)
 {
    const glsl_type key(subroutine_name);
+   const FreeAtEnd free_key = { key };
 
    mtx_lock(&glsl_type::hash_mutex);
 
@@ -1249,6 +1260,7 @@ glsl_type::get_function_instance(const glsl_type *return_type,
                                  unsigned num_params)
 {
    const glsl_type key(return_type, params, num_params);
+   const FreeAtEnd free_key = { key };
 
    mtx_lock(&glsl_type::hash_mutex);
 
@@ -2190,7 +2202,7 @@ glsl_type::coordinate_components() const
  * @{
  */
 #define DECL_TYPE(NAME, ...)                                    \
-   const glsl_type glsl_type::_##NAME##_type = glsl_type(__VA_ARGS__, #NAME); \
+   constexpr glsl_type glsl_type::_##NAME##_type(glsl_type::builtin(), __VA_ARGS__, #NAME); \
    const glsl_type *const glsl_type::NAME##_type = &glsl_type::_##NAME##_type;
 
 #define STRUCT_TYPE(NAME)

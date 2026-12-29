@@ -179,4 +179,24 @@ inline bool HandOverSizeEnough(uint32_t width, uint32_t height, int64_t min_texe
   return min_texels <= 0 || uint64_t(width) * uint64_t(height) >= uint64_t(min_texels);
 }
 
+// Port 1611, second part (host code round 2, 2026-12-27): a mesh object's hit marks its whole copies' records used at its first proof of
+// a block of so many frames, not of each frame (draw.cpp WholeGeometryLocked): two to four lines of memory elsewhere, written
+// for every mesh a frame draws. So a whole copy's mark may be that much older than its last draw, and the passes that drop
+// copies by their idle time take it off: a copy still drawn is never idle, and one that is not goes at most a block later than before.
+constexpr uint64_t kWholeMarkFrames = 8;
+constexpr uint64_t WholeIdleFrames(uint64_t frame, uint64_t last_used, bool whole) {
+  const uint64_t idle = frame - last_used;
+  return !whole ? idle : idle > kWholeMarkFrames ? idle - kWholeMarkFrames : 0;
+}
+
+// Port 1886 (idea 9220, 2026-12-28; draw.cpp StreamCacheWalkLocked): the two passes over every entry of the stream and index caches, at the end
+// of every 60th frame, looked at some 1,900 nodes each in a level, spread over the heap: a millisecond on one frame a second, to
+// let go of copies that nothing has drawn for 20 s. With room to spare ('plenty') and hardly more entries than the last pass left they come every
+// 240th. A copy goes up to 180 frames later: memory alone.
+constexpr uint64_t kCacheWalkFrames = 60, kCacheWalkPlenty = 240;
+constexpr size_t kCacheWalkMore = 512;
+constexpr bool CacheWalkDue(uint64_t frame, bool plenty, size_t entries, size_t left) {
+  return frame % kCacheWalkFrames == 0 && (!plenty || frame % kCacheWalkPlenty == 0 || entries > left + kCacheWalkMore);
+}
+
 }  // namespace renut::gpu

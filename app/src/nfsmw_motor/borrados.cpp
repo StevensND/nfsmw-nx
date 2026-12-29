@@ -177,31 +177,9 @@ DK_NFSMW_GANCHO_CRUDO(sub_82599680) {
   });
 }
 
-// BeginZPass (825999D8) / EndZPass (82599A88): the scene's block the Xbox 360 runs twice (depth only and normal;
-// 824431F0 queues it if byte 0x82A2CEDA is not zero). The originals only write packets and the block byte
-// (dev+10432); EndZPass goes through 825AAC08 (anillo.cpp). The engine records the draws in between and draws them
-// twice (backend/queued.cpp, QueueZPass).
-DK_NFSMW_ORIGINAL(sub_825999D8);
-DK_NFSMW_ORIGINAL(sub_82599A88);
-
-DK_NFSMW_GANCHO_CRUDO(sub_825999D8) {
-  const u32 dev = ctx.r3.u32;
-  {
-    static std::atomic<uint32_t> llamadas{0};
-    if (llamadas.fetch_add(1) == 0)
-      REXLOG_INFO("[deko3d_d3d] BeginZPass llamado por primera vez (desde {:08X})", u32(ctx.lr));
-  }
-  __imp__sub_825999D8(ctx, base);
-  if (Listo())
-    QueueZPass(dev, true);
-}
-
-DK_NFSMW_GANCHO_CRUDO(sub_82599A88) {
-  const u32 dev = ctx.r3.u32;
-  __imp__sub_82599A88(ctx, base);
-  if (Listo())
-    QueueZPass(dev, false);
-}
+// BeginZPass (825999D8) / EndZPass (82599A88): the block the Xbox 360 runs twice (depth only and normal). 824431F0 queues it
+// if byte 0x82A2CEDA is not zero, and nothing writes it: Most Wanted does not use it. The engine does not treat them, and
+// should they come their draws are made once. The originals stay as they are.
 
 // void *BeginVertices(dev r3, D3DPRIMITIVETYPE prim r4, UINT VertexCount r5, UINT Stride r6) [825932D8]
 DK_NFSMW_GANCHO_CRUDO(sub_825932D8) {

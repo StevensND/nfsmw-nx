@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>  // blur-nx (2026-11-12): RoundSingle
 
 #include <fmt/format.h>
@@ -52,14 +53,36 @@ T Opaque(T v) {
   return x;
 }
 
+// Port 1506 (host code round, 2026-12-27): what a check was given, kept as the numbers; the text is made for a check that fails. It was made for
+// every one of some 4,000, at every start. The checks are cold functions (small code, away from what runs), but for the three that change the rounding or flush
+// mode: those stay as they were compiled.
+struct Input {
+  const char* form;
+  enum { kText, kWhole, kSigned, kDouble } kind = kText;
+  uint64_t v[3] = {};
+  Input(const char* text) : form(text) {}
+  Input(double d) : form(nullptr), kind(kDouble), v{std::bit_cast<uint64_t>(d)} {}
+  template <typename... T>
+  Input(const char* f, T... x) : form(f), kind((std::is_signed_v<T> || ...) ? kSigned : kWhole), v{uint64_t(x)...} {}
+  [[gnu::cold]] std::string Text() const {
+    if (kind == kDouble) return fmt::format("{}", std::bit_cast<double>(v[0]));
+    if (kind == kSigned) return fmt::format(fmt::runtime(form), int64_t(v[0]), int64_t(v[1]), int64_t(v[2]));
+    if (kind == kWhole) return fmt::format(fmt::runtime(form), v[0], v[1], v[2]);
+    return form;
+  }
+};
+
 struct Tally {
   int checks = 0;
   int wrong = 0;
   std::string report;  // the first failures, for the file a failed check leaves next to the program
-  void Expect(const char* what, const std::string& input, uint64_t got, uint64_t want) {
+  void Expect(const char* what, const Input& given, uint64_t got, uint64_t want) {
     ++checks;
-    if (got == want) return;
+    if (got != want) Differs(what, given, got, want);
+  }
+  [[gnu::cold, gnu::noinline]] void Differs(const char* what, const Input& given, uint64_t got, uint64_t want) {
     if (wrong++ < 8) {
+      const std::string input = given.Text();
       REXLOG_ERROR("[enhancements] DIFFERENCE: instruction forms self-check: {}({}) gave {:016X}, expected {:016X}", what,
                    input, got, want);
       report += fmt::format("{}({}) gave {:016X}, expected {:016X}\n", what, input, got, want);
@@ -86,17 +109,17 @@ Vec Load(const uint8_t* bytes) {
   return r;
 }
 
-void ExpectVec(Tally& t, const char* what, int index, const Vec& got, const Vec& want) {
+[[gnu::cold]] void ExpectVec(Tally& t, const char* what, int index, const Vec& got, const Vec& want) {
   uint64_t g[2], w[2];
   std::memcpy(g, got.u8, 16);
   std::memcpy(w, want.u8, 16);
-  t.Expect(what, fmt::format("vector {} low", index), g[0], w[0]);
-  t.Expect(what, fmt::format("vector {} high", index), g[1], w[1]);
+  t.Expect(what, Input("vector {} low", index), g[0], w[0]);
+  t.Expect(what, Input("vector {} high", index), g[1], w[1]);
 }
 
-void Conversions(Tally& t) {
+[[gnu::cold]] void Conversions(Tally& t) {
   // Round to nearest even: the mode every thread starts in. fctiw's result is the register image: sign extended,
-  // except a NaN (0x0000000080000000).
+  // a NaN's too since port 1154 (kFctiwNan).
   struct Case {
     double v;
     int64_t fctid, fctiw, fctidz;
@@ -126,18 +149,18 @@ void Conversions(Tally& t) {
       {-1e10, -10000000000ll, INT32_MIN, -10000000000ll},
       {9223372036854775808.0, INT64_MAX, INT32_MAX, INT64_MAX},
       {-1e19, INT64_MIN, INT32_MIN, INT64_MIN},
-      {nan, kNanToZero ? 0 : INT64_MIN, kNanToZero ? 0 : int64_t(0x80000000u), kNanToZero ? 0 : INT64_MIN},
+      {nan, kNanToZero ? 0 : INT64_MIN, kNanToZero ? 0 : rex::ppc::kFctiwNan, kNanToZero ? 0 : INT64_MIN},
   };
   for (const Case& c : cases) {
     const double v = Opaque(c.v);
-    const std::string in = fmt::format("{}", c.v);
+    const Input in(c.v);
     t.Expect("fctid", in, uint64_t(rex::ppc::fctid(v)), uint64_t(c.fctid));
     t.Expect("fctiw", in, uint64_t(rex::ppc::fctiw(v)), uint64_t(c.fctiw));
     t.Expect("fctidz", in, uint64_t(rex::ppc::fctidz(v)), uint64_t(c.fctidz));
     // fctiwz (the first round's): truncation with the same saturation and NaN image.
     int64_t z;
     if (std::isnan(c.v)) {
-      z = kNanToZero ? 0 : int64_t(0x80000000u);
+      z = kNanToZero ? 0 : rex::ppc::kFctiwNan;
     } else if (c.v >= 2147483647.0) {
       z = INT32_MAX;
     } else if (c.v <= -2147483648.0) {
@@ -165,7 +188,7 @@ constexpr bool kSnanKept = true;
 constexpr bool kSnanKept = false;
 #endif
 
-void Divisions(Tally& t) {
+[[gnu::cold]] void Divisions(Tally& t) {
   struct Signed {
     int64_t n, d;
   };
@@ -173,7 +196,7 @@ void Divisions(Tally& t) {
                           {-7, 2},  {7, -2},       {INT32_MIN, -1}, {INT32_MIN, 1}, {INT32_MAX, -1}, {INT64_MIN, -1},
                           {INT64_MIN, 1}, {INT64_MAX, -1}, {-9, 2}, {1, INT64_MIN}};
   for (const Signed& p : pairs) {
-    const std::string in = fmt::format("{}, {}", p.n, p.d);
+    const Input in("{}, {}", p.n, p.d);
     {
       const int32_t n = int32_t(p.n), d = int32_t(p.d);
       const uint32_t want = d == 0 ? 0u
@@ -195,7 +218,7 @@ void Divisions(Tally& t) {
   }
 }
 
-void FloatCopies(Tally& t) {
+[[gnu::cold]] void FloatCopies(Tally& t) {
   // single bits -> the double a load gives with the flush mode off, and the bits a store of it writes.
   struct Case {
     uint32_t single;
@@ -210,7 +233,7 @@ void FloatCopies(Tally& t) {
       {0x7F800001u, 0x7FF8000020000000ull, 0x7FC00001u}, {0xFFA00000u, 0xFFFC000000000000ull, 0xFFE00000u},
   };
   for (const Case& c : cases) {
-    const std::string in = fmt::format("{:08X}", c.single);
+    const Input in("{:08X}", c.single);
     t.Expect("SingleToDoublePure", in, std::bit_cast<uint64_t>(rex::ppc::SingleToDoublePure(Opaque(c.single))),
              c.as_double);
     t.Expect("QuietSingleBits", in, rex::ppc::QuietSingleBits(Opaque(c.single)), kSnanKept ? c.single : c.stored);
@@ -219,12 +242,12 @@ void FloatCopies(Tally& t) {
 
 // blur-nx (2026-11-13, M-23): the vector-unit single store and load (rex/ppc/float_be.h) against the integer forms:
 // the same four bytes, every class of value (zeros, normals, denormals, infinities, quiet and signalling NaNs).
-void FloatBigEndian(Tally& t) {
+[[gnu::cold]] void FloatBigEndian(Tally& t) {
   uint32_t bits[] = {0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x00000001u, 0x807FFFFFu, 0x00800000u,
                      0x7F7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00001u, 0x7F800001u, 0xFFA00000u, 0x12345678u,
                      0xDEADBEEFu, 0x3EAAAAABu};
   for (uint32_t b : bits) {
-    const std::string in = fmt::format("{:08X}", b);
+    const Input in("{:08X}", b);
     uint8_t out[4];
     rex::ppc::FloatToBigEndian(out, std::bit_cast<float>(Opaque(b)));
     uint32_t got;
@@ -238,7 +261,7 @@ void FloatBigEndian(Tally& t) {
                             0x0000000000000001ull, 0x7FF0000000000000ull, 0x7FF8000000000001ull,
                             0x7FF0000000000001ull, 0xFFF4000000000000ull, 0x0123456789ABCDEFull};
   for (uint64_t b : dbits) {
-    const std::string in = fmt::format("{:016X}", b);
+    const Input in("{:016X}", b);
     const uint64_t be = __builtin_bswap64(Opaque(b));
     t.Expect("DoubleFromBigEndian", in, std::bit_cast<uint64_t>(rex::ppc::DoubleFromBigEndian(&be)), b);
     // renut-ultimate (2026-12-09, game-code idea 86): the double store (tools/double_stores.py), the same eight bytes.
@@ -258,7 +281,7 @@ void FloatBigEndian(Tally& t) {
   }
 }
 
-void VectorHelpers(Tally& t) {
+[[gnu::cold]] void VectorHelpers(Tally& t) {
   // Two operands with lanes at the edges of every width, and shift counts below, at and above the lane width.
   static const uint8_t kA[4][16] = {
       {0x00, 0x01, 0x7F, 0x80, 0xFF, 0xFE, 0x55, 0xAA, 0x10, 0x20, 0x40, 0x08, 0x04, 0x02, 0xC3, 0x3C},
@@ -342,7 +365,7 @@ void VectorHelpers(Tally& t) {
 // blur-nx (2026-11-11): rex/ppc/vec_lane.h, the lanes of a vector register by a run-time index (tools/vec_lane_index.py
 // writes every stvewx / stvehx with them). The guard cannot see a wrong lane here (it compares two forms that both use
 // the helper), so every index of a few vectors is checked against the array read, on the device.
-void VecLanes(Tally& t) {
+[[gnu::cold]] void VecLanes(Tally& t) {
   static const uint32_t kV[3][4] = {
       {0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu},
       {0xDEADBEEFu, 0x80000000u, 0x7FFFFFFFu, 0x00000001u},
@@ -356,11 +379,11 @@ void VecLanes(Tally& t) {
     std::memcpy(v.u32, kV[k], 16);
     for (uint32_t i = 0; i < 4; ++i) {
       const uint32_t idx = Opaque(i);
-      t.Expect("VecLaneU32", fmt::format("vector {} lane {}", k, i), rex::ppc::VecLaneU32(v.u32, idx), Opaque(v.u32[i]));
+      t.Expect("VecLaneU32", Input("vector {} lane {}", k, i), rex::ppc::VecLaneU32(v.u32, idx), Opaque(v.u32[i]));
     }
     for (uint32_t i = 0; i < 8; ++i) {
       const uint32_t idx = Opaque(i);
-      t.Expect("VecLaneU16", fmt::format("vector {} lane {}", k, i), rex::ppc::VecLaneU16(v.u16, idx), Opaque(v.u16[i]));
+      t.Expect("VecLaneU16", Input("vector {} lane {}", k, i), rex::ppc::VecLaneU16(v.u16, idx), Opaque(v.u16[i]));
     }
   }
 }
@@ -371,7 +394,7 @@ void VecLanes(Tally& t) {
 uint32_t Lcg(uint32_t& s) { return s = s * 1664525u + 1013904223u; }
 
 template <int N>
-void CvtFixedOne(Tally& t, const uint32_t (&in)[4]) {
+[[gnu::cold]] void CvtFixedOne(Tally& t, const uint32_t (&in)[4]) {
   Vec x;
   std::memcpy(x.u32, in, 16);
   x.v = Opaque(x.v);
@@ -384,7 +407,7 @@ void CvtFixedOne(Tally& t, const uint32_t (&in)[4]) {
   ExpectVec(t, "VcfuxN", N, got, want);
 }
 
-void VecBatch1(Tally& t) {
+[[gnu::cold]] void VecBatch1(Tally& t) {
   // VS-27: every scale the pass writes in Blur (2^-1, 2, 7, 8, 14, 15, 31), on edge values and pseudo-random words.
   uint32_t seed = 0x2F6B1D35u;
   static const uint32_t kEdge[] = {0u, 1u, 0xFFFFFFFFu, 0x80000000u, 0x7FFFFFFFu, 0x01000001u, 0xFEFFFFFFu, 0x00FFFFFFu,
@@ -455,7 +478,7 @@ void VecBatch1(Tally& t) {
 // blur-nx (2026-11-11, CPU batch 2): the resampler natives' table pairs (hot/blur_gather.h: the NEON form against the
 // portable one, at every word offset of a line, 12 included, where the pair reaches into the next line) and the natives'
 // block copy (hot/blur_block_copy.h: the NEON form for a multiple of 64, memcpy otherwise).
-void VecBatch2(Tally& t) {
+[[gnu::cold]] void VecBatch2(Tally& t) {
   uint32_t seed = 0x6A09E667u;
   alignas(16) static uint8_t mem[256];
   for (int i = 0; i < 256; ++i) mem[i] = uint8_t(Lcg(seed) >> 13);
@@ -518,14 +541,14 @@ void VecBatch2(Tally& t) {
       std::memset(ref, 0x5A, sizeof(ref));
       blur_copy::Copy64s(Opaque(dst + 16), Opaque(static_cast<const uint8_t*>(src + 32)), len);
       std::memcpy(ref + 16, src + 32, len);
-      t.Expect("Copy64s", std::to_string(len).c_str(), std::memcmp(dst, ref, sizeof(dst)) == 0, true);
+      t.Expect("Copy64s", Input("{}", len), std::memcmp(dst, ref, sizeof(dst)) == 0, true);
     }
   }
 }
 
 // blur-nx (2026-11-12, CPU batch 3): hot/blur_swap.h. Rev32 swaps each word's bytes; LaneRev(Rev32(x)) is the full
 // 16-byte reversal the generated code's REX_BSWAP128 makes (the mixer natives rest on that), on pseudo-random vectors.
-void VecBatch3(Tally& t) {
+[[gnu::cold]] void VecBatch3(Tally& t) {
   uint32_t seed = 0xBB67AE85u;
   for (int r = 0; r < 32; ++r) {
     Vec in, want_words, want_full, got;
@@ -574,7 +597,7 @@ void FmaSingle(Tally& t) {
     }
     const double da = Opaque(double(a)), db = Opaque(double(b)), dc = Opaque(double(c));
     const double got = rex::ppc::FmaddsSingle(da, db, dc);
-    const std::string in = fmt::format("{:08X} {:08X} {:08X}", std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b),
+    const Input in("{:08X} {:08X} {:08X}", std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b),
                                        std::bit_cast<uint32_t>(c));
     // blur-nx (2026-11-13, M-24): the known-single form (three single inputs) against the tested one, bit for bit
     // (NaN payloads too: the same instruction on the same operands).
@@ -636,7 +659,7 @@ void RoundSingle(Tally& t) {
       const uint64_t want = Opaque(std::bit_cast<uint64_t>(rex::ppc::RoundToSingleAnyModeRef(d)));
       P::setcsr(saved);  // the report formats with the thread's own mode
       t.Expect(mode ? "RoundToSingleAnyMode (flush on)" : "RoundToSingleAnyMode (flush off)",
-               fmt::format("{:016X}", std::bit_cast<uint64_t>(v)), got, want);
+               Input("{:016X}", std::bit_cast<uint64_t>(v)), got, want);
       P::setcsr(decltype(saved)(mode ? (saved | P::FlushMask) : (saved & ~decltype(saved)(P::FlushMask))));
     }
   }
@@ -700,7 +723,7 @@ void KnownSingle(Tally& t) {
         for (int k = 0; k < 5; ++k) {
           // Bit for bit, NaNs included (the same operation on the same operands); formatted only on a difference.
           if (got[k] != want[k])
-            t.Expect(kName[mode][k], fmt::format("{:08X} {:08X}", std::bit_cast<uint32_t>(fa),
+            t.Expect(kName[mode][k], Input("{:08X} {:08X}", std::bit_cast<uint32_t>(fa),
                                                  std::bit_cast<uint32_t>(fb)), got[k], want[k]);
           else
             ++t.checks;
@@ -715,7 +738,7 @@ void KnownSingle(Tally& t) {
 
 namespace banjo {
 
-void FormsSelfCheck() {
+[[gnu::cold]] void FormsSelfCheck() {
   Tally t;
   Conversions(t);
   Divisions(t);

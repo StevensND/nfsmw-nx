@@ -48,6 +48,10 @@ REXCVAR_DEFINE_INT32(nfsmw_diag_sol_sin_z_s, 0, "NFSMW",
 
 namespace renut::gpu {
 
+namespace native {
+extern bool g_occlusion_query_open;  // compat_app.cpp
+}
+
 namespace {
 
 constexpr uint32_t kConsultasPorRanura = 256;  // draws measured a frame (the sun: a few)
@@ -193,8 +197,13 @@ void MarcaOclusionLocked(VideoState &s, bool empezar, const uint32_t *cuentas, u
   struct AvisoCaminoRapido {
     bool antes = OclusionActivaLocked();
     ~AvisoCaminoRapido() {
-      if (OclusionActivaLocked() != antes)
+      if (OclusionActivaLocked() != antes) {
+        // nfsmw-nx (2026-12-29): the renderer's own mark (its real queries'): no inert draw left out, the late depth
+        // test's pipeline, no kept state of a draw outside the query (ports 395, 1253, 1600).
+        native::g_occlusion_query_open = OclusionGuardaInertesLocked();
+        SteadyOffLocked();
         InvalidateHostPacketsLocked();
+      }
     }
   } aviso;
   Ranura &r = g_ranuras[s.frame];

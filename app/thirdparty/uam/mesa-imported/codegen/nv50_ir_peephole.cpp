@@ -23,8 +23,11 @@
 #include "codegen/nv50_ir.h"
 #include <map>
 #include <unordered_map>
+#include <unordered_set>  // port 2009
 #include <algorithm>  // port 163
+#include <cmath>  // port 2009
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 #include "codegen/nv50_ir_target.h"
@@ -2557,11 +2560,23 @@ extern "C" unsigned nv50_ir_get_banjo_flags() { return nv50_ir::banjoFlags; }
 // Port 794 (renut-ultimate, 2026-12-15): a second word of switches, every bit of the first being taken. 1: dFdy as Mesa had it,
 // times STATE_FB_WPOS_Y_TRANSFORM (uam patch 17 undone; st_glsl_to_tgsi.cpp). 2 (renut-ultimate, 2026-12-18, uam patch 19 undone):
 // TEXS and TLDS keep their f32 results under dk_h2op's packs (nv50_ir_lowering_gm107.cpp). 4 (renut-ultimate, 2026-12-18,
-// renut_deko3d_uam_final_check = false): the colour-output check after allocation does not fail a compile (nv50_ir.cpp). 0 by default; another value has a DKSH cache of its own
+// renut_deko3d_uam_final_check = false): the colour-output check after allocation does not fail a compile (nv50_ir.cpp).
+// 8 to 512 (ports 1203 and 1204, fh1-nx, 2026-12-26): uam patches 20 to 26 undone, a bit each: 8 the loops that never come back
+// (opt_redundant_jumps.cpp), 16 selects test their register, 32 a constant and its negative, 64 the clamp under a saturated
+// product, 128 texture sizes, 256 the compare that is never true, 512 aligned addresses. 0 by default; another value has a DKSH cache of its own
 // (banjo_renut_deko3d.cpp LoadCache).
+// 16384 (port 1941): CompileBest runs every alternative, also one that can only repeat a run it has.
 static unsigned g_banjo_flags2 = 0;
 extern "C" void nv50_ir_set_banjo_flags2(unsigned flags) { g_banjo_flags2 = flags; }
 extern "C" unsigned nv50_ir_get_banjo_flags2() { return g_banjo_flags2; }
+// Port 1941 (host code round, 2026-12-28): which of the flags 8 (nv50_ir_from_tgsi.cpp fetchSrc), 32 (DomCSE) and 512 (TexCluster) have
+// changed the program of this run of the back end. Each place that changes anything because of its flag says so BEFORE it does; a
+// bit that is not set means: without that flag this run would have made the same program (DekoCompiler::ChooseBest). A new use of
+// one of the three flags must say so too; UAM_CHECK_REPEATS=1 (the PC tool) finds one that does not.
+static unsigned g_banjo_acted = 0;
+extern "C" void nv50_ir_banjo_acted_reset() { g_banjo_acted = 0; }
+extern "C" void nv50_ir_banjo_acts(unsigned flag) { g_banjo_acted |= flag; }
+extern "C" unsigned nv50_ir_banjo_acted() { return g_banjo_acted; }
 namespace nv50_ir {
 
 // =============================================================================
@@ -3437,7 +3452,20 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
    int size = sizeRc + sizeLd;
    int d, j;
 
-   if (!prog->getTarget()->
+   // Port 2009, uam patch 41 (splatterhouse-nx, 2026-12-26): the GM107's LDC reads two words at once from an indirect address
+   // (the bones' matrices); a direct word stays alone, an instruction reads it as its operand. The address must be a multiple
+   // of 8, so its register is a shift left by 3 or more. Off: flags2 bit 262144.
+   bool ldcPair = false;
+   if (ld->getSrc(0)->reg.file == FILE_MEMORY_CONST && size == 8 && sizeLd == 4 && rec->rel[0] && !ld->subOp &&
+       !rec->insn->subOp && prog->getTarget()->getChipset() >= NVISA_GM107_CHIPSET && !(g_banjo_flags2 & 262144u)) {
+      const Instruction *a = rec->rel[0]->getInsn();
+      while (a && a->op == OP_MOV && !a->getPredicate() && !a->saturate && !a->src(0).mod && typeSizeof(a->dType) == 4 &&
+             a->getSrc(0)->reg.file == FILE_GPR)
+         a = a->getSrc(0)->getInsn();
+      ImmediateValue imm;
+      ldcPair = a && a->op == OP_SHL && a->src(1).getImmediate(imm) && imm.reg.data.u32 >= 3 && imm.reg.data.u32 < 32;
+   }
+   if (!ldcPair && !prog->getTarget()->
        isAccessSupported(ld->getSrc(0)->reg.file, typeOfSize(size)))
       return false;
    // no unaligned loads
@@ -4926,6 +4954,7 @@ DomCSE::visitBlock(BasicBlock *bb)
                   break;
                }
          if (twin) {
+            nv50_ir_banjo_acts(32);  // port 1941
             ir->def(0).replace(twin->getDef(0), false);
             delete_Instruction(prog, ir);
             ++replaced;
@@ -4952,6 +4981,7 @@ DomCSE::visitBlock(BasicBlock *bb)
          table.emplace(h, ir);
          continue;
       }
+      nv50_ir_banjo_acts(32);  // port 1941: before the twin's write mask may be widened (texDef)
       if (TexInstruction *tr = ir->asTex()) {
          Value *defs[4] = { NULL, NULL, NULL, NULL };
          int d = 0;
@@ -5180,6 +5210,7 @@ TexCluster::visit(BasicBlock *bb)
       }
       if (pos == i->prev)
          continue;
+      nv50_ir_banjo_acts(512);  // port 1941
       bb->remove(i);
       if (pos)
          bb->insertAfter(pos, i);
@@ -5360,7 +5391,7 @@ PressureSink::visit(BasicBlock *bb)
          // Port 163 (fnxf_xiii's fix of 2026-11-17): nothing sinks past a write of a fixed register (the colour
          // outputs; banjoWritesFixedGpr).
          // renut-ultimate (2026-12-18): UAM_TEST_HOIST_FIXED (the PC tool's test only) takes this guard away too
-         static const bool testUnguarded = getenv("UAM_TEST_HOIST_FIXED") != nullptr;
+         static const bool testUnguarded = uam_test_env("UAM_TEST_HOIST_FIXED") != nullptr;
          if (banjoWritesFixedGpr(j) && !testUnguarded)
             break;
       }
@@ -5436,7 +5467,7 @@ PressureHoist::visit(BasicBlock *bb)
       // (banjoWritesFixedGpr; fnxf_xiii's PressureHoist moved it with 32768).
       // renut-ultimate (2026-12-18): UAM_TEST_HOIST_FIXED set (the PC tool's test only) takes this guard away, as in the
       // uam the user's report came from, so the colour-output check after allocation can be seen to catch it.
-      static const bool testUnguarded = getenv("UAM_TEST_HOIST_FIXED") != nullptr;
+      static const bool testUnguarded = uam_test_env("UAM_TEST_HOIST_FIXED") != nullptr;
       if (banjoWritesFixedGpr(i) && !testUnguarded)
          continue;
       // the earliest place: after the last instruction of this block that computes one of its sources (or after the
@@ -5913,7 +5944,7 @@ PostRASchedule::region(BasicBlock *bb, std::vector<Instruction *> &list)
    }
    if (int(order.size()) != n)
       return;  // (never: the edges all go forward)
-   static const bool check = getenv("UAM_SCHED_CHECK") != NULL;  // the PC tool: each two that depend on one another, in order
+   static const bool check = uam_test_env("UAM_SCHED_CHECK") != NULL;  // the PC tool: each two that depend on one another, in order
    if (check) {
       std::vector<int> place(n);
       for (int k = 0; k < n; ++k)
@@ -6016,7 +6047,7 @@ struct BanjoLiveness
       n = f->allLValues.getSize();
       for (IteratorRef it = f->cfg.iteratorCFG(); !it->end(); it->next())
          blocks.push_back(BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get())));
-      static const bool stats = getenv("UAM_LIVENESS_STATS") != nullptr;  // the PC tool only
+      static const bool stats = uam_test_env("UAM_LIVENESS_STATS") != nullptr;  // the PC tool only
       if (stats)
          fprintf(stderr, "banjo liveness: %zu blocks x %zu values = %zu cells%s\n", blocks.size(), n,
                  blocks.size() * n, blocks.size() && n > kCells / blocks.size() ? " (over the budget: skipped)" : "");
@@ -6405,7 +6436,7 @@ int
 banjoFinalOutputsClobbered(Program *prog)
 {
    extern const char *operationStr[];
-   static const bool dump = getenv("UAM_FINAL_CHECK") != nullptr;
+   static const bool dump = uam_test_env("UAM_FINAL_CHECK") != nullptr;
    int bad = 0;
    if (!prog || prog->getType() != Program::TYPE_FRAGMENT)
       return 0;
@@ -6713,7 +6744,7 @@ static unsigned constSelects(Function *fn)
          const int side = taken ? 0 : 1;
          if (i->src(side).mod)
             continue;
-         static const bool dbg = getenv("UAM_CONSTSEL_DEBUG") != NULL;  // the PC tool
+         static const bool dbg = uam_test_env("UAM_CONSTSEL_DEBUG") != NULL;  // the PC tool
          if (dbg) {
             fprintf(stderr, "CONSTSEL side %d: d %d/%d s %d c=%08x src0 file %d src1 file %d def file %d size %d bb %d\n",
                     side, int(i->dType), int(i->defExists(1)), int(i->sType), c, int(i->getSrc(0)->reg.file),
@@ -6917,9 +6948,279 @@ SelectArms::visit(Function *fn)
    return true;
 }
 
+// uam patches 21 to 26 (port 1204, from fh1-nx, KazekiKitten, 2026-12-26; its console runs tested them one at a time): the
+// same bits with fewer or cheaper instructions, after the last select pass. Each has a bit of the second flags word that
+// turns it off: 16 patch 21, 32 patch 22, 64 patch 23, 128 patch 24, 256 patch 25, 512 patch 26.
+class ExactForms : public Pass
+{
+public:
+   explicit ExactForms(unsigned off, bool early = false) : off(off), early(early) {}
+
+private:
+   const unsigned off;  // g_banjo_flags2
+   const bool early;    // only neverTrue (before SelectArms, which folds selects with a constant mask)
+
+   virtual bool visit(BasicBlock *);
+   bool selectTest(Instruction *);
+   bool sharedNegative(Instruction *);
+   void clampTop(Instruction *);
+   void query(Instruction *);
+   void neverTrue(Instruction *);
+   void alignedMask(Instruction *);
+
+   BuildUtil bld;
+};
+
+static bool
+isConstant(Instruction *i, ImmediateValue &k)
+{
+   return i && i->op == OP_MOV && !i->getPredicate() && !i->fixed && i->defCount() == 1 && typeSizeof(i->dType) == 4 &&
+          i->def(0).getFile() == FILE_GPR && i->src(0).getFile() == FILE_IMMEDIATE && i->src(0).getImmediate(k);
+}
+
+// Both sides of an equality shifted right by the same count: their unshifted words (the caller masks the low bits).
+static uint32_t
+sameShift(Value *&a, Value *&b)
+{
+   Instruction *x = a->getUniqueInsn(), *y = b->getUniqueInsn();
+   ImmediateValue m, n;
+   if (!x || !y || x->op != OP_SHR || y->op != OP_SHR || x->dType != TYPE_U32 || y->dType != TYPE_U32 ||
+       x->subOp || y->subOp || x->getPredicate() || y->getPredicate() || x->src(0).mod || y->src(0).mod ||
+       x->src(0).getFile() != FILE_GPR || y->src(0).getFile() != FILE_GPR || !x->src(1).getImmediate(m) ||
+       !y->src(1).getImmediate(n) || m.reg.data.u32 != n.reg.data.u32 || !m.reg.data.u32 || m.reg.data.u32 > 31)
+      return 0;
+   for (Instruction *shr : { x, y })
+      for (ValueRef *ref : shr->getDef(0)->uses)
+         if (!ref->getInsn() || ref->getInsn()->op != OP_SET)
+            return 0;  // the shift stays
+   a = x->getSrc(0);
+   b = y->getSrc(0);
+   return m.reg.data.u32;
+}
+
+// Patch 21. ICMP compares its third source with zero itself: an integer SET that only makes masks for selects is not needed
+// for a compare with zero, and an equality of two registers is a XOR (full rate, SET is half rate). fh1-nx wrote the same
+// for float compares (FCMP) and left it off: whether FCMP passes integer arms (the bits of a denormal) through unchanged was
+// never seen on the console. It is not here.
+bool
+ExactForms::selectTest(Instruction *set)
+{
+   if (set->getPredicate() || set->defCount() != 1 || set->srcCount() != 2 || set->subOp || set->fixed ||
+       set->flagsDef >= 0 || set->flagsSrc >= 0 || set->def(0).getFile() != FILE_GPR || set->getDef(0)->uses.empty())
+      return false;
+   // (an operand read through an address register would lose it in the XOR below)
+   if (isFloatType(set->sType) || typeSizeof(set->sType) != 4 || set->src(0).getFile() != FILE_GPR || set->src(0).mod ||
+       set->src(1).mod || set->src(1).isIndirect(0))
+      return false;
+   const CondCode cc = set->asCmp()->setCond;
+   if (cc != CC_EQ && cc != CC_NE)
+      return false;
+   for (ValueRef *ref : set->getDef(0)->uses) {
+      Instruction *u = ref->getInsn();
+      if (!u || u->op != OP_SLCT || u->getSrc(2) != set->getDef(0) || u->src(2).mod || u->getSrc(0) == u->getSrc(2) ||
+          u->getSrc(1) == u->getSrc(2) || isFloatType(u->sType) || isFloatType(u->dType) || typeSizeof(u->dType) != 4 ||
+          (u->asCmp()->setCond != CC_NE && u->asCmp()->setCond != CC_EQ))
+         return false;
+   }
+
+   ImmediateValue zero;
+   Value *test;
+   if (set->src(1).getImmediate(zero) && !zero.reg.data.u32) {
+      test = set->getSrc(0);
+   } else {
+      Value *a = set->getSrc(0), *b = set->getSrc(1);
+      const uint32_t shift = set->src(1).getFile() == FILE_GPR ? sameShift(a, b) : 0;
+      bld.setPosition(set, false);
+      test = bld.mkOp2v(OP_XOR, TYPE_U32, bld.getSSA(), a, b);
+      if (shift)
+         test = bld.mkOp2v(OP_AND, TYPE_U32, bld.getSSA(), test, bld.mkImm(~0u << shift));
+   }
+   while (!set->getDef(0)->uses.empty()) {
+      CmpInstruction *u = (*set->getDef(0)->uses.begin())->getInsn()->asCmp();
+      const bool inverse = u->setCond == CC_EQ;  // (the first side is for a mask of 0)
+      u->setSrc(2, test);
+      u->setCond = inverse ? inverseCondCode(cc) : cc;
+   }
+   return true;
+}
+
+// Patch 22. A constant whose negative an earlier instruction of the block already loads (+-FLT_MAX around a division, +-0.5,
+// +-1) is that register with the NEG modifier: the same bits.
+bool
+ExactForms::sharedNegative(Instruction *mov)
+{
+   ImmediateValue k, n;
+   if (!isConstant(mov, k) || !(k.reg.data.u32 & 0x7f800000) || (k.reg.data.u32 & 0x7fffffff) > 0x7f800000)
+      return false;  // (no zero, denormal or NaN)
+   Value *const v = mov->getDef(0);
+   if (v->uses.empty())
+      return false;
+   Instruction *other = NULL;
+   for (Instruction *i = mov->prev; i && !other; i = i->prev)
+      if (isConstant(i, n) && n.reg.data.u32 == (k.reg.data.u32 ^ 0x80000000))
+         other = i;
+   if (!other)
+      return false;
+   const Modifier neg(NV50_IR_MOD_NEG);
+   for (ValueRef *ref : v->uses) {
+      Instruction *u = ref->getInsn();
+      if (!u || u->bb != mov->bb || u->sType != TYPE_F32)
+         return false;
+      switch (u->op) {
+      case OP_ADD: case OP_SUB: case OP_MUL: case OP_MAD: case OP_FMA: case OP_MIN: case OP_MAX: case OP_SET:
+         break;
+      default:
+         return false;
+      }
+      for (int s = 0; u->srcExists(s); ++s)
+         if (u->getSrc(s) == v && (u->src(s).isIndirect(0) || u->src(s).mod.abs() ||
+                                   !prog->getTarget()->isModSupported(u, s, neg)))
+            return false;
+   }
+   while (!v->uses.empty()) {
+      ValueRef *ref = *v->uses.begin();
+      ref->mod = ref->mod ^ neg;
+      ref->set(other->getDef(0));
+   }
+   return true;
+}
+
+// Patch 23. sat(x * min(max(r, k), FLT_MAX)), x no denormal, 0 * anything = 0: any other x times FLT_MAX is past 1 on either
+// side (the smallest normal gives 4), as it is times infinity, and the max leaves no NaN. So the min does nothing there.
+void
+ExactForms::clampTop(Instruction *min)
+{
+   ImmediateValue k;
+   if (min->dType != TYPE_F32 || min->getPredicate() || min->src(0).mod || min->src(1).mod)
+      return;
+   const int s = isConstant(min->getSrc(1)->getUniqueInsn(), k) && k.reg.data.u32 == 0x7f7fffff ? 0 :
+                 isConstant(min->getSrc(0)->getUniqueInsn(), k) && k.reg.data.u32 == 0x7f7fffff ? 1 : -1;
+   Instruction *max = s < 0 ? NULL : min->getSrc(s)->getUniqueInsn();
+   if (!max || max->op != OP_MAX || max->dType != TYPE_F32 || max->getPredicate() || max->defCount() != 1)
+      return;
+   bool number = false;
+   for (int m = 0; m < 2; ++m)
+      number |= max->src(m).getFile() == FILE_GPR && isConstant(max->getSrc(m)->getUniqueInsn(), k) &&
+                (k.reg.data.u32 & 0x7fffffff) <= 0x7f800000;
+   if (!number)
+      return;
+   for (ValueRef *ref : min->getDef(0)->uses) {
+      Instruction *u = ref->getInsn();
+      if (!u || u->op != OP_MUL || u->dType != TYPE_F32 || !u->saturate || !u->dnz || u->postFactor)
+         return;
+      Instruction *x = u->getSrc(u->getSrc(0) == min->getDef(0) ? 1 : 0)->getUniqueInsn();
+      if (!x || x->dType != TYPE_F32 || prog->getType() == Program::TYPE_COMPUTE ||
+          (x->op != OP_ADD && x->op != OP_SUB && x->op != OP_MIN && x->op != OP_MAX))
+         return;  // (NVC0LegalizeSSA::handleFTZ makes these flush denormals)
+   }
+   min->def(0).replace(min->getSrc(s), false);
+}
+
+// Patch 24. A texture's size as a float and back is the size (at most 16 bits; not a buffer's, which can pass a float's 24).
+// The TXQ's level 0 stays in a register: from RZ fh1-nx's console returned wrong sizes (a black world; every check on the
+// PC had passed). tools/uam_hazards.py rejects a TXQ from RZ.
+void
+ExactForms::query(Instruction *i)
+{
+   Instruction *f = i->getSrc(0)->getUniqueInsn();
+   if (i->dType != TYPE_S32 && i->dType != TYPE_U32)
+      return;
+   if (i->sType != TYPE_F32 || i->src(0).mod || i->getPredicate() || i->saturate || i->subOp || !f || f->op != OP_CVT ||
+       f->dType != TYPE_F32 || (f->sType != TYPE_U32 && f->sType != TYPE_S32) || f->subOp || f->src(0).mod ||
+       f->saturate || f->getPredicate() || f->src(0).getFile() != FILE_GPR)
+      return;
+   Instruction *q = f->getSrc(0)->getUniqueInsn();
+   if (q && q->op == OP_TXQ && q->asTex()->tex.query == TXQ_DIMS && q->asTex()->tex.target != TEX_TARGET_BUFFER)
+      i->def(0).replace(f->getSrc(0), false);
+}
+
+// Patch 25. 0 < -|x| is false for every x, NaN too.
+void
+ExactForms::neverTrue(Instruction *set)
+{
+   ImmediateValue zero;
+   if (set->getPredicate() || set->defCount() != 1 || set->srcCount() != 2 || set->subOp || set->fixed ||
+       set->flagsDef >= 0 || set->flagsSrc >= 0 || set->def(0).getFile() != FILE_GPR || set->sType != TYPE_F32 ||
+       set->asCmp()->setCond != CC_LT || !set->src(0).getImmediate(zero) || zero.reg.data.u32 << 1 ||
+       set->src(1).mod != Modifier(NV50_IR_MOD_NEG | NV50_IR_MOD_ABS))
+      return;
+   bld.setPosition(set, false);
+   Value *const no = bld.loadImm(NULL, uint32_t(0));
+   for (Value *v = set->getDef(0); !v->uses.empty();) {
+      ValueRef *ref = *v->uses.begin();
+      Instruction *u = ref->getInsn();
+      if (u->op == OP_MOV && !ref->mod)
+         u->setSrc(0, bld.mkImm(uint32_t(0)));
+      else
+         ref->set(no);
+   }
+}
+
+// Patch 26. A mask of the low bits that are 0 already: (a << 2) + (b & ~3) needs no & ~3 (a fetch's address).
+void
+ExactForms::alignedMask(Instruction *i)
+{
+   ImmediateValue mask, shift, low;
+   if (typeSizeof(i->dType) != 4 || i->getPredicate() || i->src(0).mod || i->src(1).mod ||
+       i->src(0).getFile() != FILE_GPR || !i->src(1).getImmediate(mask) || !mask.reg.data.u32)
+      return;
+   const uint32_t cleared = ~mask.reg.data.u32;
+   Instruction *sum = i->getSrc(0)->getUniqueInsn();
+   if ((cleared & (cleared + 1)) || !sum || sum->op != OP_SHLADD || sum->getPredicate() || sum->defCount() != 1 ||
+       typeSizeof(sum->dType) != 4 ||
+       sum->src(0).mod || sum->src(2).mod || !sum->src(1).getImmediate(shift) || shift.reg.data.u32 > 31 ||
+       (cleared >> shift.reg.data.u32))
+      return;
+   Instruction *base = sum->src(2).getFile() == FILE_GPR ? sum->getSrc(2)->getUniqueInsn() : NULL;
+   if (!base || base->op != OP_AND || base->getPredicate() || base->src(0).mod || base->src(1).mod ||
+       (!base->src(1).getImmediate(low) && !base->src(0).getImmediate(low)) || (low.reg.data.u32 & cleared))
+      return;  // (the constant is the first source where the other one is a constant buffer's word)
+   i->def(0).replace(i->getSrc(0), false);
+}
+
+bool
+ExactForms::visit(BasicBlock *bb)
+{
+   if (early) {  // (run only without bit 256)
+      for (Instruction *i = bb->getEntry(); i; i = i->next)
+         if (i->op == OP_SET)
+            neverTrue(i);
+      return true;
+   }
+   for (Instruction *i = bb->getEntry(), *next; i; i = next) {
+      next = i->next;
+      if (i->op == OP_SET) {
+         if (!(off & 16u) && selectTest(i))
+            delete_Instruction(prog, i);
+      } else if (i->op == OP_MIN) {
+         if (!(off & 64u))
+            clampTop(i);
+      } else if (i->op == OP_CVT) {
+         if (!(off & 128u))
+            query(i);
+      } else if (i->op == OP_AND) {
+         if (!(off & 512u))
+            alignedMask(i);
+      }
+   }
+   if (off & 32u)
+      return true;
+   for (Instruction *i = bb->getEntry(), *next; i; i = next) {
+      next = i->next;
+      if (sharedNegative(i))
+         delete_Instruction(prog, i);
+   }
+   return true;
+}
+
+#include "codegen/nv50_ir_peephole_lights.inl"  // ports 2009 to 2011
+
 bool
 Program::optimizeSSA(int level)
 {
+   // Ports 2009 to 2011: a translated game shader's passes (nv50_ir_peephole_lights.inl), each with its bit of the second word
+   const bool pixel = getType() == Program::TYPE_FRAGMENT;
+   const bool lights = level >= 2 && (pixel || getType() == Program::TYPE_VERTEX) && getTarget()->getChipset() >= NVISA_GM107_CHIPSET;
    RUN_PASS(1, DeadCodeElim, buryAll);
    RUN_PASS(1, CopyPropagation, run);
    RUN_PASS(1, MergeSplits, run);
@@ -6927,6 +7228,8 @@ Program::optimizeSSA(int level)
    RUN_PASS(1, LocalCSE, run);
    RUN_PASS(2, AlgebraicOpt, run);
    RUN_PASS(2, ModifierFolding, run); // before load propagation -> less checks
+   if (lights && !(g_banjo_flags2 & 65536u))
+      RUN_PASS(2, RangeFold, run);  // uam patch 38
    RUN_PASS(1, ConstantFolding, foldAll);
    RUN_PASS(0, Split64BitOpPreRA, run);
    RUN_PASS(2, LateAlgebraicOpt, run);
@@ -6981,17 +7284,27 @@ Program::optimizeSSA(int level)
       remat.alu = (banjoFlags & 524288) != 0;
       for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
          remat.run(reinterpret_cast<Function *>(fi.get()));
-      static const bool dump = getenv("UAM_PRESSURE_DUMP") != nullptr;  // once (the PC tool)
+      static const bool dump = uam_test_env("UAM_PRESSURE_DUMP") != nullptr;  // once (the PC tool)
       if (dump)
          fprintf(stderr, "REMAT %u\n", remat.cloned);
+   }
+   if (level >= 2 && getTarget()->getChipset() >= NVISA_GM107_CHIPSET && !(g_banjo_flags2 & 256u)) {  // uam patch 25 (port 1204)
+      ExactForms never(g_banjo_flags2, true);
+      if (!never.run(this, false, true))
+         return false;
    }
    if (level >= 2 && !(banjoFlags & 33554432)) {  // Port 539, pgr3-nx (2026-12-03): select arms (on unless the flag is set)
       SelectArms arms;
       for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
          arms.run(reinterpret_cast<Function *>(fi.get()));
-      static const bool stats = getenv("UAM_SELARMS_STATS") != nullptr;  // the PC tool
+      static const bool stats = uam_test_env("UAM_SELARMS_STATS") != nullptr;  // the PC tool
       if (stats)
          fprintf(stderr, "SELARMS %u\n", arms.folded);
+   }
+   if (level >= 2 && getTarget()->getChipset() >= NVISA_GM107_CHIPSET && (g_banjo_flags2 & 752u) != 752u) {  // uam patches 21-24, 26 (port 1204)
+      ExactForms forms(g_banjo_flags2);
+      if (!forms.run(this, false, true))
+         return false;
    }
    if (level >= 2 && getTarget()->getChipset() >= NVISA_GM107_CHIPSET && !(banjoFlags & 2147483648u)) {  // pgr3-nx (patch 16)
       ConversionFold fold;
@@ -6999,12 +7312,51 @@ Program::optimizeSSA(int level)
       if (!fold.run(this, false, true))
          return false;
    }
+   static const bool light_stats = uam_test_env("UAM_LIGHT_STATS") != nullptr;  // the PC tool
+   if (lights && !(g_banjo_flags2 & 131072u)) {  // uam patch 39
+      unsigned folded = 0;
+      for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
+         folded += samePhis(reinterpret_cast<Function *>(fi.get()));
+      if (folded && !(banjoFlags & 262144)) {  // (Remat's copies would be one value again)
+         RUN_PASS(2, CopyPropagation, run);
+         RUN_PASS(2, GlobalCSE, run);
+         RUN_PASS(2, LocalCSE, run);
+      }
+      if (light_stats)
+         fprintf(stderr, "SAMEPHIS %u\n", folded);
+   }
+   if (lights && !(g_banjo_flags2 & 524288u)) {  // uam patch 40
+      MaskToWeight weights;
+      for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
+         weights.run(reinterpret_cast<Function *>(fi.get()));
+      if (light_stats)
+         fprintf(stderr, "MASKWEIGHT %u\n", weights.removed);
+   }
    RUN_PASS(0, DeadCodeElim, buryAll);
-   static const bool verify = getenv("UAM_VERIFY") != nullptr;  // port 163 (fnxf_xiii): the PC tool's checks
+   if (lights && (g_banjo_flags2 & 4194304u)) {  // uam patch 43, only when asked for
+      ZeroSkip skip;
+      skip.fetches = pixel && (g_banjo_flags2 & 8388608u);
+      for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
+         skip.run(reinterpret_cast<Function *>(fi.get()));
+      TestFirst first;
+      if (skip.fetches)
+         for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
+            first.run(reinterpret_cast<Function *>(fi.get()));
+      if (light_stats)
+         fprintf(stderr, "ZEROSKIP %u regions %u TESTFIRST %u fetches %u\n", skip.regions, skip.moved, first.moved, first.fetches);
+   }
+   if (lights && pixel && (g_banjo_flags2 & 2097152u)) {  // uam patch 42, only when asked for
+      KillFirst kill;
+      for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
+         kill.run(reinterpret_cast<Function *>(fi.get()));
+      if (light_stats)
+         fprintf(stderr, "KILLFIRST %u\n", kill.moved);
+   }
+   static const bool verify = uam_test_env("UAM_VERIFY") != nullptr;  // port 163 (fnxf_xiii): the PC tool's checks
    if (verify)
       for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
          banjoVerifySSA(reinterpret_cast<Function *>(fi.get()));
-   static const bool pdump = getenv("UAM_PRESSURE_DUMP") != nullptr;
+   static const bool pdump = uam_test_env("UAM_PRESSURE_DUMP") != nullptr;
    if (pdump)
       for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
          banjoPressureDump(reinterpret_cast<Function *>(fi.get()));
@@ -7026,7 +7378,7 @@ Program::optimizePostRA(int level)
       RUN_PASS(2, PostRADualIssue, run);
    // pgr3-nx (2026-12-15, uam patch 18): unless banjo flag 16777216 is set. UAM_SCHED: the PC tool's test of it, 12 numbers
    // (the latencies, the units' clocks) and the mode; 0: not at all.
-   const char *sp = getenv("UAM_SCHED");
+   const char *sp = uam_test_env("UAM_SCHED");
    if (!(banjoFlags & 16777216u) && getTarget()->getChipset() >= NVISA_GM107_CHIPSET && (!sp || strcmp(sp, "0"))) {
       if (!sp)
          sp = "";

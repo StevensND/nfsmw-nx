@@ -41,4 +41,15 @@ constexpr int PadKeyboardWrap(int index, int step, int size) {
   return size <= 0 ? 0 : (index + step % size + size) % size;
 }
 
+// Port 1033 (burnout-nx, 2026-12-26): XamShowKeyboardUI's flags are the sets of characters the game takes, or'd together. A
+// field for a name that also takes digits (0x64: gamertag, numeric, alphabet) got a number pad: no name could be typed.
+inline constexpr uint32_t kVkbdDigitSets = 0x08 | 0x10 | 0x20;  // phone, IP address, numeric
+// Full, e-mail, gamertag, alphabet, subscription; the Japanese, Korean, Chinese and Russian sets.
+inline constexpr uint32_t kVkbdLetterSets = 0x01 | 0x02 | 0x04 | 0x40 | 0x100 | 0x0001F000;
+
+// digits_only (switch_keyboard_numpad_digits_only): false, any set of digits gets the number pad, as before.
+constexpr bool KeyboardNumberPad(uint32_t flags, bool digits_only) {
+  return (flags & kVkbdDigitSets) != 0 && !(digits_only && (flags & kVkbdLetterSets));
+}
+
 }  // namespace rex::kernel::xam

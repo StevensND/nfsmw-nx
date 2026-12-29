@@ -87,6 +87,10 @@
 #endif
 
 #define REX_RAW_ADDR(x) (base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))
+// dcbt / dcbtst with the generator's dcbt_prefetch option: the host's prefetch of the same address.
+#ifndef REX_PREFETCH
+#define REX_PREFETCH(x, write) __builtin_prefetch((const void*)REX_RAW_ADDR(x), (write))
+#endif
 
 #define REX_LOAD_U8(x) (*(volatile u8*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
 #define REX_LOAD_U16(x) __builtin_bswap16(*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
@@ -99,6 +103,38 @@
 #define REX_STORE_U16(x, y) (*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap16(y))
 #define REX_STORE_U32(x, y) (*(volatile u32*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap32(y))
 #define REX_STORE_U64(x, y) (*(volatile u64*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap64(y))
+
+// Port 1151 (2026-12-26): the D-form accesses of dform_disp_split and REX_PREFETCH, as codegen/pch_h.inja has them (their
+// comments are there): without them no test with a displacement compiled. tools/tests/ppc_tests_host_test.py keeps the
+// two files the same.
+#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
+#define REX_LOAD_D_U8(r, d) REX_LOAD_U8((u32)(r) + (d))
+#define REX_LOAD_D_U16(r, d) REX_LOAD_U16((u32)(r) + (d))
+#define REX_LOAD_D_U32(r, d) REX_LOAD_U32((u32)(r) + (d))
+#define REX_LOAD_D_U64(r, d) REX_LOAD_U64((u32)(r) + (d))
+#define REX_STORE_D_U8(r, d, y) REX_STORE_U8((u32)(r) + (d), y)
+#define REX_STORE_D_U16(r, d, y) REX_STORE_U16((u32)(r) + (d), y)
+#define REX_STORE_D_U32(r, d, y) REX_STORE_U32((u32)(r) + (d), y)
+#define REX_STORE_D_U64(r, d, y) REX_STORE_U64((u32)(r) + (d), y)
+#else
+#if defined(REX_NEG_DISP_SPLIT)
+#define REX_ADDR_D(r, d) (base + (uint64_t)(u32)(r) + (int64_t)(d))
+#elif defined(REX_ADDR_SHARED_OFF)
+#define REX_ADDR_D(r, d) ((int64_t)(d) < 0 ? base + (uint64_t)(u32)((u32)(r) + (u32)(int32_t)(d)) \
+                                           : base + (uint64_t)(u32)(r) + (int64_t)(d))
+#else
+#define REX_ADDR_D(r, d) ((int64_t)(d) < 0 ? base + (uint64_t)(u32)((u32)(r) + (u32)(int32_t)(d)) \
+    : ({ auto rex_p_ = base + (uint64_t)(u32)(r); __asm__("" : "+r"(rex_p_)); rex_p_ + (int64_t)(d); }))
+#endif
+#define REX_LOAD_D_U8(r, d) (*(volatile u8*)REX_ADDR_D(r, d))
+#define REX_LOAD_D_U16(r, d) __builtin_bswap16(*(volatile u16*)REX_ADDR_D(r, d))
+#define REX_LOAD_D_U32(r, d) __builtin_bswap32(*(volatile u32*)REX_ADDR_D(r, d))
+#define REX_LOAD_D_U64(r, d) __builtin_bswap64(*(volatile u64*)REX_ADDR_D(r, d))
+#define REX_STORE_D_U8(r, d, y) (*(volatile u8*)REX_ADDR_D(r, d) = (y))
+#define REX_STORE_D_U16(r, d, y) (*(volatile u16*)REX_ADDR_D(r, d) = __builtin_bswap16(y))
+#define REX_STORE_D_U32(r, d, y) (*(volatile u32*)REX_ADDR_D(r, d) = __builtin_bswap32(y))
+#define REX_STORE_D_U64(r, d, y) (*(volatile u64*)REX_ADDR_D(r, d) = __builtin_bswap64(y))
+#endif
 
 #define REX_MEMORY_SIZE 0x100000000ull
 

@@ -39,6 +39,8 @@ void NoteRelease(uint64_t at, bool anchored);
 // before the frame's last refresh (its release plus the cap less half a refresh), so each image is shown at the
 // same refresh after its frame began (two at 30 fps), never one sooner. No-op otherwise.
 void HoldPresentForCadence(uint64_t swap);
+// Port 1696 (host code round, 2026-12-27): whether it ever holds one (street12_present_two_refreshes, off in the base): asked before the call.
+bool HoldsPresents();
 // Port 957 (street12_present_after_submit with street12_present_two_refreshes): the hold is made where the image is queued (the
 // presenting thread, after the submit; Video::Present gets the swap) and not by the caller before Video::Present.
 bool HoldPresentAtQueue();

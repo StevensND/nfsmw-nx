@@ -7,7 +7,9 @@
 #include <rex/logging.h>
 
 namespace renut::gpu::log {
-inline const rex::LogCategoryId Gpu = rex::RegisterLogCategory("renut_gpu");
+// Port 1492: a constant (rex/logging/types.h, kBuiltInLogCategories): no first-use code in each unit.
+inline constexpr rex::LogCategoryId Gpu{7};
+static_assert(std::string_view(rex::kBuiltInLogCategories[Gpu.id]) == "renut_gpu");
 }
 
 #define RGPU_TRACE(...) REXLOG_CAT_TRACE(::renut::gpu::log::Gpu, __VA_ARGS__)

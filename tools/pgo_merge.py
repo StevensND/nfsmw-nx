@@ -103,6 +103,12 @@ def main():
     with open(os.path.join(out, 'source_root.sha256'), 'w', newline='\n') as f:
         f.write(source_root_hash(root) + '\n')
     print('%d session(s) merged into %d file(s) in %s' % (len(files), count, out))
+    # Port 1268: the copies' shards this profile was trained with, for tools/localize_native.py (a hooked session's pgo/
+    # is not read there).
+    if os.path.basename(out) == 'pgo-inplace':
+        r = subprocess.run([sys.executable, os.path.join(root, 'tools', 'bulk_shard_map.py'), out])
+        if r.returncode:
+            print('pgo_merge: no bulk_shards.txt: the copies keep the size balance (tools/bulk_shard_map.py)')
 
 
 if __name__ == '__main__':

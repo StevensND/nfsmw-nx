@@ -57,6 +57,17 @@ bool HookEnabled(const char *name) {
 }
 #endif
 
+// Port 1400 (banjo_renut_select.h). 'hook' started once more: the choice is read now, so it runs Renut's function or comes back
+// here with it (never a second time round).
+void RunInactiveHook(PPCContext& ctx, uint8_t* base, PPCFunc* hook, PPCFunc* original) {
+  if (detail::g_active == 0 && detail::LatchActive()) {
+    hook(ctx, base);
+    return;
+  }
+  PreservedNonVolatiles keep(ctx);
+  ::rex::ppc::CallGuest(original, ctx, base);
+}
+
 // banjo-nx (2026-10-19, CPU proposal 22): Active is inline (banjo_renut_select.h), a byte load after the first call.
 namespace detail {
 int8_t g_active = 0;

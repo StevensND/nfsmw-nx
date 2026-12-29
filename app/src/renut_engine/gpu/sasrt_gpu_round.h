@@ -113,9 +113,9 @@ constexpr int AbTargetOf(int i) {
   const int n = kAbRt2Base + (i - kRt2First);
   return n >= kAbRtGroup ? n + 1 : n;
 }
-// plume counts its own items (Deko3DStats::sasrtRound, 64 counts; Report adds them to the items below 64); the
+// plume counts its own items (Deko3DRoundCount, those below 64; Report adds them to the items below 64); the
 // render-thread rounds' items are counted here alone.
-static_assert(kRt2First <= 64, "plume's Deko3DStats::sasrtRound has 64 counts");
+static_assert(kRt2First <= 64, "plume's Deko3DRoundCount knows the items below 64");
 static_assert(kAbBase + kRt2First <= kAbRt2Base, "the first items' targets end before the rounds' begin");
 static_assert(AbTargetOf(kCount - 1) < 211, "the rounds' targets end before blur-nx's 211");
 
@@ -124,7 +124,7 @@ struct Latched {
 };
 extern Latched g_latched;
 extern std::atomic<bool> g_latched_ready;
-void LatchNow();
+[[gnu::cold, gnu::noinline]] void LatchNow();
 
 // The item's key as latched at the first use (the toml is final by then), and not in its A/B "off" half.
 // sasrt-nx (2026-11-12, batch C/D, item D3; port 93): the flag read relaxed, as banjo's Latch: no load-acquire at
@@ -141,12 +141,14 @@ void LatchNow();
 extern uint8_t g_effective[kCount];
 void RefreshEffective();  // the answers again from the latched keys and banjo::renut_gpu::g_ab_off
 [[gnu::always_inline]] inline bool On(Item i) {
-  uint8_t v = g_effective[i];
-  if (v == 0) [[unlikely]] {
-    LatchNow();
-    v = g_effective[i];
+  for (;;) {
+    const uint8_t v = g_effective[i];
+    if (v & 2)  // port 1441: one test for an item that is on (it was two: latched, then on)
+      return true;
+    if (v & 1) [[likely]]
+      return false;
+    LatchNow();  // (writes 1 or 2 to every item: RefreshEffective)
   }
-  return v == 2;
 }
 
 // Counts for the 10 s line: a load and a store (no read-modify-write on the A57; a count lost between two threads is a

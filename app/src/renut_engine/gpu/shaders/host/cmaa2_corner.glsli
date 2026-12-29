@@ -1,0 +1,42 @@
+// Port 2065 (CMAA2): Intel's simple shapes: what a pixel with a corner of edges takes of its neighbours past them. 'w': the edges around it (cmaa2_shapes_cs).
+vec4 corner_takes(uint w)  // from the right, below, the left, above
+{
+    // rows from two above the pixel to one below; v: a byte's bit 1 is the edge at the pixel's left, bit 2 at its right; h: bit 0 below the left one, 1 the pixel, 2 the right one
+    uint v = w & 0x060F0600u, h = w >> 4 & 0x02070702u;
+    // the pixel's own edges, at its right, below, left, above
+    bool r = (v & 0x040000u) != 0u, g = (h & 0x020000u) != 0u, b = (v & 0x020000u) != 0u, a = (h & 0x0200u) != 0u;
+    vec4 from = vec4(r, g, b, a);
+    float blur = 0.10;
+    if (from.x + from.y + from.z + from.w == 2.0)
+    {
+        // a corner of two edges, one of which goes on past the pixel's side: a little more, from the side it does not reach
+        const float K = 0.9;
+#define IF(x, y) ((x) && (y) ? K : 0.0)
+        bool left_g = (h & 0x010000u) != 0u, left_a = (h & 0x0100u) != 0u, right_g = (h & 0x040000u) != 0u, right_a = (h & 0x0400u) != 0u;
+        bool top_r = (v & 0x0400u) != 0u, top_b = (v & 0x0200u) != 0u, under_r = (v & 0x04000000u) != 0u, under_b = (v & 0x02000000u) != 0u;
+        blur *= 0.75;
+        from.x += IF(g && top_r, !left_g) + IF(a && under_r, !left_a);
+        from.y += IF(b && right_g, !top_b) + IF(r && left_g, !top_r);
+        from.z += IF(a && under_b, !right_a) + IF(g && top_b, !right_g);
+        from.w += IF(r && left_a, !under_r) + IF(b && right_a, !under_b);
+    }
+    // less where there are many edges around: text and texture stay sharp
+    int around = bitCount(v & 0x06090600u) + bitCount(h & 0x02050502u);
+    blur *= clamp(1.30 - float(around) * 0.1, 0.0, 1.0);
+    from *= blur;
+    return from;
+}
+#ifdef CORNER_COLOUR
+vec3 corner_colour(vec4 from, vec2 p)  // t_colour: linear, clamped
+{
+    vec3 colour;
+    if (from.x * from.z == 0.0 && from.y * from.w == 0.0)
+        // one side across and one along: two reads, each between the pixel and that neighbour
+        colour = 0.5 * (textureLod(t_colour, p + vec2(2.0 * (from.x - from.z) * pic.z, 0.0), 0.0).rgb + textureLod(t_colour, p + vec2(0.0, 2.0 * (from.y - from.w) * pic.w), 0.0).rgb);
+    else
+        colour = textureLod(t_colour, p, 0.0).rgb * (1.0 - from.x - from.y - from.z - from.w) + textureLodOffset(t_colour, p, 0.0, ivec2(1, 0)).rgb * from.x +
+                 textureLodOffset(t_colour, p, 0.0, ivec2(0, 1)).rgb * from.y + textureLodOffset(t_colour, p, 0.0, ivec2(-1, 0)).rgb * from.z +
+                 textureLodOffset(t_colour, p, 0.0, ivec2(0, -1)).rgb * from.w;
+    return colour;
+}
+#endif

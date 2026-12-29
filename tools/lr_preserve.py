@@ -46,7 +46,7 @@ NORETURN = {'82BB59B0', '822B27A0', '822B8648', '82BAEAB8', '82BB1130', '82BB4AE
 
 
 def instructions(lines):
-    return [(m.group(1), m.group(2).strip()) for m in (lds.COMMENT.match(l) for l in lds.resolve_stubs(lines)) if m]
+    return [(m.group(1), m.group(2).strip()) for m in (lds.COMMENT.match(l) for l in lds.resolve_stubs(lines) if l.startswith('\t// ')) if m]
 
 
 def flow(nodes, ins, chunks, pres, assume):
@@ -75,6 +75,11 @@ def flow(nodes, ins, chunks, pres, assume):
         node = nodes[i]
         stmts = [t for _, t in chunks[i][1]]
         for k, t in enumerate(stmts):
+            if 'LR_' not in t and 'ctx.lr' not in t and 'ctx.r1.u32, -8)' not in t:  # port 1045: none of the forms down to old_lr
+                m = ASSIGN.match(t) if regs else None
+                if m:
+                    regs.discard(m.group(1))
+                continue
             m = re.match(r'^REX_LR_READ\(((?:ctx\.)?r\d+)\);', t)
             if m:
                 (regs.add if lr == E else regs.discard)(m.group(1))

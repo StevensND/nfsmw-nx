@@ -53,6 +53,7 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #include "renut_engine/gpu/render/textures.h"  // banjo-nx (2026-10-28): TextureFrameLocked (the packet census's frames)
 #include "renut_engine/gpu/render/surfaces.h"  // blur-nx (2026-11-10, port 76; its key 215): StackHeaderSet
 
+#include <rex/chrono/raw_ticks.h>  // port 1699
 #include <rex/cvar.h>
 
 // banjo-nx (2026-10-26): recording from the setters' marks (d3d_native.h).
@@ -409,6 +410,7 @@ struct OpCall {
   u32 up_vertices = kNoUp, up_indices = kNoUp;  // arena offsets
   u32 vs_word = 0, ps_word = 0;                 // the device's shader words when recorded (prefetch only)
   u32 decl_word = 0;  // banjo-nx (2026-10-28): the device's vertex declaration word when recorded (prefetch only)
+  u32 own_declaration = 0;  // port 1183: DrawCall::own_declaration (in the padding before state_key)
   // banjo-nx (2026-10-28, host packets, banjo_renut_host_packets): the op's packet words as a key (the device words a
   // packet's answers read: kPacketWords), 0 when not made. NewOp keeps it per device as the XOR of each chunk's mixed
   // hash, so an op hashes only the chunks it copies that hold such words (PacketChunkPart).
@@ -490,6 +492,7 @@ inline DrawCall CallOf(const OpCall &c, const u8 *arena) {
   d.base_vertex = c.base_vertex;
   d.start_index = c.start_index;
   d.tessellation = c.tessellation;
+  d.own_declaration = c.own_declaration;  // port 1183
   d.up_vertices = c.up_vertices != kNoUp ? arena + c.up_vertices : nullptr;
   d.up_stride = c.up_stride;
   d.up_vertex_count = c.up_vertex_count;
@@ -506,6 +509,7 @@ inline void SetOpCall(OpCall &o, const DrawCall &c, const u8 *device) {
   o.base_vertex = c.base_vertex;
   o.start_index = c.start_index;
   o.tessellation = c.tessellation;
+  o.own_declaration = c.own_declaration;  // port 1183
   o.up_stride = c.up_stride;
   o.up_vertex_count = c.up_vertex_count;
   o.up_indices_32 = c.up_indices_32;
@@ -890,8 +894,7 @@ inline std::atomic<u32> &CbGeneration(u32 command_buffer) {
 }
 // blur-nx (2026-11-17, blur_renut_flush_fast_local): g_pending_vertices' entries per device, hashed (a collision only
 // costs a lock), changed with the list under g_record_mutex; FlushRecordedVertices reads its own device's without it.
-std::atomic<u32> g_pending_by_device[64];
-inline std::atomic<u32> &PendingOf(u32 device_va) { return g_pending_by_device[(device_va * 2654435761u) >> 26]; }
+inline std::atomic<u32> &PendingOf(u32 device_va) { return g_vertices_waiting[VerticesWaitingSlot(device_va)].recorded; }
 inline void BumpRecordGeneration(u32 command_buffer) {
   g_record_generation.fetch_add(1, std::memory_order_acq_rel);
   CbGeneration(command_buffer).fetch_add(1, std::memory_order_acq_rel);
@@ -2476,8 +2479,8 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   }
   HostCommandBuffer &buffer = *found;
   DeviceRecording &set = *found_set;
-  const uint64_t vs_dirty = u64(device->m_Pending[0]);
-  const uint64_t ps_dirty = u64(device->m_Pending[1]);
+  const uint64_t vs_dirty = d3d::PendingVertexGroups(device);
+  const uint64_t ps_dirty = d3d::PendingPixelGroups(device);
   // banjo-nx (2026-10-26, banjo_renut_tags): the other tags as chunks, before they are cleared (native::TagChunks).
   const uint64_t tags[3] = {u64(device->m_Pending[2]), u64(device->m_Pending[3]), u64(device->m_Pending[4])};
   const uint64_t tag_chunks = native::TagChunks(tags[0], tags[1], tags[2]);
@@ -3698,7 +3701,7 @@ struct Scope {
       }
       // The draw reads its inherited constants from the running device.
       const ReplayConstants constants{running, op.vs_set, op.ps_set, &vs_dirty, &ps_dirty, replay, groups};
-      ++replayed_draws;  // banjo-nx (2026-10-23): counted once for the buffer (CountDrawSource), not at every draw
+      ++replayed_draws;  // banjo-nx (2026-10-23): counted once for the buffer (CountReplayedDraws), not at every draw
       if (hints) {
         const uint64_t seq = NextChainSeq();
         g_chain_hint.seq = seq;
@@ -3810,7 +3813,7 @@ struct Scope {
   }
   SetReplayPredicationLocked(previous_predication);
   if (replayed_draws)
-    banjo::renut_gpu::CountDrawSource(1, replayed_draws);
+    banjo::renut_gpu::CountReplayedDraws(replayed_draws);
 }
 
 // The buffer and those it runs, nested up to kMaxRunDepth, with their pending
@@ -3874,8 +3877,8 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   slot->inherit_built = false;
   slot->inherit_chunk_ready = false;  // blur-nx (2026-11-18, #3)
   if (const auto *device = GuestPtr<const d3d::Device>(device_va)) {
-    set.vs = u64(device->m_Pending[0]);
-    set.ps = u64(device->m_Pending[1]);
+    set.vs = d3d::PendingVertexGroups(device);
+    set.ps = d3d::PendingPixelGroups(device);
     std::memcpy(set.begin_image, device, sizeof(set.begin_image));
   }
 }
@@ -3897,26 +3900,26 @@ void ReleaseSpareBuffersNow() {
 }
 
 // banjo-nx (2026-10-28, the heap): see command_buffers.h.
-void ReleaseSpareBuffersWhenHeapShort() {
+uint64_t ReleaseSpareBuffersWhenHeapShort(uint64_t now_ticks) {
 #if defined(__SWITCH__)
-  static int64_t next_ms = 0;
-  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch())
-                          .count();
-  if (now < next_ms)
-    return;
-  next_ms = now + 5000;
+  static constinit uint64_t due = 0;
+  if (now_ticks < due)
+    return due;
+  due = now_ticks + rex::chrono::RawTicksOfMs(5000);
   const char *top = static_cast<const char *>(sbrk(0));
   const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
   if (room >= (uint64_t(256) << 20))
-    return;
+    return due;
   std::vector<std::unique_ptr<HostCommandBuffer>> spare;
   {
     std::lock_guard lock(g_free_mutex);
     spare.swap(g_free_buffers);
     g_free_bytes = 0;
   }
-  // (freed here, outside the lock)
+  return due;  // (freed here, outside the lock)
+#else
+  (void)now_ticks;
+  return UINT64_MAX;
 #endif
 }
 
@@ -4192,9 +4195,9 @@ void RecordRun(u32 device_va, u32 command_buffer_va) {
     op->command_buffer = command_buffer_va;
 }
 
-// ssasr-nx (2026-11-26, batch 4 #15): this device's count of waiting recorded vertices, for the hooks' inline check
-// (command_buffers.h RecordedVerticesNoneFor).
-std::atomic<u32> *const g_recorded_pending_by_device = g_pending_by_device;
+// ssasr-nx (2026-11-26, batch 4 #15): each device's counts of waiting vertices, for the hooks' inline check
+// (command_buffers.h VerticesWaitingNone).
+WaitingVertices g_vertices_waiting[64];
 
 void FlushRecordedVertices(u32 device_va) {
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_callbacks_fast): every hook calls this first; nothing pending (always so without
@@ -4567,6 +4570,18 @@ struct HeldTileRun {
 };
 std::mutex g_tiles_once_mutex;
 HeldTileRun g_held;  // run null: none
+// Port 1582: g_held taken, or set, under its mutex, with the flag every push looks at (render_thread.h PushLook): the hook is called only
+// while a run is held.
+HeldTileRun TakeHeldRunLocked() {
+  render_thread::g_push_look.run_held.store(false, std::memory_order_relaxed);
+  HeldTileRun held = std::move(g_held);
+  g_held = {};
+  return held;
+}
+void HoldRunLocked(HeldTileRun run) {
+  g_held = std::move(run);
+  render_thread::g_push_look.run_held.store(true, std::memory_order_relaxed);
+}
 std::atomic<uint64_t> g_tiles_once_merged{0}, g_tiles_once_single{0};
 std::atomic<uint32_t> g_tiles_once_why[6];  // per-tile runs by reason, below
 constexpr const char *kTilesOnceWhy[6] = {"another buffer", "a clear or resolve in it", "the running device differs",
@@ -4655,8 +4670,7 @@ void FlushHeldTileRun() {
     std::lock_guard lock(g_tiles_once_mutex);
     if (!g_held.run)
       return;
-    held = std::move(g_held);
-    g_held = {};
+    held = TakeHeldRunLocked();
   }
   g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
   g_tiles_once_why[5].fetch_add(1, std::memory_order_relaxed);
@@ -4686,7 +4700,7 @@ bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std
   static const bool on = [] {
     const bool v = REXCVAR_GET(vivapinata_tiles_once);
     if (v)
-      render_thread::SetBeforePushHook(&FlushHeldTileRun);
+      render_thread::SetBeforePushHook(&FlushHeldTileRun, &render_thread::g_push_look.run_held);  // (port 1582)
     return v;
   }();
   if (!on)
@@ -4759,8 +4773,7 @@ bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std
       for (u32 i = 0; i < tiles; ++i)
         all = all && (g_held.predication & (3u << (2 * i)));
       if (all) {
-        HeldTileRun held = std::move(g_held);
-        g_held = {};
+        HeldTileRun held = TakeHeldRunLocked();
         lock.unlock();
         QueueReplay(held.run, held.command_buffer, held.predication);
       }
@@ -4774,8 +4787,7 @@ bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std
     }
     g_tiles_once_why[why].fetch_add(1, std::memory_order_relaxed);
     // The held one goes as it was; this one is held in its place (it may have a twin of its own).
-    HeldTileRun held = std::move(g_held);
-    g_held = {};
+    HeldTileRun held = TakeHeldRunLocked();
     lock.unlock();
     g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
     QueueReplay(held.run, held.command_buffer, held.predication);
@@ -4786,10 +4798,7 @@ bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std
     g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  g_held.run = run;
-  g_held.command_buffer = command_buffer_va;
-  g_held.predication = predication;
-  g_held.device_va = device_va;
+  HoldRunLocked({run, command_buffer_va, predication, device_va});
   return true;
 }
 }  // namespace

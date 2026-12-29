@@ -16,6 +16,8 @@
  *  - A single device, without recording devices or command buffers.
  */
 #pragma once
+
+#include <atomic>
 // nfsmw-nx (2026-12-09): NFSMW's device for the base's renderer,
 // which gpu/d3d/d3d.h includes with NFSMW_MOTOR_BASE. Added for the base's renderer: m_ClipPlanes
 // in Device, kDeviceAllocSize, kDeviceOffsetAaMask, and kDeviceOffsetVertexShader as the snapshot's slot (the live word
@@ -379,8 +381,12 @@ constexpr u32 kDeviceOffsetVtxCntl = 0x2DF8 + 2 * 4;  // m_MiscPacket + 8 = 0x2E
 constexpr u32 kDeviceOffsetScissorRect = 12832;
 constexpr u32 kDeviceOffsetClipPlanes = 12848;        // [6][4] floats
 constexpr u32 kDeviceOffsetPixelShader = 12944;
-// The live VS, 7.5 KB past the snapshot. The snapshot carries it in its slot (kDeviceOffsetVertexShader, below).
+// The live VS, 7.5 KB past the snapshot.
 constexpr u32 kDeviceOffsetVertexShaderLive = 20456;
+// Its copy, after the PS, where the engine expects it (Banjo and Katamari have it there). The game does not use that word
+// (looked up in the recompiled code: no D3D function reads or writes +12948); MirrorVertexShader sets it at the start of each
+// draw, and the engine reads only this one.
+constexpr u32 kDeviceOffsetVertexShader = kDeviceOffsetPixelShader + 4;
 // Tiling predicate of the draws that follow: 0 = no predicate (Banjo: ~0). Bits 2i and 2i+1 = tile i.
 constexpr u32 kDeviceOffsetPredication = 12960;
 constexpr u32 kDeviceOffsetTilingSurfaces = 12972;    // targets and depth when the tiling begins
@@ -393,6 +399,10 @@ constexpr u32 kDeviceOffsetFrontBuffer = 13976;
 constexpr u32 kDeviceOffsetSwapFence = 14024;         // the current Swap's fence (14028 the previous one)
 constexpr u32 kDeviceOffsetGammaRamp = 14060;         // 1.536 bytes
 constexpr u32 kDeviceOffsetVblankCount = 15600;
+// The engine asks for them for its own vblank interrupt (guest/vblank.cpp), which only starts in a port that hooks
+// SetVerticalBlankCallback: NFSMW does not, its D3D keeps the count itself.
+constexpr u32 kDeviceOffsetVBlankCallback = kDeviceOffsetVblankCount - 4, kDeviceOffsetVBlankCount = kDeviceOffsetVblankCount;
+constexpr u32 kDeviceOffsetCommandBuffer = 0;         // 0: this XDK records no command buffers (RecordsNow, queued.cpp)
 constexpr u32 kDeviceOffsetSwapCount = 20476;         // +1 a Swap (825A5588)
 
 // Inside m_TessellatorPacket (registers 0x2280..): PA_SU_POINT_SIZE (+0), PA_SU_POINT_MINMAX (+4) and VGT_HOS_CNTL and
@@ -401,30 +411,47 @@ constexpr u32 kDeviceOffsetTessellationControl = 11684 + 0x14;
 constexpr u32 kDeviceOffsetMaxTessellationLevel = 11684 + 0x18;
 constexpr u32 kDeviceOffsetMinTessellationLevel = 11684 + 0x1C;
 
-// The device snapshot each draw carries (backend/queued.cpp): the first kDeviceSnapshotSize bytes, up to the predicate
-// (12960) included. In Banjo the VS fitted too; here it is at 20456, 7.5 KB further, and copying up to it would cost
-// 20 KB a draw: the snapshot carries it in a gap the engine does not read (kSnapshotOffsetVertexShader, in the padding
-// of +0x38..+0x5F) and draw.cpp reads it from there.
+// The snapshot of the device each draw takes (backend/queued.cpp): the first kDeviceSnapshotSize bytes, up to and with the
+// predicate (12960).
 constexpr u32 kDeviceSnapshotSize = 12968;  // 0x32A8
-constexpr u32 kSnapshotOffsetVertexShader = 0x38;
-// The base's engine reads the snapshot's VS (or that of the render thread's copy of the device) with this offset.
-constexpr u32 kDeviceOffsetVertexShader = kSnapshotOffsetVertexShader;
 // PA_SC_AA_MASK (register 0x2312): m_MiscPacket + 0x48. In Banjo/Katamari, dev+0x2A00.
 constexpr u32 kDeviceOffsetAaMask = 0x2DF8 + 0x48;
 static_assert(kDeviceOffsetPixelShader + 4 <= kDeviceSnapshotSize);
 static_assert(kDeviceOffsetPredication + 4 <= kDeviceSnapshotSize);
 static_assert(kDeviceOffsetTextures + 26 * 4 <= kDeviceSnapshotSize);
-static_assert(kSnapshotOffsetVertexShader + 4 <= offsetof(Device, m_SetRenderStateCall));
-// NFSMW (partial snapshot: backend/queued.cpp): in the same gap, after the VS, the mark of a snapshot that only carries
-// the constants its shaders read, and how many groups of four registers it carries of each (VS and PS).
-constexpr u32 kSnapshotOffsetFotoParcial = 0x3C;
-constexpr u32 kFotoParcialMarca = 0x31544650u;  // "FPT1"
-static_assert(kSnapshotOffsetFotoParcial == kSnapshotOffsetVertexShader + 4 &&
-              kSnapshotOffsetFotoParcial + 6 <= offsetof(Device, m_SetRenderStateCall));
-// The snapshot that carries the VS in its slot.
-inline void SnapshotVertexShader(u8 *snapshot, const u8 *device) {
-  std::memcpy(snapshot + kSnapshotOffsetVertexShader, device + kDeviceOffsetVertexShaderLive, 4);
+static_assert(kDeviceOffsetVertexShader + 4 <= kDeviceSnapshotSize);
+inline void MirrorVertexShader(u8 *device) {
+  std::memcpy(device + kDeviceOffsetVertexShader, device + kDeviceOffsetVertexShaderLive, 4);
 }
+
+// The private words between the integer constants and the packets (0x2820-0x2CC0): the fences and the block byte are in
+// 0x2880's chunk, which is read; from 0x2900 to the chunk before the declaration's (+11408), nothing the engine reads.
+constexpr u32 kDeviceUnreadBegin = 10496, kDeviceUnreadEnd = 11392;
+// The states' private copies, with the declaration among them (d3d_native.h, kStateTagChunks; NFSMW's TagChunks is apart).
+constexpr u32 kDeviceOffsetPrivateStates = kDeviceUnreadEnd, kDeviceOffsetPrivateStatesEnd = 0x2CC0;
+// The masks of the constants put inline are the usual ones, 0 and 1 (early_xdk_rule.h).
+inline constexpr bool kInlineConstantTags = false;
+static_assert(kDeviceUnreadBegin % 64 == 0 && kDeviceUnreadEnd == (kDeviceOffsetVertexDeclaration & ~63u));
+
+// The dirty masks our FlushState (nfsmw_motor/dibujos.cpp) has already cleaned in the device, as the original does, before the
+// engine captures the draw. The engine reads them added to the device's (PendingMask) and spends them with
+// native::ClearDeviceMasks, which does not touch the device's: they belong to the game's D3D. One device and its thread; if
+// another thread crossed a FlushState (while loading), what is lost lasts one frame at most (the chain starts each one with
+// the whole device).
+struct alignas(64) FlushedMasks {
+  std::atomic<u64> word[5]{};
+};
+inline constinit FlushedMasks g_flushed_masks{};
+[[gnu::always_inline]] inline void NoteFlushedMask(u32 i, u64 bits) {
+  if (bits)
+    g_flushed_masks.word[i].store(g_flushed_masks.word[i].load(std::memory_order_relaxed) | bits, std::memory_order_relaxed);
+}
+[[gnu::always_inline]] inline u64 PendingMask(const Device *device, u32 i) {
+  return u64(device->m_Pending[i]) | g_flushed_masks.word[i].load(std::memory_order_relaxed);
+}
+// The groups of constants marked (bit 63 - group).
+[[gnu::always_inline]] inline u64 PendingVertexGroups(const Device *device) { return PendingMask(device, 0); }
+[[gnu::always_inline]] inline u64 PendingPixelGroups(const Device *device) { return PendingMask(device, 1); }
 
 constexpr u32 kMaxStreams = 16;
 constexpr u32 kMaxRenderTargets = 4;

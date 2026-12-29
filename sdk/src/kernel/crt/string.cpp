@@ -17,22 +17,39 @@
 
 #include <rex/hook.h>
 #include <rex/string.h>
+#include <rex/system/xmemory.h>  // port 1737: MarkExportWrite
 
 namespace rex::kernel::crt {
+
+// Port 1737: the hooks that write mark the store cards of what they wrote, as the game's own routines' stores would have
+// (crt/memory.cpp's do since 2026-10-19).
+using rex::memory::MarkExportWrite;
+
+// Port 1745 (2026-12-27): every hook here gives the game what its own library's function gives (Visual C++ 2005 and later, the CRT the XDK
+// links into a title): the order of two texts, the letter looked for, the bytes written and no others, the error codes. A title's size_t
+// has 32 bits, whatever is in the upper half of its register: uint32_t here. Letters of wide texts are big-endian: equal ones may be
+// compared as they lie, an order or a letter from a register needs them turned. tools/tests/crt_strings_test.py has the rules as a plain
+// model and runs hooks, model and the PC's library side by side.
+constexpr int kEinval = 22, kErange = 34, kTruncated = 80;  // (errno.h's EINVAL, ERANGE, STRUNCATE)
+constexpr uint32_t kTruncate = 0xFFFFFFFFu;                 // (_TRUNCATE: "as much as fits")
+constexpr int kNlsCompareError = 0x7FFFFFFF;                // (_NLSCMPERROR)
+static inline uint16_t Letter(int16_t stored) { return __builtin_bswap16(static_cast<uint16_t>(stored)); }
 
 // ---------------------------------------------------------------------------
 // C string operations
 // ---------------------------------------------------------------------------
 
-static int native_strncmp(const char* s1, const char* s2, size_t n) {
+static int native_strncmp(const char* s1, const char* s2, uint32_t n) {
   return std::strncmp(s1, s2, n);
 }
 
-static char* native_strncpy(char* dst, const char* src, size_t n) {
+static char* native_strncpy(char* dst, const char* src, uint32_t n) {
 #if REX_PLATFORM_WIN32
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
-  return std::strncpy(dst, src, n);
+  std::strncpy(dst, src, n);  // (writes all n: zeroes behind a shorter text)
+  MarkExportWrite(dst, n);
+  return dst;
 }
 
 static char* native_strchr(const char* s, int c) {
@@ -48,13 +65,19 @@ static char* native_strrchr(const char* s, int c) {
 }
 
 static char* native_strtok(char* s, const char* delim) {
-  // Non-reentrant per guest libc contract; concurrent guest threads will trample.
-  static char* context = nullptr;
-#if REX_PLATFORM_WIN32
-  return strtok_s(s, delim, &context);
-#else
-  return strtok_r(s, delim, &context);
-#endif
+  // Port 1745: a place for each thread, as the library has it (it was one for all: two threads took each other's texts apart).
+  static constinit thread_local char* context = nullptr;
+  char* at = s ? s : context;
+  if (!at)
+    return nullptr;
+  char* const token = at + std::strspn(at, delim);
+  at = token + std::strcspn(token, delim);
+  if (*at) {
+    *at = '\0';
+    MarkExportWrite(at++, 1);
+  }
+  context = at;
+  return at == token ? nullptr : token;
 }
 
 static int native_stricmp(const char* s1, const char* s2) {
@@ -65,20 +88,23 @@ static int native_stricmp(const char* s1, const char* s2) {
 #endif
 }
 
-static int native_strcpy_s(char* dst, size_t dstsz, const char* src) {
-#if REX_PLATFORM_WIN32
-  return strcpy_s(dst, dstsz, src);
-#else
-  if (!dst || !src || dstsz == 0)
-    return 22;  // EINVAL
-  const size_t src_len = std::strlen(src);
-  if (src_len + 1 > dstsz) {
+// Port 1745: no text to copy leaves an empty one, and a text too long is copied as far as there is room before it is taken back (its first
+// letter only), both as the library does it. The same code on the PC, whose own strcpy_s ends the program at an error.
+static int native_strcpy_s(char* dst, uint32_t dstsz, const char* src) {
+  if (!dst || dstsz == 0)
+    return kEinval;
+  if (!src) {
     dst[0] = '\0';
-    return 34;  // ERANGE
+    MarkExportWrite(dst, 1);
+    return kEinval;
   }
-  std::memcpy(dst, src, src_len + 1);
-  return 0;
-#endif
+  const char* const end = static_cast<const char*>(std::memchr(src, 0, dstsz));
+  const size_t bytes = end ? size_t(end - src) + 1 : dstsz;
+  std::memcpy(dst, src, bytes);
+  if (!end)
+    dst[0] = '\0';
+  MarkExportWrite(dst, bytes);
+  return end ? 0 : kErange;
 }
 
 // ---------------------------------------------------------------------------
@@ -94,17 +120,22 @@ static char* native_lstrcpyA(char* dst, const char* src) {
 #if REX_PLATFORM_WIN32
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
-  return std::strcpy(dst, src);
+  const size_t bytes = std::strlen(src) + 1;
+  std::strcpy(dst, src);
+  MarkExportWrite(dst, bytes);
+  return dst;
 }
 
 static char* native_lstrcpynA(char* dst, const char* src, int maxlen) {
   if (maxlen <= 0)
     return dst;
-#if REX_PLATFORM_WIN32
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-  std::strncpy(dst, src, static_cast<size_t>(maxlen) - 1);
-  dst[maxlen - 1] = '\0';
+  // Port 1745: the text and its 0, nothing behind them (it filled the rest up to maxlen with zeroes, as strncpy does).
+  const size_t room = static_cast<size_t>(maxlen) - 1;
+  const char* const end = static_cast<const char*>(std::memchr(src, 0, room));
+  const size_t bytes = end ? size_t(end - src) : room;
+  std::memmove(dst, src, bytes);
+  dst[bytes] = '\0';
+  MarkExportWrite(dst, bytes + 1);
   return dst;
 }
 
@@ -113,7 +144,11 @@ static char* native_lstrcatA(char* dst, const char* src) {
 #if REX_PLATFORM_WIN32
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
-  return std::strcat(dst, src);
+  char* const end = dst + std::strlen(dst);
+  const size_t bytes = std::strlen(src) + 1;
+  std::strcat(dst, src);
+  MarkExportWrite(end, bytes);
+  return dst;
 }
 
 static int native_lstrcmpiA(const char* s1, const char* s2) {
@@ -135,18 +170,22 @@ static uint32_t native_wcslen(const int16_t* str) {
   return last - str - 1;
 }
 
-static uint32_t native_wcscmp(const int16_t* lhs, const int16_t* rhs) {
+// Port 1745: -1, 0 or 1 by the first two letters that differ, as unsigned numbers (they were compared unturned and signed: "a" and U+0100 the
+// wrong way round, and every letter whose low byte is 80 or more).
+static int native_wcscmp(const int16_t* lhs, const int16_t* rhs) {
   while (*lhs && (*lhs == *rhs)) {
     lhs++;
     rhs++;
   }
-  return (int)(*lhs) - (int)(*rhs);
+  return int(Letter(*lhs) > Letter(*rhs)) - int(Letter(*lhs) < Letter(*rhs));
 }
 
-static uint32_t native_wcsncmp(const int16_t* lhs, const int16_t* rhs, int count) {
+// Port 1738: the count is a size_t of the game's (it was an int: 0xFFFFFFFF, "all of it", compared nothing and said equal).
+// Port 1745: the difference of the first two letters that differ (the library's wcsncmp gives that itself, not its sign).
+static int native_wcsncmp(const int16_t* lhs, const int16_t* rhs, uint32_t count) {
   for (; count > 0; count--, lhs++, rhs++) {
     if (*lhs != *rhs)
-      return (int)(*lhs) - (int)(*rhs);
+      return int(Letter(*lhs)) - int(Letter(*rhs));
 
     if (*lhs == L'\0')
       return 0;
@@ -155,20 +194,25 @@ static uint32_t native_wcsncmp(const int16_t* lhs, const int16_t* rhs, int count
   return 0;
 }
 
-static uint32_t native_wcscoll(const int16_t* lhs, const int16_t* rhs) {
+// (in the C locale, which a title starts in: wcscmp's order)
+static int native_wcscoll(const int16_t* lhs, const int16_t* rhs) {
   if (lhs && rhs)
     return native_wcscmp(lhs, rhs);
-  return 22;  // EINVAL
+  return kNlsCompareError;  // (port 1745; it was 22, errno's value and not the function's)
 }
 
-static int16_t* native_wcschr(const int16_t* str, int16_t ch) {
+// Port 1745: the letter comes in a register, the text lies big-endian: turned once (neither function found a letter but 0 and those of two
+// equal bytes). A 0 finds the end of the text in both.
+static int16_t* native_wcschr(const int16_t* str, int16_t letter) {
+  const int16_t ch = static_cast<int16_t>(Letter(letter));
   while (*str && *str != ch)
     str++;
 
   return (*str == ch) ? (int16_t*)str : 0;
 }
 
-static int16_t* native_wcsrchr(const int16_t* str, int16_t ch) {
+static int16_t* native_wcsrchr(const int16_t* str, int16_t letter) {
+  const int16_t ch = static_cast<int16_t>(Letter(letter));
   const int16_t* res = 0;
 
   for (; *str; str++)
@@ -178,42 +222,51 @@ static int16_t* native_wcsrchr(const int16_t* str, int16_t ch) {
   return (int16_t*)(ch ? res : str);
 }
 
-static int16_t* native_wcscpy(const int16_t* src, int16_t* dst) {
+// Port 1738: destination first, as the game's wcscpy has it (it was source first: the game's source was overwritten).
+static int16_t* native_wcscpy(int16_t* dst, const int16_t* src) {
   int16_t* d = dst;
 
   while ((*d++ = *src++))
     ;
+  MarkExportWrite(dst, size_t(d - dst) * 2);
 
   return dst;
 }
 
-static int16_t* native_wcsncpy(int16_t* dest, const int16_t* src, int count) {
+// Port 1738: exactly `count` letters, zeroes behind a shorter text (a source of `count` letters or more, or a count of 0, left
+// the first loop with a count of -1, and the second wrote zeroes over four thousand million letters).
+static int16_t* native_wcsncpy(int16_t* dest, const int16_t* src, uint32_t count) {
   int16_t* d = dest;
-  while (count-- && (*d++ = *src++))
-    ;
-  while (count--)
+  for (; count && *src; --count)
+    *d++ = *src++;
+  for (; count; --count)
     *d++ = 0;
+  MarkExportWrite(dest, size_t(d - dest) * 2);
   return dest;
 }
 
-static uint32_t native_wcsncpy_s(int16_t* dst, size_t dstsz, const int16_t* src, size_t count) {
-  if (!dst || !src || dstsz == 0)
-    return 22;  // EINVAL
-
-  size_t i = 0;
-
-  for (; i < count && i + 1 < dstsz && src[i]; i++)
-    dst[i] = src[i];
-
-  if (i < dstsz)
-    dst[i] = 0;
-  else
-    dst[dstsz - 1] = 0;
-
-  if (i < count && src[i] != 0)
-    return 34;  // ERANGE
-
-  return 0;
+// Port 1745: at most `count` letters and a 0. What does not fit leaves an empty text and ERANGE, with _TRUNCATE the part that fits and
+// STRUNCATE (it was the part that fits and ERANGE for both). Nothing at all may be asked for with nothing; a count of 0 needs no source.
+static int native_wcsncpy_s(int16_t* dst, uint32_t dstsz, const int16_t* src, uint32_t count) {
+  if (!dst && dstsz == 0 && count == 0)
+    return 0;
+  if (!dst || dstsz == 0)
+    return kEinval;
+  if (!src) {
+    dst[0] = 0;
+    MarkExportWrite(dst, 2);
+    return count == 0 ? 0 : kEinval;
+  }
+  for (uint32_t i = 0; i < dstsz; ++i) {
+    dst[i] = i == count ? int16_t(0) : src[i];
+    if (!dst[i]) {
+      MarkExportWrite(dst, (size_t(i) + 1) * 2);
+      return 0;
+    }
+  }
+  dst[count == kTruncate ? dstsz - 1 : 0] = 0;
+  MarkExportWrite(dst, size_t(dstsz) * 2);
+  return count == kTruncate ? kTruncated : kErange;
 }
 
 static int16_t* native_wcsstr(const int16_t* dest, const int16_t* src) {

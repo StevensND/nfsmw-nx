@@ -32,12 +32,12 @@ inline float RcasFlat(float flat) {
 }
 
 // Whether the frame goes through RCAS: the key is on, the frame is shown one to one by the texel load, it is not a diagnostic view
-// (image_gamma > 0 is banjo_renut_diag_show_texture's), the upscale filter is not FSR Full (2: its own RCAS already ran, and one
-// that ran twice would oversharpen) and the source has pixels.
+// (image_gamma > 0 is banjo_renut_diag_show_texture's), the upscale filter is not FSR Full (2) nor FSR 3.1 (7, port 1341): their own
+// RCAS already ran, and one that ran twice would oversharpen; and the source has pixels.
 constexpr bool RcasApplies(bool key_on, uint32_t sampler_index, bool diagnostic_view, int upscale_filter, uint32_t src_w,
                            uint32_t src_h) {
-  return key_on && sampler_index == kPresentTexelLoadSampler && !diagnostic_view && upscale_filter != 2 && src_w >= 1 &&
-         src_h >= 1;
+  return key_on && sampler_index == kPresentTexelLoadSampler && !diagnostic_view && upscale_filter != 2 &&
+         upscale_filter != 7 && src_w >= 1 && src_h >= 1;
 }
 
 }  // namespace banjo::renut_gpu

@@ -53,7 +53,7 @@ std::span<const ChainSlot> chain_slots() noexcept {
     return chain;
 }
 
-ErrorCode identify(
+[[gnu::cold]] ErrorCode identify(
     const std::span<const std::uint8_t> image,
     const std::span<const pe::Resource> resources,
     ShaderSet& out) {
@@ -133,7 +133,7 @@ std::uint32_t resource_id_for(
     return set.first_resource_id + (block * set.block_size) + block_index;
 }
 
-ErrorCode required_modules(
+[[gnu::cold]] ErrorCode required_modules(
     const ShaderSet& set,
     const Precision precision,
     const bool performance,

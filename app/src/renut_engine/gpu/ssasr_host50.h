@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <string>
 
+#include "renut_engine/gpu/latched_key.h"
+
 namespace ssasr::host50 {
 
 // The ideas: batch 4's 1-50; batch 5's host ideas H2-H90 as 100 + H, its codegen and game ideas C1-C100 as 200 + C,
@@ -21,26 +23,21 @@ constexpr int kItems = 400;  // ssasr-nx (2026-11-28): room for N51-N99 (the hea
 constexpr int H(int n) { return 100 + n; }
 constexpr int C(int n) { return 200 + n; }
 constexpr int N(int n) { return 300 + n; }
-struct Switches {
-  bool on[kItems] = {};
-  bool verify = false;
-  bool census = false;
-  int mark_check = 256;  // ssasr_renut_host50_mark_check (latched: a call a draw before, 0.05 ms a frame)
+[[gnu::cold, gnu::noinline]] void LatchSwitches();
+struct Switches {  // port 1441: a byte a switch that says itself whether it was latched (latched_key.h)
+  ::renut::gpu::LatchedKey<&LatchSwitches> on[kItems];
+  ::renut::gpu::LatchedKey<&LatchSwitches, false> verify;
+  ::renut::gpu::LatchedKey<&LatchSwitches, false> census;
+  ::renut::gpu::LatchedKey<&LatchSwitches> marks_checked;  // mark_check > 0
+  int mark_check = 0;  // ssasr_renut_host50_mark_check (latched: a call a draw before, 0.05 ms a frame)
 };
 extern Switches g_switches;
-extern std::atomic<bool> g_ready;
-[[gnu::cold, gnu::noinline]] void LatchSwitches();
-[[gnu::always_inline]] inline const Switches &S() {
-  if (!g_ready.load(std::memory_order_relaxed)) [[unlikely]]
-    LatchSwitches();
-  return g_switches;
-}
-[[gnu::always_inline]] inline bool On(int item) { return S().on[item]; }
-[[gnu::always_inline]] inline bool VerifyOn() { return S().verify; }
+[[gnu::always_inline]] inline bool On(int item) { return g_switches.on[item]; }
+[[gnu::always_inline]] inline bool VerifyOn() { return g_switches.verify; }
 #if defined(RENUT_DIAG_CENSUS_OFF)
 constexpr bool CensusOn() { return false; }
 #else
-[[gnu::always_inline]] inline bool CensusOn() { return S().census; }
+[[gnu::always_inline]] inline bool CensusOn() { return g_switches.census; }
 #endif
 
 // The census (ssasr_renut_host50_census): a load and a store a count (one game thread draws: lost increments between
@@ -88,7 +85,8 @@ uint64_t Ticks();
 // Port 594: 'learned' (ssasr_renut_host50_learn_chunks): the chunk is compared at every delta from now on and the marked
 // compare stays on.
 void MarksMissed(uint32_t chunk_offset, uint64_t marks, bool learned = false);
-[[gnu::always_inline]] inline int MarkCheckEvery() { return S().mark_check; }  // ssasr_renut_host50_mark_check
+// ssasr_renut_host50_mark_check; 0: never (every caller asks whether it is above 0)
+[[gnu::always_inline]] inline int MarkCheckEvery() { return g_switches.marks_checked ? g_switches.mark_check : 0; }
 extern std::atomic<bool> g_marks_failed;
 // N13 (batch 5): the dirty tags pending at a marked delta (m_Pending words 2-4: with H3, the game's own inline writes'
 // and Begin/End/ResetAllState's), each bit's count and the chunks taken that no setter marked while it was pending

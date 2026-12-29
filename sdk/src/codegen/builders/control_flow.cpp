@@ -78,8 +78,17 @@ bool build_bl(BuilderContext& ctx) {
   // true = call instruction, so own-base means recursive call (not loop back)
   auto kind = ctx.graph().classifyTarget(target, ctx.base, true, &ctx.fn);
 
+  // Port 1046 (Street12-NX F8, 2026-12-26): with elide_lr_stores this one call keeps its store. The export takes the calling module
+  // from the link register (sdk/src/kernel/xboxkrnl/xboxkrnl_modules.cpp) and puts the thunk of a kernel function in that module's
+  // table; it read whatever the register held last: another module's address, or none at all, and the call gave the game no function.
+  bool calleeReadsLr = false;
+  if (kind == TargetKind::Import || kind == TargetKind::Function) {
+    if (const auto* callTarget = ctx.findCallTarget(ctx.base))
+      calleeReadsLr = ctx.calleeName(*callTarget) == "__imp__XexGetProcedureAddress";
+  }
+
   // Always set LR (unless skipLr); a PIC `bl` to a local label reads the LR as data
-  emitLrStore(ctx, kind == TargetKind::InternalLabel);
+  emitLrStore(ctx, kind == TargetKind::InternalLabel || calleeReadsLr);
 
   switch (kind) {
     case TargetKind::InternalLabel:

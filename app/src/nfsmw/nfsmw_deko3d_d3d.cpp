@@ -111,16 +111,6 @@ REX_HOOK_RAW(sub_82593600) {  // BeginIndexedVertices
   NFSMW_DEKO3D_D3D_CEDER(82593600)
   __imp__sub_82593600(ctx, base);
 }
-REX_EXTERN(__imp__sub_825999D8);
-REX_HOOK_RAW(sub_825999D8) {  // BeginZPass
-  NFSMW_DEKO3D_D3D_CEDER(825999D8)
-  __imp__sub_825999D8(ctx, base);
-}
-REX_EXTERN(__imp__sub_82599A88);
-REX_HOOK_RAW(sub_82599A88) {  // EndZPass
-  NFSMW_DEKO3D_D3D_CEDER(82599A88)
-  __imp__sub_82599A88(ctx, base);
-}
 REX_EXTERN(__imp__sub_8258F670);
 REX_HOOK_RAW(sub_8258F670) {  // Release of the query: with deko3d_d3d no pending result is written to it any more
   NFSMW_DEKO3D_D3D_CEDER(8258F670)

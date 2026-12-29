@@ -313,6 +313,17 @@ typedef struct {
     zxc_compress_func_t compress;
 } zxc_variant_set_t;
 
+// Port 1923 (host code round, 2026-12-28): a build that decodes blocks without dictionaries (sdk/src/filesystem/CMakeLists.txt) leaves the
+// dictionary's decoders out (31 KB): zxc_dict_copy_set refuses one, and a block that has one all the same is refused here.
+#ifdef RENUT_ZXC_SMALL
+static int zxc_no_dict_wrapper(const zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src, const size_t src_sz,
+                               uint8_t* RESTRICT dst, const size_t dst_cap, const uint64_t block_index) {
+    (void)ctx, (void)src, (void)src_sz, (void)dst, (void)dst_cap, (void)block_index;
+    return ZXC_ERROR_DICT_UNSUPPORTED;
+}
+#define zxc_decompress_chunk_wrapper_dict_default zxc_no_dict_wrapper
+#endif
+
 /** @brief Defines the constant variant set of suffix @p sfx. */
 #define ZXC_VARIANT_SET(sfx)                                                                    \
     static const zxc_variant_set_t zxc_variants##sfx = {zxc_decompress_chunk_wrapper##sfx,      \
@@ -938,6 +949,9 @@ typedef struct {
 static int zxc_dict_copy_set(zxc_dict_copy_t* c, const void* dict, const size_t dict_size,
                              const void* dict_huf) {
     uint8_t* copy = NULL;
+#ifdef RENUT_ZXC_SMALL
+    if (dict && dict_size > 0) return ZXC_ERROR_DICT_UNSUPPORTED;
+#endif
     if (dict && dict_size > 0) {
         if (UNLIKELY(dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
         copy = (uint8_t*)ZXC_MALLOC(dict_size);

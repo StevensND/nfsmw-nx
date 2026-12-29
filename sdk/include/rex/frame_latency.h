@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -43,5 +44,39 @@ using FrameReadDelayFunction = uint32_t (*)();
 void SetFrameReadDelayFunction(FrameReadDelayFunction fn);
 // Called by the input system before every read: sleeps the delay at the first read after a Swap.
 void BeforeInputRead();
+
+// Port 1502 (host code round, 2026-12-27): what a controller read and a Swap look at, in one line of the cache. They were
+// seven variables in three places, each with its own address to make and its own miss, once a frame each. The game's thread
+// that reads and swaps is the one that writes; the renderer reads swaps (SwapCount) as before. (Port 1694: here, for InputRead.)
+struct alignas(64) PerFrame {
+  std::atomic<FrameReadDelayFunction> delay_fn{nullptr};
+  std::atomic<uint64_t> swaps{0};          // the game's Swaps so far
+  std::atomic<uint64_t> input_frame{0};    // the frame whose first controller read is recorded
+  std::atomic<uint64_t> delayed_frame{0};  // the frame whose first read was delayed (or looked at)
+  // kanelynch-nx (2026-12-05): banjo_late_input delays a frame's first controller read and assumes it is on the thread
+  // that swaps (Sonic 4 read on a frame thread of its own and ran at a quarter speed). The report says which it is: the
+  // frames' first reads on the host thread of the last Swap, and on another. (Port 1502: the thread's id as it is; it was
+  // std::hash of it, a call that hashes eight bytes, to compare two ids for being the same.)
+  std::atomic<uint64_t> swap_thread{0};
+  std::atomic<uint64_t> read_same{0}, read_other{0};
+  std::atomic<uint32_t> visits{0}, last_read_us{0};  // port 2041: the reader's visits since the last Swap (NoteReadTime)
+};
+static_assert(sizeof(PerFrame) == 64);
+extern PerFrame g_per_frame;  // (for the runtime's own code: on the PC it is a library)
+
+// Port 1694 (host code round, 2026-12-27): BeforeInputRead and NoteInputRead, of which only a frame's first read does anything: a game
+// that asks for four players, or for keys too, asks several times. The others end at this look.
+// Port 2041 (rex/late_input_rule.h): when the pad was read last, and how often since the last Swap. Only with a delay to give.
+void NoteReadTime();
+[[gnu::always_inline]] inline void InputRead() {
+  if (g_per_frame.delay_fn.load(std::memory_order_relaxed) != nullptr) NoteReadTime();
+  const uint64_t frame = g_per_frame.swaps.load(std::memory_order_relaxed) + 1;
+  if (g_per_frame.input_frame.load(std::memory_order_relaxed) == frame &&
+      (g_per_frame.delayed_frame.load(std::memory_order_relaxed) == frame ||
+       g_per_frame.delay_fn.load(std::memory_order_relaxed) == nullptr)) [[likely]]
+    return;
+  BeforeInputRead();
+  NoteInputRead();
+}
 
 }  // namespace rex::latency

@@ -1,5 +1,6 @@
 // blur-nx (2026-11-14): see rex/system/wait_registry.h.
 #include <rex/platform.h>
+#include <rex/kernel/guest_block_hook.h>  // port 1463
 #include <rex/system/wait_registry.h>
 
 #include <chrono>
@@ -29,7 +30,11 @@ std::atomic<bool> g_reads_on{false};
 std::atomic<bool> g_objects_on{false};  // port 592
 
 void TurnOn(bool waits, bool reads) {
-  if (waits) g_on.store(true, std::memory_order_relaxed);
+  if (waits) {
+    g_on.store(true, std::memory_order_relaxed);
+    // Port 1463: as the Switch's stall watch does with it (the kernel's imports and XObject::Wait ask the gate, one word).
+    rex::kernel::SetWaitGate(rex::kernel::kWaitGateNotes, true);
+  }
   if (reads) g_reads_on.store(true, std::memory_order_relaxed);
 }
 
@@ -73,36 +78,44 @@ std::atomic<uint64_t> g_file_reads{0};
 std::atomic<uint64_t> g_file_read_bytes{0};
 
 // The thread's slot, given back when the thread exits.
-struct ThreadSlot {
-  int index = -1;  // -1: not claimed yet, -2: none free
-  ~ThreadSlot() {
-    if (index >= 0) {
-      Slot& s = g_slots[index];
-      const uint32_t q = s.seq.load(std::memory_order_relaxed);
-      s.seq.store(q + 1, std::memory_order_relaxed);
-      std::atomic_thread_fence(std::memory_order_release);
-      s.since_ns.store(0, std::memory_order_relaxed);
-      s.kthread.store(0, std::memory_order_relaxed);  // port 592
-      s.seq.store(q + 2, std::memory_order_release);
-      s.owner.store(0, std::memory_order_release);
-    }
+//
+// Port 1500 (2026-12-27): it was not on the Switch. devkitA64's GCC (built with --disable-__cxa_atexit) registers the
+// destructor of a thread_local only when it is declared inside a function; one of a namespace or a class loses it without
+// a word. So every guest thread that had ever blocked kept its slot: after 256 of them a new thread's waits were missing
+// from the stall reports, and a KTHREAD address used again named the thread that had ended (HostThreadOfKthread takes the
+// first slot that has it).
+thread_local int t_slot = -1;  // -1: not claimed yet, -2: none free, or given back
+
+struct GiveSlotBack {
+  int index = -1;
+  ~GiveSlotBack() {
+    if (index < 0) return;
+    Slot& s = g_slots[index];
+    const uint32_t q = s.seq.load(std::memory_order_relaxed);
+    s.seq.store(q + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    s.since_ns.store(0, std::memory_order_relaxed);
+    s.kthread.store(0, std::memory_order_relaxed);  // port 592
+    s.seq.store(q + 2, std::memory_order_release);
+    t_slot = -2;  // (a wait of what still runs at the thread's end finds no slot, not another thread's)
+    s.owner.store(0, std::memory_order_release);
   }
 };
-thread_local ThreadSlot t_slot;
 
 Slot* MySlot() {
-  if (t_slot.index == -1) {
-    t_slot.index = -2;
+  if (t_slot == -1) {
+    t_slot = -2;
     for (size_t i = 0; i < kSlots; i++) {
       uint32_t expected = 0;
       if (g_slots[i].owner.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-        t_slot.index = int(i);
+        thread_local GiveSlotBack at_end;  // (inside a function: see above)
+        at_end.index = t_slot = int(i);
         g_slots[i].host_thread.store(HostThreadId(), std::memory_order_relaxed);
         break;
       }
     }
   }
-  return t_slot.index >= 0 ? &g_slots[t_slot.index] : nullptr;
+  return t_slot >= 0 ? &g_slots[t_slot] : nullptr;
 }
 
 Signal& SignalOf(uint32_t handle) {
@@ -127,10 +140,18 @@ Signal& SignalOf(uint32_t handle) {
 }  // namespace
 
 uint64_t NowNs() {
+#if REX_PLATFORM_SWITCH
+  // Port 1461 (host code round, 2026-12-27; idea 6609): the system counter, one register read. steady_clock is the same counter through
+  // four calls and three divisions, twice at every wait for a critical section. Only differences of this clock are used.
+  return armTicksToNs(armGetSystemTick());
+#else
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now().time_since_epoch())
                       .count());
+#endif
 }
+
+std::atomic<WaitEndHook> g_wait_end_hook{nullptr};  // port 1185 (wait_trace.cpp)
 
 void BeginSlow(uint32_t handle, uint32_t object_type, uint32_t count, uint32_t kind, int64_t timeout_ms) {
   Slot* s = MySlot();
@@ -155,9 +176,18 @@ void BeginSlow(uint32_t handle, uint32_t object_type, uint32_t count, uint32_t k
 }
 
 void EndSlow() {
-  if (t_slot.index < 0) return;
-  Slot& s = g_slots[t_slot.index];
+  if (t_slot < 0) return;
+  Slot& s = g_slots[t_slot];
   if (s.since_ns.load(std::memory_order_relaxed) == 0) return;
+  if (const WaitEndHook hook = g_wait_end_hook.load(std::memory_order_acquire)) [[unlikely]] {  // port 1185
+    WaitEnd e;
+    e.since_ns = s.since_ns.load(std::memory_order_relaxed);
+    e.host_thread = s.host_thread.load(std::memory_order_relaxed);
+    for (int i = 0; i < 3; ++i) e.guest[i] = s.guest[i].load(std::memory_order_relaxed);
+    e.handle = s.handle.load(std::memory_order_relaxed);
+    e.kind = s.kind.load(std::memory_order_relaxed);
+    hook(e);
+  }
   const uint32_t q = s.seq.load(std::memory_order_relaxed);
   s.seq.store(q + 1, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);
@@ -186,8 +216,8 @@ void NoteSignalSlow(uint32_t handle, uint32_t kind) {
 
 // Port 592 (Theft4-NX U45): after BeginSlow on the same thread; nothing when Begin found no slot.
 void NoteObjectSlow(uint32_t object_guest, const void* object_host, uint32_t own_kthread) {
-  if (t_slot.index < 0) return;
-  Slot& s = g_slots[t_slot.index];
+  if (t_slot < 0) return;
+  Slot& s = g_slots[t_slot];
   const uint32_t q = s.seq.load(std::memory_order_relaxed);
   s.seq.store(q + 1, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);

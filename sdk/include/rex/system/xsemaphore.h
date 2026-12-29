@@ -36,13 +36,15 @@ class XSemaphore : public XObject {
 
   int32_t maximum_count() const { return static_cast<int32_t>(maximum_count_); }
 
-  bool Save(stream::ByteStream* stream) override;
+  bool Save(stream::ByteStream* stream);
   static object_ref<XSemaphore> Restore(KernelState* kernel_state, stream::ByteStream* stream);
 
  protected:
   rex::thread::WaitHandle* GetWaitHandle() override { return semaphore_.get(); }
 
  private:
+  friend class XObject;  // port 1677: XObject::WaitOnWord
+  void PublishFastWord();
   std::unique_ptr<rex::thread::Semaphore> semaphore_;
   uint32_t maximum_count_ = 0;
 };

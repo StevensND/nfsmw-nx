@@ -44,6 +44,12 @@ void Stop();
 
 // Present, State().mutex held, the back buffer's framebuffer set: draws the
 // latest overlay frame over it.
+// Port 1448 (host code round, 2026-12-27): Start builds frames on Windows only (elsewhere it returns false), so nowhere else is
+// there one to draw: nothing there, where it was a lock and two tests at each present and 5 KB of code that never ran.
+#if defined(_WIN32)
 void DrawLocked(plume::RenderCommandList *cmd, uint32_t width, uint32_t height);
+#else
+inline void DrawLocked(plume::RenderCommandList *, uint32_t, uint32_t) {}
+#endif
 
 } // namespace renut::gpu::overlay

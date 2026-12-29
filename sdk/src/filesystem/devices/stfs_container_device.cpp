@@ -13,13 +13,34 @@
 #include <rex/filesystem/devices/stfs_container_entry.h>
 
 #include <algorithm>
+#include <chrono>  // port 1014
 #include <queue>
 #include <vector>
 
+#include <rex/cvar.h>  // port 1014
 #include <rex/logging.h>
+#include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/filesystem/opus_pcm.h>  // rr6-nx (2026-11-21)
+#include <rex/filesystem/stfs_contiguous_rule.h>  // port 1014
 #include <rex/math.h>
 #include <rex/system/xio.h>
+
+#include "stfs_hash_walk.h"  // port 1477
+
+// Port 1014 (kanelynch-nx e7e9266d, iqbalriz; spongebob-nx has it too, 2026-12-26): a package's mount followed every file's
+// block chain through the level-0 hash tables, a 4 KB read at a new place for each 170 blocks: a DLC of 463 MB (664 tables)
+// took 0.7-1.1 s on the console's SD card at each open, 6-9 ms with this. A file marked contiguous in its directory entry
+// has block n + 1 after block n (Xenia's own TODO here; the peer: 85 of 85 lists equal to the walked ones). Added here:
+// the bounds (stfs_contiguous_rule.h); a run that does not fit is walked.
+REXCVAR_DEFINE_BOOL(stfs_contiguous_fast, true, "Filesystem",
+                    "A package (STFS) file that its directory entry marks contiguous gets its block list computed at the "
+                    "mount, without reading the package's hash tables. false: every file's chain is walked, as before "
+                    "(~1 s for a large DLC package on the SD card)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(stfs_contiguous_check, false, "Filesystem",
+                    "Test of stfs_contiguous_fast: the chain is walked as well, a difference is logged and the walked "
+                    "list used. Off: it brings back the time the other key saves")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::filesystem {
 
@@ -41,11 +62,11 @@ StfsContainerDevice::~StfsContainerDevice() {
 
 std::unique_ptr<StfsHeader> StfsContainerDevice::ReadPackageHeader(
     const std::filesystem::path& file_path) {
-  if (!std::filesystem::exists(file_path)) {
+  if (!Exists(file_path)) {
     return nullptr;
   }
 
-  if (std::filesystem::file_size(file_path) < sizeof(StfsHeader)) {
+  if (FileSize(file_path) < sizeof(StfsHeader)) {
     return nullptr;
   }
 
@@ -70,12 +91,12 @@ std::unique_ptr<StfsHeader> StfsContainerDevice::ReadPackageHeader(
 
 bool StfsContainerDevice::Initialize() {
   // Resolve a valid STFS file if a directory is given.
-  if (std::filesystem::is_directory(host_path_) && !ResolveFromFolder(host_path_)) {
+  if (IsFolder(host_path_) && !ResolveFromFolder(host_path_)) {
     REXFS_ERROR("Could not resolve an STFS container given path {}", rex::path_to_utf8(host_path_));
     return false;
   }
 
-  if (!std::filesystem::exists(host_path_)) {
+  if (!Exists(host_path_)) {
     REXFS_ERROR("Path to STFS container does not exist: {}", rex::path_to_utf8(host_path_));
     return false;
   }
@@ -152,18 +173,22 @@ StfsContainerDevice::Error StfsContainerDevice::OpenFiles() {
   // the files in the .data folder and can discard the header.
   auto data_fragment_path = host_path_;
   data_fragment_path += ".data";
-  if (!std::filesystem::exists(data_fragment_path)) {
+  if (!Exists(data_fragment_path)) {
     REXFS_ERROR("STFS container is multi-file, but path {} does not exist.",
                 rex::path_to_utf8(data_fragment_path));
     return Error::kErrorFileMismatch;
   }
 
-  // Ensure data fragment files are sorted
-  auto fragment_files = filesystem::ListFiles(data_fragment_path);
-  std::sort(fragment_files.begin(), fragment_files.end(),
-            [](filesystem::FileInfo& left, filesystem::FileInfo& right) {
-              return left.name < right.name;
-            });
+  // Ensure data fragment files are sorted (port 1477: a folder's few files, their names all different, each put in its place: std::sort of
+  // whole FileInfo was 13 KB)
+  const auto fragment_files = filesystem::ListFiles(data_fragment_path);
+  std::vector<const filesystem::FileInfo*> sorted;
+  sorted.reserve(fragment_files.size());
+  for (const auto& fragment : fragment_files) {
+    auto at = sorted.end();
+    while (at != sorted.begin() && fragment.name < (*(at - 1))->name) --at;
+    sorted.insert(at, &fragment);
+  }
 
   if (fragment_files.size() != header_.metadata.data_file_count) {
     REXFS_ERROR("SVOD expecting {} data fragments, but {} are present.",
@@ -172,7 +197,7 @@ StfsContainerDevice::Error StfsContainerDevice::OpenFiles() {
   }
 
   for (size_t i = 0; i < fragment_files.size(); i++) {
-    auto& fragment = fragment_files.at(i);
+    const auto& fragment = *sorted[i];
     auto path = fragment.path / fragment.name;
     auto file = rex::filesystem::OpenFile(path, "rb");
     if (!file) {
@@ -212,7 +237,7 @@ void StfsContainerDevice::CloseFiles() {
 }
 
 void StfsContainerDevice::Dump(string::StringBuffer* string_buffer) {
-  auto global_lock = global_critical_region_.Acquire();
+  auto fs_lock = fs_region_.Acquire();
   root_entry_->Dump(string_buffer, 0);
 }
 
@@ -582,6 +607,8 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
   root_entry_ = std::unique_ptr<Entry>(root_entry);
 
   std::vector<StfsContainerEntry*> all_entries;
+  const auto mount_start = std::chrono::steady_clock::now();  // port 1014
+  size_t contiguous_files = 0, contiguous_differ = 0;
 
   // Load all listings.
   StfsDirectoryBlock directory;
@@ -607,6 +634,11 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
 
       StfsContainerEntry* parent_entry = nullptr;
       if (dir_entry.directory_index == 0xFFFF) {
+        parent_entry = root_entry;
+      } else if (dir_entry.directory_index >= all_entries.size()) {
+        // Port 1014: a damaged table named a folder that is not there (it read past the list).
+        REXFS_ERROR("ReadSTFS: directory entry {} names folder {} of {}: put in the root", m,
+                    dir_entry.directory_index.get(), all_entries.size());
         parent_entry = root_entry;
       } else {
         parent_entry = all_entries[dir_entry.directory_index];
@@ -636,24 +668,65 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
       // Fill in all block records.
       // It's easier to do this now and just look them up later, at the cost
       // of some memory. Nasty chain walk.
-      // TODO(benvanik): optimize if flags.contiguous is set.
       if (entry->attributes() & system::X_FILE_ATTRIBUTE_NORMAL) {
-        uint32_t block_index = dir_entry.start_block_number();
         size_t remaining_size = dir_entry.length;
-        while (remaining_size && block_index != kEndOfChain) {
-          size_t block_size = std::min(static_cast<size_t>(kBlockSize), remaining_size);
-          size_t offset = BlockToOffsetSTFS(block_index);
-          entry->block_list_.push_back({0, offset, block_size});
-          remaining_size -= block_size;
-          auto block_hash = GetBlockHash(block_index);
-          // Port 505 (dmc_devil-nx v1.0.1, 546fed5): a damaged chain's block without a hash entry ends the file's
-          // list (it read through a null pointer); the file keeps the blocks found, and the short length is reported
-          // below as before.
-          if (!block_hash) {
-            REXFS_ERROR("ReadSTFS: no block hash for file block 0x{:X}: its chain ends here", block_index);
-            break;
+        auto walk_chain = [&](auto& list) [[gnu::noinline]] -> size_t {  // (port 1477: it was here twice)
+          uint32_t block_index = dir_entry.start_block_number();
+          size_t remaining = dir_entry.length;
+          while (remaining && block_index != kEndOfChain) {
+            size_t block_size = std::min(static_cast<size_t>(kBlockSize), remaining);
+            size_t offset = BlockToOffsetSTFS(block_index);
+            list.push_back({0, offset, block_size});
+            remaining -= block_size;
+            auto block_hash = GetBlockHash(block_index);
+            // Port 505 (dmc_devil-nx v1.0.1, 546fed5): a damaged chain's block without a hash entry ends the file's
+            // list (it read through a null pointer); the file keeps the blocks found, and the short length is reported
+            // below as before.
+            if (!block_hash) {
+              REXFS_ERROR("ReadSTFS: no block hash for file block 0x{:X}: its chain ends here", block_index);
+              break;
+            }
+            block_index = block_hash->level0_next_block();
           }
-          block_index = block_hash->level0_next_block();
+          return remaining;
+        };
+        // Port 1014 (stfs_contiguous_fast): a file marked contiguous has block n + 1 after block n, so its list needs no
+        // hash table (ContiguousBlocks: 0 = not marked, or a run that does not fit the volume: the chain is walked).
+        static const bool contiguous_fast = REXCVAR_GET(stfs_contiguous_fast);
+        static const bool contiguous_check = REXCVAR_GET(stfs_contiguous_check);
+        const uint32_t start_block = dir_entry.start_block_number();
+        uint32_t run = contiguous_fast ? ContiguousBlocks(dir_entry.flags.contiguous, start_block, dir_entry.length,
+                                                          dir_entry.allocated_data_blocks(), descriptor.total_block_count)
+                                       : 0;
+        if (run && BlockToOffsetSTFS(uint64_t(start_block) + run - 1) >= files_total_size_) {
+          run = 0;  // past the end of the package file itself
+        }
+        if (run) {
+          entry->block_list_.reserve(run);
+          for (uint32_t b = 0; b < run; ++b) {
+            const size_t block_size = std::min(static_cast<size_t>(kBlockSize), remaining_size);
+            entry->block_list_.push_back({0, BlockToOffsetSTFS(uint64_t(start_block) + b), block_size});
+            remaining_size -= block_size;
+          }
+          ++contiguous_files;
+          if (contiguous_check) {
+            std::decay_t<decltype(entry->block_list_)> walked;
+            const size_t walked_remaining = walk_chain(walked);
+            const bool same = walked_remaining == 0 &&
+                              std::equal(walked.begin(), walked.end(), entry->block_list_.begin(), entry->block_list_.end(),
+                                         [](const auto& a, const auto& b) {
+                                           return a.file == b.file && a.offset == b.offset && a.length == b.length;
+                                         });
+            if (!same) {
+              ++contiguous_differ;
+              REXFS_ERROR("[stfs] {}: its computed block list ({} blocks) is not its chain ({} blocks, {} bytes missing); "
+                          "the chain is used", name, run, walked.size(), walked_remaining);
+              entry->block_list_ = std::move(walked);
+              remaining_size = walked_remaining;
+            }
+          }
+        } else {
+          remaining_size = walk_chain(entry->block_list_);
         }
 
         if (remaining_size) {
@@ -696,6 +769,13 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
                descriptor.file_table_block_count);
     assert_always();
   }
+
+  // Port 1014: what the mount cost.
+  REXFS_INFO("[stfs] {}: {} entries, {} files listed without their chain, {} hash tables read, {:.1f} ms{}",
+             rex::path_to_utf8(host_path_.filename()), all_entries.size(), contiguous_files, cached_hash_tables_.size(),
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mount_start).count(),
+             REXCVAR_GET(stfs_contiguous_check) ? fmt::format(" (stfs_contiguous_check: {} differ)", contiguous_differ)
+                                                : std::string());
 
   return Error::kSuccess;
 }
@@ -758,76 +838,25 @@ size_t StfsContainerDevice::BlockToHashBlockOffsetSTFS(uint32_t block_index,
 }
 
 const StfsHashEntry* StfsContainerDevice::GetBlockHash(uint32_t block_index) {
-  auto& descriptor = header_.metadata.volume_descriptor.stfs;
-
-  // Offset for selecting the secondary hash block, in packages that have them
-  uint32_t secondary_table_offset = descriptor.flags.bits.root_active_index ? kBlockSize : 0;
-
-  auto hash_offset_lv0 = BlockToHashBlockOffsetSTFS(block_index, 0);
-  if (!cached_hash_tables_.count(hash_offset_lv0)) {
-    // If this is read_only_format then it doesn't contain secondary blocks, no
-    // need to check upper hash levels
-    if (descriptor.flags.bits.read_only_format) {
-      secondary_table_offset = 0;
-    } else {
-      // Not a read-only package, need to check each levels active index flag to
-      // see if we need to use secondary block or not
-
-      // Check level1 table if package has it
-      if (descriptor.total_block_count > kBlocksPerHashLevel[0]) {
-        auto hash_offset_lv1 = BlockToHashBlockOffsetSTFS(block_index, 1);
-
-        if (!cached_hash_tables_.count(hash_offset_lv1)) {
-          // Check level2 table if package has it
-          if (descriptor.total_block_count > kBlocksPerHashLevel[1]) {
-            auto hash_offset_lv2 = BlockToHashBlockOffsetSTFS(block_index, 2);
-
-            if (!cached_hash_tables_.count(hash_offset_lv2)) {
-              StfsHashTable table_lv2;
-              if (ReadAt(0, hash_offset_lv2 + secondary_table_offset, &table_lv2, sizeof(StfsHashTable)) !=
-                  sizeof(StfsHashTable)) {
-                REXFS_ERROR("GetBlockHash failed to read level2 hash table at 0x{:X}",
-                            hash_offset_lv2 + secondary_table_offset);
-                return nullptr;
-              }
-              cached_hash_tables_[hash_offset_lv2] = table_lv2;
-            }
-
-            auto record = (block_index / kBlocksPerHashLevel[1]) % kBlocksPerHashLevel[0];
-            auto record_data = &cached_hash_tables_[hash_offset_lv2].entries[record];
-            secondary_table_offset = record_data->levelN_active_index() ? kBlockSize : 0;
-          }
-
-          StfsHashTable table_lv1;
-          if (ReadAt(0, hash_offset_lv1 + secondary_table_offset, &table_lv1, sizeof(StfsHashTable)) !=
-              sizeof(StfsHashTable)) {
-            REXFS_ERROR("GetBlockHash failed to read level1 hash table at 0x{:X}",
-                        hash_offset_lv1 + secondary_table_offset);
-            return nullptr;
-          }
-          cached_hash_tables_[hash_offset_lv1] = table_lv1;
+  // Port 1477: the way up and down the levels is stfs_hash_walk.h; the read of a table is here once.
+  const auto& descriptor = header_.metadata.volume_descriptor.stfs;
+  return StfsWalkToHash(
+      block_index, descriptor.total_block_count, descriptor.flags.bits.read_only_format,
+      descriptor.flags.bits.root_active_index, kBlocksPerHashLevel,
+      [&](uint32_t level) { return BlockToHashBlockOffsetSTFS(block_index, level); },
+      [&](size_t offset) -> StfsHashTable* {
+        const auto it = cached_hash_tables_.find(offset);
+        return it == cached_hash_tables_.end() ? nullptr : &it->second;
+      },
+      [&](size_t offset, bool second, uint32_t level) [[gnu::noinline]] -> StfsHashTable* {
+        const size_t from = offset + (second ? kBlockSize : 0);
+        StfsHashTable table;
+        if (ReadAt(0, from, &table, sizeof(StfsHashTable)) != sizeof(StfsHashTable)) {
+          REXFS_ERROR("GetBlockHash failed to read level{} hash table at 0x{:X}", level, from);
+          return nullptr;
         }
-
-        auto record = (block_index / kBlocksPerHashLevel[0]) % kBlocksPerHashLevel[0];
-        auto record_data = &cached_hash_tables_[hash_offset_lv1].entries[record];
-        secondary_table_offset = record_data->levelN_active_index() ? kBlockSize : 0;
-      }
-    }
-
-    StfsHashTable table_lv0;
-    if (ReadAt(0, hash_offset_lv0 + secondary_table_offset, &table_lv0, sizeof(StfsHashTable)) !=
-        sizeof(StfsHashTable)) {
-      REXFS_ERROR("GetBlockHash failed to read level0 hash table at 0x{:X}",
-                  (hash_offset_lv0 + secondary_table_offset));
-      return nullptr;
-    }
-    cached_hash_tables_[hash_offset_lv0] = table_lv0;
-  }
-
-  auto record = block_index % kBlocksPerHashLevel[0];
-  auto record_data = &cached_hash_tables_[hash_offset_lv0].entries[record];
-
-  return record_data;
+        return &(cached_hash_tables_[offset] = table);
+      });
 }
 
 XContentPackageType StfsContainerDevice::ReadMagic(const std::filesystem::path& path) {
@@ -841,17 +870,17 @@ bool StfsContainerDevice::ResolveFromFolder(const std::filesystem::path& path) {
 
   filesystem::FileInfo folder;
   filesystem::GetInfo(host_path_, &folder);
-  queue.push(folder);
+  queue.push(std::move(folder));
 
   while (!queue.empty()) {
-    auto current_file = queue.front();
+    const auto current_file = std::move(queue.front());  // (port 1477: moved, not copied)
     queue.pop();
 
     if (current_file.type == filesystem::FileInfo::Type::kDirectory) {
       auto path = current_file.path / current_file.name;
       auto child_files = filesystem::ListFiles(path);
-      for (auto file : child_files) {
-        queue.push(file);
+      for (auto& file : child_files) {
+        queue.push(std::move(file));
       }
     } else {
       // Try to read the file's magic

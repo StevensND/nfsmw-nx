@@ -25,8 +25,11 @@ AchievementToastDialog::AchievementToastDialog(ImGuiDrawer* drawer,
 AchievementToastDialog::~AchievementToastDialog() {}
 
 void AchievementToastDialog::Push(const rex::system::AchievementEvent& event) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  queue_.push_back({event, std::chrono::steady_clock::now()});
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.push_back({event, std::chrono::steady_clock::now()});
+  }
+  imgui_drawer()->AddDialog(this);  // port 1220: back in after OnDraw took it out (nothing while it is still in)
 }
 
 void AchievementToastDialog::OnDraw(ImGuiIO& io) {
@@ -34,6 +37,7 @@ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
 
   PendingToast toast;
   float age = 0.0f;
+  bool faded_out = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     while (!queue_.empty()) {
@@ -47,10 +51,17 @@ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
         break;
       }
     }
-    if (queue_.empty()) {
-      return;
-    }
-    toast = queue_.front();
+    faded_out = queue_.empty();
+    if (!faded_out)
+      toast = queue_.front();
+  }
+  if (faded_out) {
+    // Port 1220 (fh1-nx, santiagax99, 2026-12-26; its SDK 7c8f9546): out of the drawer until the next achievement. A
+    // dialog that is in it is asked for a frame at every tick even when it draws nothing, so after a session's first
+    // achievement the overlay was recorded, drawn and presented for good (rex_app.cpp has what a dialog that draws
+    // nothing cost on the console). The drawer allows it while it draws.
+    imgui_drawer()->RemoveDialog(this);
+    return;
   }
 
   float alpha = 1.0f;

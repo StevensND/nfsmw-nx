@@ -2,6 +2,7 @@
  * @file    gpu/guest/guest_records.cpp
  */
 #include "renut_engine/gpu/guest/guest_records.h"
+#include "renut_engine/gpu/guest/record_table_rule.h"  // port 1439
 #include <rex/latched_switch.h>  // port 459
 #include "renut_engine/gpu/lean_mutex.h"  // blur-nx (2026-11-17, audit #7)
 
@@ -27,6 +28,14 @@ REXCVAR_DEFINE_INT32(renut_record_heap_mb, 64, "Renut",
     .range(1, 64)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 1641 (speed round, 2026-12-27).
+REXCVAR_DEFINE_BOOL(renut_records_on_lines, true, "Renut",
+                    "Renut's records (shaders, vertex declarations, surfaces) and the resource headers it makes start on a 64-byte "
+                    "cache line. The heap they come from puts 16 bytes before each, so all of them began 16 or 48 bytes into a line: "
+                    "a texture's header lay on two, and what a record keeps on its first lines on one more than meant. Only the "
+                    "addresses differ. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 // Port 679 (prototype-nx, 2026-11-28; off): a game whose own memory setup takes all the free guest physical memory but a
 // few MiB before CreateDevice (a port's XMem pool: "Reserving 4194304 bytes of guest physical memory failed") leaves the
 // renderer's own physical blocks (the device block, the ring sink and data, the vertices scratch: about 9 MiB, never
@@ -49,6 +58,7 @@ constexpr u32 kHeapSize = 64u << 20;
 
 std::mutex g_heap_mutex;  // o1heap is not internally synchronised
 O1HeapInstance *g_heap = nullptr;
+u32 g_heap_va = 0, g_heap_bytes = 0;  // port 1640 (under g_heap_mutex)
 bool g_oom_logged = false;
 
 LeanSharedMutex g_registry_mutex;  // blur-nx (2026-11-17, audit #7, blur_renut_lean_rwlock): was std::shared_mutex
@@ -63,67 +73,63 @@ std::atomic<uint64_t> g_generation{0};
 // set's) lock, after the containers, which are still kept: the locked path (the switch off) reads them. An address the
 // table cannot hold (outside the block or between granules: none in practice) is counted, and while any is, such
 // addresses go to the locked path.
-constexpr u32 kGranuleShift = 4;
-static_assert(O1HEAP_ALIGNMENT == (1u << kGranuleShift), "an allocation starts on a granule");
-constexpr u32 kPageShift = 16;
-constexpr u32 kPages = kHeapSize >> kPageShift;
-constexpr u32 kPageEntries = 1u << (kPageShift - kGranuleShift);
+static_assert(O1HEAP_ALIGNMENT == (1u << kTableGranuleShift), "an allocation starts on a granule");
+static_assert(kTableHeapSize == kHeapSize);
+static_assert(kLeastRequest + O1HEAP_ALIGNMENT > kLineBytes / 2, "port 1641: every fragment is whole lines");
+constexpr u32 kPages = kHeapSize >> kTablePageShift;
+constexpr u32 kPageEntries = 1u << (kTablePageShift - kTableGranuleShift);
 constexpr u8 kOwnedBit = 0x80;
 constexpr u8 kKindMask = 0x0F;
 
 std::atomic<u32> g_base_va{0};  // the heap block, set by Init before any allocation
 std::atomic<std::atomic<u8> *> g_pages[kPages] = {};
 std::mutex g_pages_mutex;  // making a page
-std::atomic<u32> g_outside{0};  // marks the table could not hold
+// Port 1439 (host code round, 2026-12-27): what Fast reads. The heap's base once Init has set it with rr6_records_lockfree on
+// (else a base no resource's address fits), and why an address the table has no entry for goes to the locked path: the marks
+// the table could not hold, and one more until Init has found the switch on. With it off (or before Init) every address goes
+// to the locked path, as before (before Init the containers held what the table would have said: nothing).
+std::atomic<u32> g_fast_base{kNoTableBase};
+std::atomic<u32> g_outside{1};
 
-// The entry of guest_va, making its page if 'make'. nullptr: not a table address (*outside true), or its page was
-// never made (nothing marked there).
-std::atomic<u8> *Entry(u32 guest_va, bool make, bool *outside) {
-  const u32 base = g_base_va.load(std::memory_order_acquire);
-  const u32 off = guest_va - base;
-  *outside = !base || off >= kHeapSize || (off & ((1u << kGranuleShift) - 1));
-  if (*outside)
-    return nullptr;
-  std::atomic<std::atomic<u8> *> &slot = g_pages[off >> kPageShift];
-  std::atomic<u8> *page = slot.load(std::memory_order_acquire);
+// The first mark in a 64 KiB of the heap.
+[[gnu::noinline, gnu::cold]] std::atomic<u8> *MakePage(std::atomic<std::atomic<u8> *> &slot) {
+  std::lock_guard lock(g_pages_mutex);
+  std::atomic<u8> *page = slot.load(std::memory_order_relaxed);
   if (!page) {
-    if (!make)
-      return nullptr;
-    std::lock_guard lock(g_pages_mutex);
-    page = slot.load(std::memory_order_relaxed);
-    if (!page) {
-      page = new std::atomic<u8>[kPageEntries]();
-      slot.store(page, std::memory_order_release);
-    }
+    page = new std::atomic<u8>[kPageEntries]();
+    slot.store(page, std::memory_order_release);
   }
-  return &page[(off & ((1u << kPageShift) - 1)) >> kGranuleShift];
+  return page;
 }
 
 // Sets the bits of 'mask' in guest_va's entry to 'value'. False: the table cannot hold it.
-bool Mark(u32 guest_va, u8 mask, u8 value) {
-  bool outside = false;
-  std::atomic<u8> *e = Entry(guest_va, true, &outside);
-  if (!e)
+[[gnu::noinline]] bool Mark(u32 guest_va, u8 mask, u8 value) {
+  const u32 base = g_base_va.load(std::memory_order_acquire);
+  const u32 granule = TableGranule(guest_va, base);
+  if (!base || granule >= kTableGranules)
     return false;
-  u8 old = e->load(std::memory_order_relaxed);
-  while (!e->compare_exchange_weak(old, u8((old & ~mask) | value), std::memory_order_release,
-                                   std::memory_order_relaxed)) {
+  std::atomic<std::atomic<u8> *> &slot = g_pages[TablePage(granule)];
+  std::atomic<u8> *page = slot.load(std::memory_order_acquire);
+  if (!page) [[unlikely]]
+    page = MakePage(slot);
+  std::atomic<u8> &e = page[TableEntry(granule)];
+  u8 old = e.load(std::memory_order_relaxed);
+  while (!e.compare_exchange_weak(old, u8((old & ~mask) | value), std::memory_order_release,
+                                  std::memory_order_relaxed)) {
   }
   return true;
 }
 
 // The table's entry for guest_va: its byte (0 for an unmade page), or -1 when the locked path must answer (the
 // switch off, or an address outside the table while marks are outside).
-int Fast(u32 guest_va) {
-  if (!banjo::renut_gpu::RecordsLockFreeOn())
-    return -1;
-  bool outside = false;
-  const std::atomic<u8> *e = Entry(guest_va, false, &outside);
-  if (e)
-    return e->load(std::memory_order_acquire);
-  if (outside && g_outside.load(std::memory_order_acquire))
-    return -1;
-  return 0;
+[[gnu::always_inline]] inline int Fast(u32 guest_va) {
+  const u32 granule = TableGranule(guest_va, g_fast_base.load(std::memory_order_relaxed));
+  if (granule < kTableGranules) [[likely]] {
+    if (const std::atomic<u8> *page = g_pages[TablePage(granule)].load(std::memory_order_acquire)) [[likely]]
+      return page[TableEntry(granule)].load(std::memory_order_acquire);
+  }
+  // (an unmade page while marks are outside: the locked path says no as well)
+  return g_outside.load(std::memory_order_acquire) ? -1 : 0;
 }
 
 // Port 679: the blocks reserved before the game starts, handed out in order, 64 KiB aligned, when the heap has none.
@@ -213,12 +219,34 @@ bool Init() {
     RGPU_WARN("Record heap: {} MiB (the {} MiB could not be reserved)", size >> 20, cap_mb);
   else if (cap_mb != (kHeapSize >> 20))
     RGPU_INFO("Record heap: {} MiB (renut_record_heap_mb)", cap_mb);
-  g_heap = o1heapInit(memory->TranslateVirtual<void *>(guest_va), size);
+  u8 *const block = memory->TranslateVirtual<u8 *>(guest_va);
+  g_heap = o1heapInit(block, size);
+  // Port 1641: where the first allocation lies says how far into a line all of them do (their places differ by whole fragments, which
+  // are 64 bytes and up: AllocRaw); the heap is made once more so much further on.
+  if (g_heap && REXCVAR_GET(renut_records_on_lines)) {
+    const u32 lead = LeadToLine(uintptr_t(o1heapAllocate(g_heap, kLeastRequest)));
+    g_heap = o1heapInit(block + lead, size - lead);
+  }
   if (!g_heap) {
     RGPU_ERROR("Record heap: o1heapInit failed");
     return false;
   }
+  g_heap_va = guest_va, g_heap_bytes = size;  // port 1640
   g_base_va.store(guest_va, std::memory_order_release);  // rr6-nx (2026-11-08, rr6_records_lockfree)
+  if (banjo::renut_gpu::RecordsLockFreeOn()) {  // port 1439: Fast answers from now on
+    g_fast_base.store(guest_va, std::memory_order_release);
+    g_outside.fetch_sub(1, std::memory_order_release);
+  }
+  return true;
+}
+
+bool HeapBlock(u32 *base_va, u32 *bytes, void **host) {  // port 1640
+  std::lock_guard lock(g_heap_mutex);
+  if (!g_heap)
+    return false;
+  *base_va = g_heap_va;
+  *bytes = g_heap_bytes;
+  *host = REX_KERNEL_MEMORY()->TranslateVirtual<void *>(g_heap_va);
   return true;
 }
 
@@ -228,7 +256,7 @@ void *AllocRaw(size_t size) {
     RGPU_ERROR("Record heap used before Init");
     return nullptr;
   }
-  void *p = o1heapAllocate(g_heap, size ? size : 1);
+  void *p = o1heapAllocate(g_heap, std::max(size, size_t(kLeastRequest)));  // (port 1641: at least 1 before)
   if (!p && !g_oom_logged) {
     RGPU_ERROR("Record heap exhausted ({} bytes requested)", size);
     g_oom_logged = true;
@@ -287,19 +315,42 @@ uint64_t Generation() {
   return g_generation.load(std::memory_order_acquire);
 }
 
-bool Lookup(u32 guest_va, RecordKind *out_kind) {
-  if (const int fast = Fast(guest_va); fast >= 0) {  // rr6-nx (2026-11-08, rr6_records_lockfree)
-    if (!(fast & kKindMask))
-      return false;
-    *out_kind = RecordKind((fast & kKindMask) - 1);
-    return true;
-  }
+[[gnu::noinline, gnu::cold]] static bool LookupLocked(u32 guest_va, RecordKind *out_kind) {  // port 1439: out of line
   std::shared_lock lock(g_registry_mutex);
   auto it = g_registry.find(guest_va);
   if (it == g_registry.end())
     return false;
   *out_kind = it->second;
   return true;
+}
+
+bool Lookup(u32 guest_va, RecordKind *out_kind) {
+  const int fast = Fast(guest_va);  // rr6-nx (2026-11-08, rr6_records_lockfree)
+  if (fast < 0) [[unlikely]]
+    return LookupLocked(guest_va, out_kind);
+  if (!(fast & kKindMask))
+    return false;
+  *out_kind = RecordKind((fast & kKindMask) - 1);
+  return true;
+}
+
+void Ask(u32 guest_va) {  // port 1591: Fast's steps
+  const u32 granule = TableGranule(guest_va, g_fast_base.load(std::memory_order_relaxed));
+  if (granule < kTableGranules) [[likely]]
+    if (const std::atomic<u8> *page = g_pages[TablePage(granule)].load(std::memory_order_acquire)) [[likely]]
+      __builtin_prefetch(&page[TableEntry(granule)]);
+}
+
+[[gnu::noinline, gnu::cold]] static bool IsKindLocked(u32 guest_va, RecordKind kind) {
+  RecordKind found;
+  return LookupLocked(guest_va, &found) && found == kind;
+}
+
+bool IsKind(u32 guest_va, RecordKind kind) {  // port 1439
+  const int fast = Fast(guest_va);
+  if (fast < 0) [[unlikely]]
+    return IsKindLocked(guest_va, kind);
+  return u32(fast & kKindMask) == u32(kind) + 1;
 }
 
 void MarkOwned(u32 guest_va, bool owned) {

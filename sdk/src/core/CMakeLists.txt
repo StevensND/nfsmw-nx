@@ -7,6 +7,7 @@ add_library(rexcore OBJECT
     bit_stream.cpp
     byte_stream.cpp
     clock.cpp
+    cold_sort.cpp
     cvar.cpp
     exception_handler.cpp
     filesystem.cpp
@@ -78,7 +79,6 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         clock_posix.cpp
         dbg_posix.cpp
         filesystem_posix.cpp          # patched: 64-bit off_t without *64 variants
-        math_gcc.cpp
         platform/console_posix.cpp
         platform/env_posix.cpp
         socket_posix.cpp
@@ -91,11 +91,16 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         fixed_ctx_switch.cpp          # the way from host code into the generated code (game-code idea 267)
         quiet_calls_switch.cpp        # shared routines that leave the caller's registers alone (game-code ideas 233, 245)
         guest_memory_switch.cpp       # core: window, mirrors and protection by unmapping
+        mem_where_switch.cpp          # renut_mem_where: what a trip to the memory costs, and where things lie (port 1540)
         mapped_memory_switch.cpp      # no file mmap: read into RAM with a cap
         memory_switch.cpp             # rex::memory API on top of the core
         seh_switch.cpp                # SEH interface; faults inside SEH scopes are fatal
         switch_libc_supplement.c      # pread, pwrite and friends: newlib declares them, libnx does not
     )
+    if(REXGLUE_SWITCH_LIBRARY_CALLS)  # cmake/rexglue_switch.cmake, which has the link's --wrap for it (port 1489)
+        target_sources(rexcore PRIVATE library_calls_switch.cpp   # std::mutex and the clocks in one step each
+                                       library_text_switch.cpp)   # one printf and one scanf of each kind (port 1925)
+    endif()
 elseif(UNIX)
     # Linux and macOS/Darwin share the POSIX sources; Darwin-specific behavior
     # is selected inside them with #if defined(__APPLE__).
@@ -108,7 +113,6 @@ elseif(UNIX)
         filesystem_posix.cpp
         fiber_posix.cpp
         mapped_memory_posix.cpp
-        math_gcc.cpp
         memory_posix.cpp
         platform/console_posix.cpp
         platform/env_posix.cpp
@@ -164,6 +168,12 @@ if(REXGLUE_USE_D3D12)
 endif()
 if(REXGLUE_USE_VULKAN)
     target_compile_definitions(rexcore PUBLIC REX_HAS_VULKAN=1)
+endif()
+# Port 1491 (host code round, 2026-12-27): a Switch build without the Vulkan driver (REXGLUE_SWITCH_NVK OFF, the
+# default) says so to every unit: Renut's renderer on deko3d is its only one, so the choice of renderer and back end is
+# a constant there and nothing of the native Vulkan renderer, the emulated Xenos GPU or plume's Vulkan is linked.
+if(REXGLUE_PLATFORM_SWITCH AND NOT REXGLUE_SWITCH_NVK)
+    target_compile_definitions(rexcore PUBLIC BANJO_SWITCH_NO_VULKAN=1)
 endif()
 
 if(REXGLUE_ENABLE_TRACY)

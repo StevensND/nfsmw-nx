@@ -10,13 +10,19 @@ struct Deko3DSwapChain;
 
 namespace renut::gpu::lsfg_present {
 // Render thread, before a present: 1 when this present goes through frame generation (renut_lsfg_mode on and Renut's
-// menu closed), else 0.
-uint32_t Planned(bool unused, uint32_t swap_images);
+// menu closed, and no generator refused for the settings at this output size: port 1114), else 0.
+uint32_t Planned(uint32_t width, uint32_t height, uint32_t swap_images);
 // The present thread has presented since the last Drain (Renut must not acquire a swap image until Drain).
 bool Active();
 // Render thread, before Renut acquires a swap image itself or rebuilds the swap chain: every job presented, the present
-// queue idle, the swap interval 1 again.
+// queue idle, the swap interval the swap chain's own again (port 1113).
 void Drain();
+// Port 1116: LSFG's end, with the video device's (Video::BeginShutdown): the frames handed over so far shown, and no thread
+// presenting any more. Planned answers 0 from then on.
+void Shutdown();
+// Port 1117 (Renut's mutex held, once a present): whether this present leaves LSFG out: an overlay-only one (no frame of
+// the game's), the second in a row or later, with its key on.
+bool SkipOverlayPresent(bool overlay_only);
 // The thread that owns Renut's queue, after the frame's submit: Renut's picture in 'real' (the swap chain's size and
 // format) through the generator to the present thread (colosia-nx's presentation).
 // LSFG GPU round (2026-12-17, renut_lsfg_draw_into_history, A/B 650): Renut's picture drawn straight into the

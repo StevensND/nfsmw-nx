@@ -38,7 +38,6 @@ Target *getTargetNVC0(unsigned int chipset)
 TargetNVC0::TargetNVC0(unsigned int card) :
    Target(card < 0x110, false, card >= 0xe4)
 {
-   chipset = card;
    initOpInfo();
 }
 
@@ -53,6 +52,10 @@ TargetNVC0::TargetNVC0(unsigned int card) :
 void
 TargetNVC0::getBuiltinCode(const uint32_t **code, uint32_t *size) const
 {
+#if 1 // port 1495: TargetGM107 has its own; nothing makes a plain TargetNVC0 (Target::create)
+   *code = NULL;
+   *size = 0;
+#else
    switch (chipset & ~0xf) {
    case 0xe0:
       if (chipset < NVISA_GK20A_CHIPSET) {
@@ -71,6 +74,7 @@ TargetNVC0::getBuiltinCode(const uint32_t **code, uint32_t *size) const
       *size = sizeof(gf100_builtin_code);
       break;
    }
+#endif
 }
 
 uint32_t
@@ -78,6 +82,9 @@ TargetNVC0::getBuiltinOffset(int builtin) const
 {
    assert(builtin < NVC0_BUILTIN_COUNT);
 
+#if 1 // port 1495: as getBuiltinCode
+   return 0;
+#else
    switch (chipset & ~0xf) {
    case 0xe0:
       if (chipset < NVISA_GK20A_CHIPSET)
@@ -89,6 +96,7 @@ TargetNVC0::getBuiltinOffset(int builtin) const
    default:
       return gf100_builtin_offsets[builtin];
    }
+#endif
 }
 
 struct opProperties
@@ -278,7 +286,7 @@ TargetNVC0::getFileSize(DataFile file) const
    case FILE_GPR: {
       // banjo-nx (2026-10-19): a cap on the GPR file for this thread's compile (nv50_ir_set_banjo_gpr_cap: constant
       // 910 of the deko3d GLSL, banjo_deko3d_gpr32), else UAM_BANJO_MAX_GPR (the PC tool's occupancy tests).
-      static const int env_cap = [] { const char *e = getenv("UAM_BANJO_MAX_GPR"); return e ? atoi(e) : 0; }();
+      static const int env_cap = [] { const char *e = uam_test_env("UAM_BANJO_MAX_GPR"); return e ? atoi(e) : 0; }();
       const int cap = nv50_ir_banjo_gpr_cap() > 0 ? nv50_ir_banjo_gpr_cap() : env_cap;
       const unsigned int n = MIN2(gprs, smregs / threads);
       return cap > 0 ? MIN2(n, unsigned(cap)) : n;

@@ -25,6 +25,7 @@
 
 #include <rex/logging.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/export_records.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xmemory.h>
@@ -35,7 +36,14 @@ namespace rex::ppc {
 //=============================================================================
 // Global PPC Function Registry (for runtime ordinal lookup)
 //=============================================================================
-// Populated by static constructors from XAM_EXPORT / XBOXKRNL_EXPORT macros.
+// Populated by static constructors from XAM_EXPORT / XBOXKRNL_EXPORT macros. (Port 1926: on the Switch these are records of the program,
+// rex/ppc/export_records.h; the vector holds what a file registers itself with a PPCFuncRegistrar.)
+#if REX_EXPORT_RECORDS
+extern "C" {
+extern const char __start_rex_exports[] __attribute__((weak, visibility("hidden")));
+extern const char __stop_rex_exports[] __attribute__((weak, visibility("hidden")));
+}
+#endif
 
 inline std::vector<std::pair<const char*, PPCFunc*>>& GetPPCFuncRegistry() {
   static std::vector<std::pair<const char*, PPCFunc*>> registry;
@@ -43,6 +51,10 @@ inline std::vector<std::pair<const char*, PPCFunc*>>& GetPPCFuncRegistry() {
 }
 
 inline PPCFunc* FindPPCFuncByName(const char* name) {
+#if REX_EXPORT_RECORDS
+  if (PPCFunc* const func = detail::FindExport<PPCFunc>(__start_rex_exports, __stop_rex_exports, name))
+    return func;
+#endif
   for (auto& [n, f] : GetPPCFuncRegistry()) {
     if (std::strcmp(n, name) == 0)
       return f;
@@ -51,8 +63,10 @@ inline PPCFunc* FindPPCFuncByName(const char* name) {
 }
 
 namespace detail {
+// Port 1460 (host code round, 2026-12-27; idea 6602): the constructor out of line. 2,900 exports each had the vector's growth and
+// the registry's guard in line in the program's static initialisation (about 68 bytes an export, 20 now).
 struct PPCFuncRegistrar {
-  PPCFuncRegistrar(const char* name, PPCFunc* func) {
+  [[gnu::cold, gnu::noinline]] PPCFuncRegistrar(const char* name, PPCFunc* func) {
     GetPPCFuncRegistry().emplace_back(name, func);
   }
 };

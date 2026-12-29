@@ -23,4 +23,17 @@ inline uint64_t CapRefreshes(uint64_t frame_ns, uint64_t period_ns, bool timed) 
   return refreshes;
 }
 
+// The frames a second of a game that presents every 'interval' (D3DPRESENT_INTERVAL_*: 1 one refresh, 2 two, 4 three, 8 four; anything
+// else: at once) on the Xbox 360's 60 Hz; 0: nothing to pace. Port 1761 (svr2007-nx): 'one_refresh': one refresh is 60 too, for a
+// display that need not be a 60 Hz one (a PC's). The Switch's is, and paces that itself.
+constexpr int IntervalFps(uint32_t interval, bool one_refresh) {
+  switch (interval) {
+  case 1: return one_refresh ? 60 : 0;
+  case 2: return 30;
+  case 4: return 20;
+  case 8: return 15;
+  default: return 0;
+  }
+}
+
 }  // namespace banjo::display_sync

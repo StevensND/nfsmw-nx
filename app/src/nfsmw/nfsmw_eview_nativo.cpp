@@ -702,7 +702,7 @@ void Apagar(const PPCContext& ctx, uint64_t n, const char* que, bool de_la_traza
   const Traza& t = g_traza;
   std::string detalle;
   if (!de_la_traza) {
-    detalle = fmt::format("; al volver: r1 0x{:X} r3 0x{:X} lr 0x{:X} r12 0x{:X}", ctx.r1.u64, ctx.r3.u64, ctx.lr,
+    detalle = fmt::format("; al volver: r1 0x{:X} r3 0x{:X} lr 0x{:X} r12 0x{:X}", ctx.r1.u64, ctx.r3.u64, uint64_t(ctx.lr),
                           ctx.r12.u64);
   } else if (std::strcmp(que, "memoria distinta") == 0 && t.donde < t.s.n) {
     detalle = fmt::format("; palabra 0x{:08X}: nativa 0x{:08X}, original 0x{:08X}", t.s.dir[t.donde],

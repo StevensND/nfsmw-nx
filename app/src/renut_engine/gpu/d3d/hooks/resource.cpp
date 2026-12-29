@@ -33,10 +33,12 @@
 #include <vector>
 #include <fmt/format.h>
 #include <rex/cvar.h>
+#include <rex/latched_switch.h>  // port 1178
 #include <rex/runtime.h>
 
 #include <rex/hook.h>
 
+#include "renut_engine/gpu/ab_word.h"  // port 2027
 #include "renut_engine/gpu/banjo_renut_select.h"
 #include <rex/types.h>
 
@@ -44,6 +46,8 @@
 #include "renut_engine/gpu/render/draw.h"  // banjo-nx (2026-10-26): the Unleashed census
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"
+#include "renut_engine/gpu/d3d/header_seq.h"
+#include "renut_engine/gpu/d3d/state_census.h"  // port 1726
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/guest/guest_records.h"
 #include "renut_engine/gpu/log.h"
@@ -74,10 +78,6 @@ REX_IMPORT(__imp__MmFreePhysicalMemory, MmFreePhysicalMemory, void(u32, u32));
 REXCVAR_DEFINE_BOOL(ilomilo_physical_census, false, "Nuts&Bolts/Debug",
                     "Diagnostic: every 10 s, the D3D physical allocations still live, by size and the game's caller "
                     "(a leak's caller grows)");
-
-namespace banjo::renut_gpu {
-extern int g_ab_off_plain;  // (renut-ultimate, A/B 701 / 703)
-}  // namespace banjo::renut_gpu
 
 namespace {
 
@@ -258,64 +258,29 @@ REXCVAR_DEFINE_BOOL(renut_refcount_prefetch_two, true, "Renut",
                     "Renut's renderer: renut_refcount_prefetch_ahead asks for the next two calls' headers. A hint. "
                     "In-run A/B 718")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-struct alignas(64) RefSeq {
-  static constexpr u32 kMax = 16384;
-  u32 *cur = a, *prev = b;
-  u32 n = 0, prev_n = 0, at = 0;
-  bool prefetch = false;  // renut_refcount_prefetch_ahead, less A/B 701's off half
-  bool relaxed = false;   // renut_refcount_relaxed, less A/B 703's off half
+// Port 1405 (host code round, 2026-12-27): the list and its steps are header_seq.h's, the setters' own. The hooks' short way (the
+// QuickHooks at the end) stands for all five switches with their defaults. Any switch off: the general way, AddRef and
+// Release below, as before. Port 1643: it asks for that only when the list's step does not find the call: with a switch off
+// the step finds none (HeaderList::Short), and before Renut's first frame the lists are empty.
+struct RefSwitches {
+  bool prefetch = false;         // renut_refcount_prefetch_ahead, less A/B 701's off half
+  bool relaxed = false;          // renut_refcount_relaxed, less A/B 703's off half
   bool release_relaxed = false;  // A/B 704
-  bool hook_base = false;        // A/B 717 (and vbase below)
   bool two = false;              // A/B 718
-  bool list_once = false;        // A/B 758 (the setter line's kRound4ListLines, copied at the frame)
-  u8 *vbase = nullptr;           // (A/B 717) GuestPtr's base, for the hooks' check
-  alignas(64) u32 a[kMax] = {};
-  u32 b[kMax] = {};
+  uint8_t stay = 1;              // port 1643: 0 in A/B 1141's off half (port 1725's 2 is the setters' alone)
+  bool quick = false;            // the hooks' short way may be taken (asked only where the list has not the call)
 };
-RefSeq g_ref_seq;
-template <class T>
-[[gnu::always_inline]] inline T RelaxedGet(T &v) {
-  return std::atomic_ref<T>(v).load(std::memory_order_relaxed);
-}
-template <class T>
-[[gnu::always_inline]] inline void RelaxedSet(T &v, T x) {
-  std::atomic_ref<T>(v).store(x, std::memory_order_relaxed);
-}
-[[gnu::always_inline]] inline void RefSeqNote(u32 va, u8 *base = nullptr) {  // base: the hook's (A/B 717)
-  RefSeq &s = g_ref_seq;
-  if (!s.prefetch)
+native::HeaderWords g_ref_words;
+constinit native::HeaderList<RefSwitches, true> g_ref_seq(g_ref_words);
+// Port 1726: what the list has of a call (header_seq.h): the header's address, and one more when it is a Release.
+constexpr u32 RefEntry(u32 resource, bool up) { return up ? resource : resource + 1; }
+void RefSeqNote(u32 entry) {
+  if (!g_ref_seq.is.prefetch)
     return;
-  u32 *const cur = RelaxedGet(s.cur);
-  u32 *const prev = RelaxedGet(s.prev);
-  const u32 n = RelaxedGet(s.n), prev_n = std::min(RelaxedGet(s.prev_n), RefSeq::kMax);
-  if (n < RefSeq::kMax) {
-    if (!s.list_once || (n & 15u) == 0)  // renut-ultimate (A/B 758): at a new line only
-      __builtin_prefetch(cur + n + 16, 1);
-    RelaxedSet(cur[n], va);
-    RelaxedSet(s.n, n + 1);
-  }
-  u32 i = RelaxedGet(s.at);
-  if (!s.list_once || (i & 15u) == 0)  // (A/B 758)
-    __builtin_prefetch(prev + std::min(i + 16, RefSeq::kMax - 1));
-  if (i >= prev_n || RelaxedGet(prev[i]) != va) {  // not where the last call left off: a little either way
-    const u32 lo = i > 4 ? i - 4 : 0;
-    const u32 hi = i + 12 < prev_n ? i + 12 : prev_n;
-    u32 j = lo;
-    while (j < hi && RelaxedGet(prev[j]) != va)
-      ++j;
-    if (j >= hi) {
-      RelaxedSet(s.at, std::min(i + 1, RefSeq::kMax));
-      return;
-    }
-    i = j;
-  }
-  RelaxedSet(s.at, i + 1);
-  if (i + 1 < prev_n)
-    if (const u32 nva = RelaxedGet(prev[i + 1]); nva && nva != va)  // (the same resource again: its line is here)
-      __builtin_prefetch(base ? base + nva : GuestPtr<const u8>(nva));  // the common word, the count, a level's texture
-  if (s.two && i + 2 < prev_n)  // (A/B 718)
-    if (const u32 nva2 = RelaxedGet(prev[i + 2]); nva2 && nva2 != va)
-      __builtin_prefetch(base ? base + nva2 : GuestPtr<const u8>(nva2));
+  const auto ahead = g_ref_seq.Note(entry);
+  for (const u32 next : {ahead.next, ahead.next2})
+    if (next && (next ^ entry) > 1)  // (the same resource again: its line is here)
+      __builtin_prefetch(GuestPtr<const u8>(next), 1);  // the common word, the count (port 1643: it will be written), a level's texture
 }
 
 // lwarx/stwcx. add on a guest word; returns the old value.
@@ -824,7 +789,7 @@ u32 LockResource(u32 resource, u32 mip_lock, u32 base_address, u32 mip_address, 
                 common & 0xF, address, size, flags);
   }
   if ((common & 0xF) == 3 || (common & 0xF) == 4)
-    NoteTextureLockRange(resource, address, size);  // port 407: a tiled texture it overlaps is hashed whole
+    NoteTextureLockRange(resource, address, size, (flags & 0x10) != 0);  // port 407: a tiled texture it overlaps is hashed whole
   u32 fenced = resource;
   if ((common & 0xF) == 4 && (common & 0x40000000u) && u32(r[6]))
     fenced = r[6];  // a texture level: its texture
@@ -894,11 +859,70 @@ u32 D3DIndexBuffer_Lock_hook(u32 buffer, u32 /*offset*/, u32 /*size*/, u32 flags
 // resolves wrote are looked at (MaybeResolvedTextureVa); each resolve is read back once. Hardened: no write outside the
 // level's bytes (GetTextureDataSizes) or past the guest's physical memory; a lock while a command buffer is recorded or the
 // renderer is not up reads nothing back.
+// Port 2023 (juiced2-nx, EN07Z, 2026-12-28; renut_resolve_lock_by_memory): a lock of a resolve's memory through any header of it, of any
+// format: the texels the resolves wrote, in the layout of the header they were resolved through, for the memory is one. Nothing is
+// written when the CPU has written there since the resolve (ReadResolvedMemoryLocked). Once per resolve. False: no resolve of the
+// memory that can be read so. The way below, for a lock of the resolved texture itself, wrote all of it, also the parts no resolve had
+// written, and over what the CPU had put there since: it is left for the larger textures.
+[[gnu::noinline]] bool ReadBackResolvedMemoryForLock(u32 texture) {
+  const auto *header = GuestPtr<const d3d::BaseTexture>(texture);
+  if (!header)
+    return false;
+  const u32 page = TextureFetch::FromHeader(header->Format).BasePage();
+  auto &s = State();
+  const u32 device = native::GlobalDevice();
+  if (!MaybeResolvedMemory(page) || !s.host_ready || s.shutting_down.load(std::memory_order_acquire) ||
+      (device && IsRecordingCommandBuffer(device)))
+    return false;
+  if (device)
+    FlushDeferredVertices(device);
+  RunReadyCallbacks();
+  struct Readback {
+    ResolvedMemory memory;
+    bool done = false;
+  };
+  auto readback = std::make_shared<Readback>();
+  render_thread::Queue([readback, page] { readback->done = ReadResolvedMemoryLocked(page, readback->memory); });
+  render_thread::Drain();
+  ForgetResolvedMemory(page);
+  const ResolvedMemory &m = readback->memory;
+  if (!readback->done && !m.cpu_wrote)
+    return false;
+  ForgetResolvedTextureVa(m.texture_va);
+  ForgetResolvedTextureVa(texture);
+  if (!readback->done)
+    return true;
+  TextureFetch fetch;
+  std::memcpy(fetch.dword, m.fetch, sizeof(m.fetch));
+  const TextureLevelLayout layout = GetTextureLevelLayout(fetch, 0);
+  u32 base_bytes = 0, mip_bytes = 0;
+  GetTextureDataSizes(fetch, base_bytes, mip_bytes);
+  const u32 physical = (layout.page << 12) + layout.offset;
+  if (layout.in_tail || !layout.pitch_texels || layout.offset >= base_bytes ||
+      uint64_t(physical) + (base_bytes - layout.offset) > 0x20000000ull)
+    return true;
+  const u32 level_bytes = base_bytes - layout.offset;
+  const u32 outside = thumbnail::StoreTexels(GuestPhysicalPtr<u8>(physical), level_bytes, m.words.data(), m.width, m.x1, m.y1, m.x2, m.y2,
+                                             fetch.Endian(), [&, tiled = fetch.Tiled()](u32 x, u32 y) {
+                                               return tiled ? TiledOffset2D(x, y, layout.pitch_texels, 2)
+                                                            : (y * layout.pitch_texels + x) * 4u;
+                                             });
+  rex::memory::MarkStoreCardsAt(REX_KERNEL_MEMORY()->virtual_membase(), 0xA0000000u + physical, level_bytes);  // port 1251
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+    RGPU_INFO("[thumbnail] resolved texture {:08X} read back for a CPU lock of {:08X}, a header of its memory (page {:05X}): "
+              "[{},{},{},{}] of {}x{}, {} pixels outside the level skipped (renut_resolve_lock_by_memory)", m.texture_va, texture, page,
+              m.x1, m.y1, m.x2, m.y2, m.width, m.height, outside);
+  return true;
+}
 void ReadBackResolvedForLock(u32 texture) {
-  if (!ResolveLockReadbackOn() || !MaybeResolvedTextureVa(texture))
+  if (!ResolveLockReadbackOn())
+    return;
+  const bool own = MaybeResolvedTextureVa(texture) && FormatBitsPerPixel(LoadU32(texture + 0x20)) == 32;
+  if (ReadBackResolvedMemoryForLock(texture) || !own)
     return;
   const auto *header = GuestPtr<const d3d::BaseTexture>(texture);
-  if (!header || FormatBitsPerPixel(LoadU32(texture + 0x20)) != 32)
+  if (!header)
     return;
   const TextureFetch fetch = TextureFetch::FromHeader(header->Format);
   if (fetch.Dimension() != TextureDimension::Tex2D)
@@ -935,13 +959,15 @@ void ReadBackResolvedForLock(u32 texture) {
   readback->texture = texture;
   readback->width = width;
   readback->height = height;
-  render_thread::Queue([readback] {
-    readback->done = ReadResolvedTextureLocked(readback->texture, readback->width, readback->height, readback->words);
+  render_thread::Queue([readback] {  // (port 2023: not when another texture was resolved there later)
+    readback->done = (!ResolveLockByMemoryOn() || LastResolvedThereLocked(readback->texture)) &&
+                     ReadResolvedTextureLocked(readback->texture, readback->width, readback->height, readback->words);
   });
   render_thread::Drain();
   // Once per resolve: its next resolve notes it again (a texture freed and its address reused is not read back for a
   // resolve of the old one).
   ForgetResolvedTextureVa(texture);
+  ForgetResolvedMemory(fetch.BasePage());  // port 2023: nor through another header
   if (!readback->done || readback->words.size() < size_t(readback->width) * readback->height) {
     static std::atomic<uint32_t> failed{0};
     if (failed.fetch_add(1, std::memory_order_relaxed) < 8)
@@ -953,18 +979,14 @@ void ReadBackResolvedForLock(u32 texture) {
   // order (resolved_va_table.h GuestPixelWord).
   const u32 endian = fetch.Endian();
   const bool tiled = fetch.Tiled();
-  uint32_t outside = 0;
-  for (u32 y = 0; y < readback->height; ++y) {
-    for (u32 x = 0; x < readback->width; ++x) {
-      const u32 v = thumbnail::GuestPixelWord(readback->words[size_t(y) * readback->width + x], endian);
-      const u32 at = tiled ? TiledOffset2D(x, y, layout.pitch_texels, 2) : (y * layout.pitch_texels + x) * 4u;
-      if (uint64_t(at) + 4 > level_bytes) {
-        ++outside;
-        continue;
-      }
-      std::memcpy(dest + at, &v, 4);
-    }
-  }
+  const uint32_t outside = thumbnail::StoreTexels(dest, level_bytes, readback->words.data(), readback->width, 0, 0, readback->width,
+                                                  readback->height, endian, [&](u32 x, u32 y) {
+                                                    return tiled ? TiledOffset2D(x, y, layout.pitch_texels, 2)
+                                                                 : (y * layout.pitch_texels + x) * 4u;
+                                                  });
+  // Port 1251: the pages written, for Renut's own checks of what it made from them. (Written inside the game's own lock, by the
+  // header as the lock found it: not late, so nothing here asks whose memory it is.)
+  rex::memory::MarkStoreCardsAt(REX_KERNEL_MEMORY()->virtual_membase(), 0xA0000000u + physical, level_bytes);
   static std::atomic<uint32_t> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
     RGPU_INFO("[thumbnail] resolved texture {:08X} read back for a CPU lock: {}x{} ({}, pitch {}, endian {}), first "
@@ -1059,6 +1081,20 @@ void D3D_Lock3DSurface_hook(u32 texture, u32 level, mapped_u32 locked_box, mappe
 [[maybe_unused]] void D3D_Lock2DSurface_unused_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level,
                                                     mapped_u32 locked_rect, mapped_u32 rect, u32 flags) {
   D3D_Lock2DSurface_hook(texture, slice, level, locked_rect, rect, flags);
+}
+// Port 2051 (brazuca-nx, xsaja, 2026-12-28): at XDK 2.0.21250 the entry points above D3D_Lock2DSurface pass that argument on as well:
+// D3DLineTexture_LockRect (texture r3, unused r4, level r5, locked rect r6, rect r7, flags r8) and D3DSurface_LockRect (surface r3, unused r4,
+// locked rect r5, rect r6, flags r7). With the base's forms the game got its pBits through the wrong pointer: the peer's first start on the
+// Switch crashed on it. Bound as those above; not here.
+void D3DLineTexture_LockRect_hook(u32 texture, u32 level, mapped_u32 locked_rect, mapped_u32 rect, u32 flags);
+void D3DSurface_LockRect_hook(u32 surface, mapped_u32 locked_rect, mapped_u32 rect, u32 flags);
+[[maybe_unused]] void D3DLineTexture_LockRect_unused_hook(u32 texture, u32 /*unused*/, u32 level, mapped_u32 locked_rect,
+                                                          mapped_u32 rect, u32 flags) {
+  D3DLineTexture_LockRect_hook(texture, level, locked_rect, rect, flags);
+}
+[[maybe_unused]] void D3DSurface_LockRect_unused_hook(u32 surface, u32 /*unused*/, mapped_u32 locked_rect, mapped_u32 rect,
+                                                      u32 flags) {
+  D3DSurface_LockRect_hook(surface, locked_rect, rect, flags);
 }
 
 // The lock entry points, which only pick the texture, slice and level.
@@ -1176,6 +1212,15 @@ void DestroyGuestResource(u32 resource) {
       free_data(r[0x98 / 4]);
     break;
   default:
+    // Port 1273 (MPayne3-nx, 2026-12-26): types 10 to 12 of a late XDK, which leaked. Renut makes none of them.
+    if (constexpr bool late = d3d::kLateDestroyTypes; late) {
+      if (const d3d::late::DestroyWords words = d3d::late::DestroyWordsOf(common & 0xF, late); words.physical) {
+        wait();
+        free_data(r[words.physical / 4]);
+        if (const u32 header = words.header ? u32(r[words.header / 4]) : 0u; header && !owned)
+          GameXMemFree(header, kAllocHeader);
+      }
+    }
     break;
   }
   if (owned)
@@ -1210,8 +1255,16 @@ void D3DResource_Destroy_hook(u32 resource) {
   switch (kind) {
   case RecordKind::VertexShader:
   case RecordKind::PixelShader:
-    if (auto *shader = FindRecord<ShaderRecord>(resource, kind))
+    if (auto *shader = FindRecord<ShaderRecord>(resource, kind)) {
+      // Port 1572 (tabletennis-nx, 2026-12-11; its hand-off of 2026-12-27, reworked): a shader whose destroy is queued already is
+      // not queued again. A run of 740 s crashed destroying one twice on the render thread: the game's effect pass keeps references
+      // of its own in line, and the count reached 0 a second time before the first destroy ran. The mark goes with the record.
+      if (__atomic_exchange_n(&shader->destroy_queued, uint8_t(1), __ATOMIC_ACQ_REL)) [[unlikely]] {
+        RGPU_WARN("Shader record {:#010x} released to 0 again before its destroy ran: destroyed once", resource);
+        break;
+      }
       render_thread::QueueUnlocked([shader] { DestroyShaderRecord(shader); });
+    }
     break;
   case RecordKind::VertexDeclaration:
     if (auto *declaration = FindRecord<VertexDeclarationRecord>(resource, kind))
@@ -1257,12 +1310,13 @@ bool IsTextureLevel(u32 common) {
 
 // ULONG D3DResource_AddRef(D3DResource*) [0x821D7DB0]: a texture level's first
 // reference is also one on its texture.
-u32 AddRef(u32 resource) {
+u32 AddRef(u32 resource, bool noted = false) {  // noted: in the refcount list already (port 1405)
   if (!GuestPtr<u8>(resource))
     return 0;
-  RefSeqNote(resource);  // renut-ultimate (A/B 701)
+  if (!noted)
+    RefSeqNote(RefEntry(resource, true));  // renut-ultimate (A/B 701)
   u32 count;
-  if (g_ref_seq.relaxed) {  // renut-ultimate (A/B 703): no barrier, as the 360's InterlockedIncrement
+  if (g_ref_seq.is.relaxed) {  // renut-ultimate (A/B 703): no barrier, as the 360's InterlockedIncrement
     std::atomic_ref<u32> word(*GuestPtr<u32>(resource + 4));
     u32 raw = word.load(std::memory_order_relaxed);
     while (!word.compare_exchange_weak(raw, __builtin_bswap32(__builtin_bswap32(raw) + 1u), std::memory_order_relaxed)) {
@@ -1278,12 +1332,13 @@ u32 AddRef(u32 resource) {
 
 // ULONG D3DResource_Release(D3DResource*) [0x821D7C20]: the last release
 // destroys it, and a texture level's releases its texture.
-u32 Release(u32 resource) {
+u32 Release(u32 resource, bool noted = false) {
   if (!GuestPtr<u8>(resource))
     return 0;
-  RefSeqNote(resource);  // renut-ultimate (A/B 701)
+  if (!noted)
+    RefSeqNote(RefEntry(resource, false));  // renut-ultimate (A/B 701)
   u32 count;
-  if (g_ref_seq.release_relaxed) {  // renut-ultimate (A/B 704): no barrier, as the 360's InterlockedDecrement
+  if (g_ref_seq.is.release_relaxed) {  // renut-ultimate (A/B 704): no barrier, as the 360's InterlockedDecrement
     std::atomic_ref<u32> word(*GuestPtr<u32>(resource + 4));
     u32 raw = word.load(std::memory_order_relaxed);
     while (!word.compare_exchange_weak(raw, __builtin_bswap32(__builtin_bswap32(raw) - 1u), std::memory_order_relaxed)) {
@@ -1468,7 +1523,7 @@ void Get2DSurfaceDesc(u32 texture, u32 level, mapped_u32 desc) {
     return;
   const LevelSize layout = LevelLayout(texture, level);
   desc[0] = HeaderFormat(texture);
-  desc[1] = ResourceType(texture);
+  desc[1] = d3d::early::TextureTypeOut(ResourceType(texture), d3d::kEarlyTextureTypes);  // port 1107
   desc[2] = 0u;  // Usage
   desc[3] = 0u;  // Pool
   desc[5] = 0u;  // MultiSampleQuality
@@ -1483,7 +1538,7 @@ void Get3DSurfaceDesc(u32 texture, u32 level, mapped_u32 desc) {
     return;
   const LevelSize layout = LevelLayout(texture, level);
   desc[0] = HeaderFormat(texture);
-  desc[1] = ResourceType(texture);
+  desc[1] = d3d::early::TextureTypeOut(ResourceType(texture), d3d::kEarlyTextureTypes);  // port 1107
   desc[2] = 0u;
   desc[3] = 0u;
   desc[4] = layout.width;
@@ -1616,7 +1671,7 @@ u32 D3DDevice_CreateIndexBuffer_hook(u32 length, u32 usage, u32 format) {
   const u32 header = AllocHeader(0x20);
   if (!header)
     return 0;
-  u32 common = (format << 29) | 0x100002u;
+  u32 common = (d3d::early::IndexFormat(format, d3d::kEarlyIndexFormats) << 29) | 0x100002u;  // port 1107
   if (usage & 4)
     common |= 0x200000u;
   if (usage & 0x200)
@@ -1828,6 +1883,7 @@ void SetTextureHeader(u32 type, u32 width, u32 height, u32 depth, u32 levels, u3
 //     UINT Levels, DWORD Usage, D3DFORMAT, D3DPOOL, D3DRESOURCETYPE) [0x8263EA68]
 u32 D3DDevice_CreateTexture_hook(u32 width, u32 height, u32 depth, u32 levels, u32 usage,
                                  u32 format, u32 /*pool*/, u32 type) {
+  type = d3d::early::TextureTypeIn(type, d3d::kEarlyTextureTypes);  // port 1107
   const u32 header = AllocHeader(0x34);
   if (!header)
     return 0;
@@ -1947,6 +2003,7 @@ void SetTextureHeader_hook(u32 type, u32 width, u32 height, u32 depth, u32 level
   if (UnleashedCensusOn())
     NoteHookResource(texture, 4);  // banjo-nx (2026-10-26)
   u32 b = 0, m = 0;
+  type = d3d::early::TextureTypeIn(type, d3d::kEarlyTextureTypes);  // port 1107
   SetTextureHeader(type, width, height, depth, levels, usage, format, packing, border, exp_adjust,
                    pitch, texture, b, m);
   if (base_size)
@@ -2008,43 +2065,104 @@ u32 D3DResource_AddRef_hook(u32 resource) {
 u32 D3DResource_Release_hook(u32 resource) {
   return Release(resource);
 }
-// renut-ultimate (2026-12-18, A/B 717): AddRef's usual case (the count not 1 after it: no texture to reach) through the
-// hook's guest base when it is GuestPtr's; anything else through AddRef. The same count, the same word.
-[[gnu::always_inline]] inline bool AddRefAtBase(u8 *base, u32 resource, u32 &count) {
-  const RefSeq &s = g_ref_seq;
-  if (!(s.hook_base && base == s.vbase && resource && s.relaxed))
-    return false;
-  RefSeqNote(resource, base);
-  std::atomic_ref<u32> word(*reinterpret_cast<u32 *>(base + resource + 4));
-  u32 raw = word.load(std::memory_order_relaxed);
-  if (__builtin_bswap32(raw) + 1u == 1u)  // the first reference: a texture level's reaches its texture (AddRef)
-    return false;
-  while (!word.compare_exchange_weak(raw, __builtin_bswap32(__builtin_bswap32(raw) + 1u), std::memory_order_relaxed)) {
-    if (__builtin_bswap32(raw) + 1u == 1u)
-      return false;
-  }
-  count = __builtin_bswap32(raw) + 1u;
-  return true;
+// Port 1405 (host code round, 2026-12-27; renut-ultimate's A/B 717 before it): the usual AddRef and Release, whole in the hook: the
+// header list's step, then the count through the hook's guest base. Never the first reference (a texture level's reaches
+// its texture) or the last one (Release destroys): those go to the general functions, noted already. The same count, the
+// same word, no barrier (A/B 703, 704).
+// What the short way leaves to them (its last call: the hook needs no frame). 'noted': the list has the call already.
+template <bool Up>
+[[gnu::noinline]] void GeneralRefCount(PPCContext &ctx, u32 resource, bool noted) {
+  ctx.r3.u64 = Up ? AddRef(resource, noted) : Release(resource, noted);
 }
-// Release's usual case (not the last reference) the same way; the last one through Release.
-[[gnu::always_inline]] inline bool ReleaseAtBase(u8 *base, u32 resource, u32 &count) {
-  const RefSeq &s = g_ref_seq;
-  if (!(s.hook_base && base == s.vbase && resource && s.release_relaxed))
-    return false;
-  std::atomic_ref<u32> word(*reinterpret_cast<u32 *>(base + resource + 4));
-  u32 raw = word.load(std::memory_order_relaxed);
-  if (__builtin_bswap32(raw) == 1u)  // the last one: Release destroys
-    return false;
-  RefSeqNote(resource, base);
-  while (!word.compare_exchange_weak(raw, __builtin_bswap32(__builtin_bswap32(raw) - 1u), std::memory_order_relaxed)) {
-    if (__builtin_bswap32(raw) == 1u)
-      return false;  // (no note twice: a hint's list may hold it twice)
-  }
-  count = __builtin_bswap32(raw) - 1u;
+// Port 1643 (speed round, 2026-12-27): 45 instructions -> 27. The header is asked for as one that will be written (prfm pstl1keep):
+// the count is, and a line another core has too (the helpers read ahead of this thread) had to be taken from it at the
+// store, which this thread waits for: 6 of Release's 11 samples stood there. The count's new value is kept from the loop.
+// Port 1724 (speed round, 2026-12-27; A/B 1143): the count comes first and the list after it. An exclusive store is not done ahead:
+// it waits for every load before it, and those were the list's places and its entry, lines the game's code between two calls pushes
+// out of the first cache (34 of 127 samples of both hooks stood at them, run C74_AB). Behind the count they are waited for while
+// the game's code goes on. The same count and the same list; the list is a hint, so nothing asks which of the two was first.
+// SetterHot::count_first says that every switch has its default (RefSwitches::quick), on a line every setter reads; without it
+// the order is the old one, below, which asks for the switches as before.
+#if defined(__SWITCH__)
+// One reference more or less on the resource at 'at' (its count is the second word); false, and nothing done: the first or the last.
+template <bool Up>
+[[gnu::always_inline]] inline bool CountReference(uint8_t *at, u64 *now) {
+  u32 *const word = reinterpret_cast<u32 *>(at) + 1;
+  u32 raw, failed;
+  u64 count;  // (its w register is written: the upper half is 0)
+  if constexpr (Up)
+    asm goto("1: ldxr %w[raw], %[word]\n"
+             "   cbz %w[raw], %l[edge]\n"
+             "   rev %w[count], %w[raw]\n"
+             "   add %w[count], %w[count], #1\n"
+             "   rev %w[raw], %w[count]\n"
+             "   stxr %w[failed], %w[raw], %[word]\n"
+             "   cbnz %w[failed], 1b\n"
+             : [raw] "=&r"(raw), [count] "=&r"(count), [failed] "=&r"(failed), [word] "+Q"(*word)::: edge);
+  else
+    asm goto("1: ldxr %w[raw], %[word]\n"
+             "   rev %w[count], %w[raw]\n"
+             "   subs %w[count], %w[count], #1\n"
+             "   b.eq %l[edge]\n"
+             "   rev %w[raw], %w[count]\n"
+             "   stxr %w[failed], %w[raw], %[word]\n"
+             "   cbnz %w[failed], 1b\n"
+             : [raw] "=&r"(raw), [count] "=&r"(count), [failed] "=&r"(failed), [word] "+Q"(*word):: "cc" : edge);
+  *now = count;
   return true;
+edge:
+  return false;
+}
+// A call the last frame's list does not have where it stands, counted already: noted, and its place looked for.
+[[gnu::noinline]] void NoteLostReference(u32 entry) {
+  state_census::Add(state_census::kRefLooked);
+  RefSeqNote(entry);
+}
+#endif
+template <bool Up>
+[[gnu::always_inline]] inline bool QuickRefCount(PPCContext &ctx, uint8_t *base) {
+#if defined(__SWITCH__)
+  const u32 resource = ctx.r3.u32;
+  u64 count;
+  u32 ahead;
+  if (native::g_setter_hot.count_first && resource) [[likely]] {
+    if (!CountReference<Up>(base + resource, &count)) [[unlikely]] {
+      GeneralRefCount<Up>(ctx, resource, false);  // (it notes the call)
+      return true;
+    }
+    ctx.r3.u64 = count;
+    state_census::Add(state_census::kRefCalls);
+    auto *list = &g_ref_seq;
+    asm("" : "+r"(list));  // (its address made once)
+    if (!list->Step(RefEntry(resource, Up), &ahead)) [[unlikely]] {
+      NoteLostReference(RefEntry(resource, Up));
+      return true;
+    }
+    __builtin_prefetch(base + ahead, 1);  // the common word, the count, a level's texture (0 at the list's end: no fault, a hint)
+    return true;
+  }
+  auto *list = &g_ref_seq;
+  asm("" : "+r"(list));
+  if (!resource || !list->Step(RefEntry(resource, Up), &ahead)) [[unlikely]] {
+    if (!list->is.quick)
+      return false;  // (a switch off, or not Renut's renderer: the hook asks)
+    GeneralRefCount<Up>(ctx, resource, false);  // it looks for the place in the list
+    return true;
+  }
+  __builtin_prefetch(base + ahead, 1);
+  if (!CountReference<Up>(base + resource, &count)) [[unlikely]] {
+    GeneralRefCount<Up>(ctx, resource, true);
+    return true;
+  }
+  ctx.r3.u64 = count;
+  return true;
+#else
+  (void)ctx, (void)base;
+  return false;
+#endif
 }
 u32 D3DResource_GetType_hook(u32 resource) {
-  return ResourceType(resource);
+  return d3d::early::TextureTypeOut(ResourceType(resource), d3d::kEarlyTextureTypes);  // port 1107
 }
 
 } // namespace
@@ -2060,30 +2178,63 @@ u32 CreateTexture(u32 width, u32 height, u32 depth, u32 levels, u32 usage, u32 f
   return D3DDevice_CreateTexture_hook(width, height, depth, levels, usage, format, pool, type);
 }
 
+// Port 1405 (host code round, 2026-12-27): the switches follow from keys read once, the A/B target and the setter line's bit alone,
+// so they are worked out when one of the last two is another than at the frame before (RefSeqFrame), not at every Swap.
+[[gnu::cold, gnu::noinline]] static void RefreshRefSwitches(int ab, bool list_once) {
+  RefSwitches &w = g_ref_seq.is;
+  static std::atomic<int8_t> prefetch_key_slot{0};  // port 1178
+  const bool prefetch_key =
+      ::rex::LatchedFlag(prefetch_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_prefetch_ahead)); });
+  static std::atomic<int8_t> relaxed_key_slot{0};  // port 1178
+  const bool relaxed_key =
+      ::rex::LatchedFlag(relaxed_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_relaxed)); });
+  w.prefetch = prefetch_key && !banjo::renut_gpu::H30AbOff(ab, 701);
+  w.relaxed = relaxed_key && !banjo::renut_gpu::H30AbOff(ab, 703);
+  static std::atomic<int8_t> release_key_slot{0};  // port 1178
+  const bool release_key =
+      ::rex::LatchedFlag(release_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_release_relaxed)); });
+  static std::atomic<int8_t> base_key_slot{0};  // port 1178
+  const bool base_key = ::rex::LatchedFlag(base_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_hook_base)); });
+  static std::atomic<int8_t> two_key_slot{0};  // port 1178
+  const bool two_key = ::rex::LatchedFlag(two_key_slot, [] { return bool(REXCVAR_GET(renut_refcount_prefetch_two)); });
+  w.release_relaxed = release_key && !banjo::renut_gpu::H30AbOff(ab, 704);
+  w.two = two_key && !banjo::renut_gpu::H30AbOff(ab, 718);
+  w.stay = ab != 1141 ? 1 : 0;  // port 1643
+  const bool hook_base = base_key && !banjo::renut_gpu::H30AbOff(ab, 717);
+  // Port 1405: the short way with everything on (and where one guest base serves every address: not Windows, which has none).
+  w.quick = hook_base && list_once && w.prefetch && w.relaxed && w.release_relaxed && w.two;
+  g_ref_seq.Short(w.quick);
+  native::g_setter_hot.count_first = w.quick && ab != 1143;  // port 1724
+}
 // renut-ultimate (2026-12-18, A/B 701 / 703): the refcount sequence a frame on, and its switches, at the Swap.
 void RefSeqFrame() {
-  RefSeq &s = g_ref_seq;
-  static const bool prefetch_key = REXCVAR_GET(renut_refcount_prefetch_ahead);
-  static const bool relaxed_key = REXCVAR_GET(renut_refcount_relaxed);
-  s.prefetch = prefetch_key && !banjo::renut_gpu::H30AbOff(banjo::renut_gpu::g_ab_off_plain, 701);
-  s.relaxed = relaxed_key && !banjo::renut_gpu::H30AbOff(banjo::renut_gpu::g_ab_off_plain, 703);
-  static const bool release_key = REXCVAR_GET(renut_refcount_release_relaxed);
-  static const bool base_key = REXCVAR_GET(renut_refcount_hook_base);
-  static const bool two_key = REXCVAR_GET(renut_refcount_prefetch_two);
-  s.release_relaxed = release_key && !banjo::renut_gpu::H30AbOff(banjo::renut_gpu::g_ab_off_plain, 704);
-  s.hook_base = base_key && !banjo::renut_gpu::H30AbOff(banjo::renut_gpu::g_ab_off_plain, 717);
-  s.two = two_key && !banjo::renut_gpu::H30AbOff(banjo::renut_gpu::g_ab_off_plain, 718);
-  s.vbase = GuestPtr<u8>(1) - 1;  // (A/B 717) GuestPtr's base
-  s.list_once = (renut::gpu::native::g_setter_hot.round4 & renut::gpu::native::kRound4ListLines) != 0;  // (A/B 758)
-  u32 *const t = RelaxedGet(s.prev);
-  RelaxedSet(s.prev, RelaxedGet(s.cur));
-  RelaxedSet(s.cur, t);
-  RelaxedSet(s.prev_n, std::min(RelaxedGet(s.n), RefSeq::kMax));
-  RelaxedSet(s.n, 0u);
-  RelaxedSet(s.at, 0u);
+  static int seen_ab = -1;
+  static bool seen_lines = false;
+  const int ab = banjo::renut_gpu::g_ab_off_plain;
+  const bool list_once = (native::g_setter_hot.round4 & native::kRound4ListLines) != 0;  // (A/B 758)
+  if (ab != seen_ab || list_once != seen_lines) [[unlikely]] {
+    RefreshRefSwitches(ab, list_once);
+    seen_ab = ab;
+    seen_lines = list_once;
+  }
+  g_ref_seq.Frame();
 }
 
 } // namespace renut::gpu::native
+
+// Port 1405: the two hooks' short way.
+namespace banjo::renut_gpu {
+template <>
+struct QuickHook<D3DResource_AddRef_hook> {
+  static constexpr bool kHas = true;
+  [[gnu::always_inline]] static bool Run(PPCContext &ctx, uint8_t *base) { return QuickRefCount<true>(ctx, base); }
+};
+template <>
+struct QuickHook<D3DResource_Release_hook> {
+  static constexpr bool kHas = true;
+  [[gnu::always_inline]] static bool Run(PPCContext &ctx, uint8_t *base) { return QuickRefCount<false>(ctx, base); }
+};
+}  // namespace banjo::renut_gpu
 
 BANJO_RENUT_HOOK(sub_824D23F8, D3DDevice_CreateSurface_hook);  // D3DDevice_CreateSurface  // katamari-nx: N&B sub_8263EB88, D3DDevice_CreateSurface: InitializePresentationParameters calls it twice for the auto surfaces, as N&B's; sig 0.61/0.41
 BANJO_RENUT_HOOK(sub_824DB028, D3DResource_Destroy_hook);  // D3DResource_Destroy  // katamari-nx: N&B sub_821D7A00, D3DResource_Destroy: HiZ owner 0x8315E830 (N&B 0x82E108A0), VdGlobalDevice record 0x82000750; sig 0.59/0.33
@@ -2101,14 +2252,8 @@ BANJO_RENUT_HOOK(sub_824D2148, D3DLineTexture_LockRect_hook);  // D3DLineTexture
 BANJO_RENUT_HOOK(sub_824D25B8, D3DSurface_LockRect_hook);  // D3DSurface_LockRect  // katamari-nx: N&B sub_8263ECF0, signature 1.00 (next 0.86)
 BANJO_RENUT_HOOK(sub_824D2620, D3DVolume_LockBox_hook);  // D3DVolume_LockBox  // katamari-nx: N&B sub_8263ED58, signature 1.00 (next 0.86)
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263EA48, D3D_Lock3DSurface_hook);  // D3D_Lock3DSurface_Thunk  // katamari-nx: not hooked (D3D_Lock3DSurface_Thunk: as above)
-BANJO_RENUT_HOOK_RAW(sub_824DB550) {  // renut-ultimate (A/B 717): D3DResource_AddRef_hook through the hook's base
-  u32 count;
-  ctx.r3.u64 = AddRefAtBase(base, ctx.r3.u32, count) ? count : D3DResource_AddRef_hook(ctx.r3.u32);
-}  // D3DResource_AddRef  // katamari-nx: N&B sub_821D7DB0, signature 1.00 (next 0.78)
-BANJO_RENUT_HOOK_RAW(sub_824DB5C8) {  // renut-ultimate (A/B 717): D3DResource_Release_hook through the hook's base
-  u32 count;
-  ctx.r3.u64 = ReleaseAtBase(base, ctx.r3.u32, count) ? count : D3DResource_Release_hook(ctx.r3.u32);
-}  // D3DResource_Release  // katamari-nx: N&B sub_821D7C20, signature 1.00 (next 0.78)
+BANJO_RENUT_HOOK(sub_824DB550, D3DResource_AddRef_hook);  // D3DResource_AddRef  // katamari-nx: N&B sub_821D7DB0, signature 1.00 (next 0.78)
+BANJO_RENUT_HOOK(sub_824DB5C8, D3DResource_Release_hook);  // D3DResource_Release  // katamari-nx: N&B sub_821D7C20, signature 1.00 (next 0.78)
 BANJO_RENUT_HOOK(sub_824DAF98, D3DResource_GetType_hook);  // D3DResource_GetType  // katamari-nx: N&B sub_821D7630, signature 1.00 (next 0.25)
 BANJO_RENUT_HOOK(sub_824D2520, D3DSurface_GetDesc_hook);  // D3DSurface_GetDesc  // katamari-nx: N&B sub_821D77C0, signature 1.00 (next 0.43)
 BANJO_RENUT_HOOK(sub_824D25D8, D3DVolume_GetDesc_hook);  // D3DVolume_GetDesc  // katamari-nx: N&B sub_8263ED10, signature 1.00 (next 0.67)

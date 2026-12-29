@@ -204,6 +204,16 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
   }
 }
 
+// Port 1298: ntdll's NtQueryEvent, as Xenia Canary asks for an event's state. Null: this Windows has none.
+using NtQueryEventFn = LONG(NTAPI*)(HANDLE event, int information_class, void* information, ULONG size, ULONG* out_size);
+static NtQueryEventFn NtQueryEventOfNtdll() {
+  static const NtQueryEventFn function = [] {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll ? reinterpret_cast<NtQueryEventFn>(GetProcAddress(ntdll, "NtQueryEvent")) : nullptr;
+  }();
+  return function;
+}
+
 class Win32Event : public Win32Handle<Event> {
  public:
   explicit Win32Event(HANDLE handle) : Win32Handle(handle) {}
@@ -211,6 +221,18 @@ class Win32Event : public Win32Handle<Event> {
   void Set() override { SetEvent(handle_); }
   void Reset() override { ResetEvent(handle_); }
   void Pulse() override { PulseEvent(handle_); }
+  bool ReadState(bool* out_signaled) override {  // port 1298
+    struct {  // EVENT_BASIC_INFORMATION
+      LONG type;
+      LONG state;
+    } information = {};
+    const NtQueryEventFn query = NtQueryEventOfNtdll();
+    if (!query || query(handle_, 0, &information, sizeof(information), nullptr) < 0) {
+      return false;
+    }
+    *out_signaled = information.state != 0;
+    return true;
+  }
 };
 
 std::unique_ptr<Event> Event::CreateManualResetEvent(bool initial_state) {
@@ -427,6 +449,12 @@ class Win32Thread : public Win32Handle<Thread> {
     }
     if (out_previous_suspend_count) {
       *out_previous_suspend_count = result;
+    }
+    // Port 1822: SuspendThread only asks; the thread may run on for a moment. Asked for its registers, the kernel answers once it stands.
+    if (GetThreadId(handle_) != GetCurrentThreadId()) {
+      CONTEXT context;
+      context.ContextFlags = CONTEXT_CONTROL;
+      GetThreadContext(handle_, &context);
     }
     return true;
   }

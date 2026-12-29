@@ -24,6 +24,8 @@
 // Only the syscall header: switch.h drags typedefs that collide with rex.
 extern "C" {
 #include <switch/types.h>
+#include <switch/kernel/svc.h>  // port 2014
+#include <switch/runtime/env.h>
 
 // banjo-nx (2026-10-27): the system core (core/threading_switch.cpp).
 extern "C" int RexSwitchInitSystemCore(void);
@@ -31,6 +33,10 @@ extern "C" unsigned RexSwitchProcessCoreMask(void);
 extern "C" int RexSwitchSystemCoreMode(void);
 extern "C" unsigned RexSwitchAppCoreMask(void);
 extern "C" int RexSwitchEnsureForwarderNpdm(void);
+// libnx's thread slots (declared here for the reason above), for CheckThreadSlots.
+s32 threadTlsAlloc(void (*destructor)(void*));
+void threadTlsSet(s32 slot, void* value);
+void threadTlsFree(s32 slot);
 // libnx runtime internals used for the exit below.
 extern u32 __nx_applet_exit_mode;
 
@@ -140,6 +146,26 @@ namespace {
 
 }  // namespace
 
+// Port 1048 (Transformers3DOTM-NX, 2026-12-26): the thread slots every pthread key lives in (thread_local with a destructor, the C++
+// exceptions' state, the guest's own) are at 0x180 of the thread's TLS region in the libnx this port is built with. An older one (4.9)
+// has them at 0x108, which the system writes since Horizon 21: garbage in them, crashes at a thread's end and inside exceptions, which cost
+// that port four versions. A build with such a libnx says so in the log; nothing else depends on it.
+static void CheckThreadSlots() {
+  const s32 slot = threadTlsAlloc(nullptr);
+  if (slot < 0)
+    return;
+  u8* region;
+  __asm__("mrs %0, tpidrro_el0" : "=r"(region));
+  int mark;
+  threadTlsSet(slot, &mark);
+  const bool as_expected = *reinterpret_cast<void* volatile*>(region + 0x180 + 8 * slot) == &mark;
+  threadTlsSet(slot, nullptr);
+  threadTlsFree(slot);
+  if (!as_expected)
+    REXLOG_ERROR("Switch: this build's libnx keeps its thread slots somewhere else than at 0x180 of the TLS region: on Horizon 21 and "
+                 "later an old libnx's slots are overwritten by the system (crashes at thread exits). Build with devkitPro's current libnx");
+}
+
 int main(int argc, char* argv[]) {
   RexBootMarkInit(argc, argv);
   RexBootMark("main");
@@ -149,6 +175,7 @@ int main(int argc, char* argv[]) {
   RexBootMark("cvars");
   rex::InitLoggingEarly();
   RexBootMark("logging early");
+  CheckThreadSlots();
   // banjo-nx (2026-10-27): the system core (NetherSX2_nx's 4-core mode; core/threading_switch.h), once the cvars are
   // read and before any thread of ours starts; the main thread leaves it.
   {
@@ -156,6 +183,14 @@ int main(int argc, char* argv[]) {
     RexSwitchEnsureForwarderNpdm();  // banjo-nx (2026-10-27): the forwarder's four-core NPDM (render thread logs it)
     REXLOG_INFO("Switch: process cores 0x{:X}; system core {} (banjo_system_core {}; game threads on 0x{:X})",
                 RexSwitchProcessCoreMask(), system_core, RexSwitchSystemCoreMode(), RexSwitchAppCoreMask());
+    // Port 2014 (scconv-nx, 2026-12-22): the program this one runs in place of, and the loader: whether core 3 is there depends on how the
+    // game was started alone.
+    u64 program = 0;
+    if (R_FAILED(svcGetInfo(&program, 18 /* InfoType_ProgramId */, 0xFFFF8001u /* this process */, 0)))
+      program = 0;
+    const char* loader = envGetLoaderInfo();
+    REXLOG_INFO("Switch: started in place of program {:016X}, loader \"{}\"", uint64_t(program),
+                loader ? std::string(loader, strnlen(loader, size_t(envGetLoaderInfoSize()))) : std::string("none named"));
   }
 
   int result;

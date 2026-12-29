@@ -13,6 +13,9 @@ include_guard(GLOBAL)
 set(_REXGLUE_SWITCH_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}" CACHE INTERNAL "rexglue switch cmake dir")
 # ssasr-nx (2026-11-25; renut-ultimate): nacptool through rexglue_nacp.cmake, with no shell between (a title with "&").
 option(REXGLUE_NACP_SCRIPT "nacptool through rexglue_nacp.cmake, no shell (a title with an &)" ON)
+# OFF: every std::mutex and clock call is the library's (sdk/src/core/CMakeLists.txt leaves the files out too), and newlib's second
+# printf and scanf come back (port 1925).
+option(REXGLUE_SWITCH_LIBRARY_CALLS "std::mutex and the C++ clocks in one step each (port 1489, library_calls_switch.cpp)" ON)
 option(DMC_NACP_UTF8 "The NRO's title, author and version in UTF-8 (patch_nacp_utf8.py after nacptool)" ON)
 
 # banjo-nx (2026-10-20): the Switch build without the Vulkan driver (the user's request: deko3d only).
@@ -26,13 +29,11 @@ if(NOT TARGET rex::switch_libs)
     target_link_directories(rexglue_switch_libs INTERFACE
         "${DEVKITPRO}/portlibs/switch/lib"
         "${DEVKITPRO}/libnx/lib")
-    # renut-ultimate (2026-11-20, port 194; TFU-nx's of 2026-11-12, via S4ep1-nx): libzstd only when the switch-zstd
-    # portlib is installed. Nothing here needs it (Renut decompresses with its own copy, renut_zstd), and -lzstd with
-    # no library stops the link.
-    if(EXISTS "${DEVKITPRO}/portlibs/switch/lib/libzstd.a")
-        target_link_libraries(rexglue_switch_libs INTERFACE zstd)
-    endif()
-    # Port 901 (ncaa14-nx, 2026-12-08): libz the same way (only with the switch-zlib portlib).
+    # Port 1495 (host code round, 2026-12-27): no libzstd. Without NVK nothing here needs devkitPro's (Renut has its own copy,
+    # renut_zstd), and with it on the line (port 194: when the switch-zstd portlib is installed) the program took that one.
+    # Port 901 (ncaa14-nx, 2026-12-08): libz the same way (only with the switch-zlib portlib): without NVK nothing links
+    # zlib, and a devkitPro without switch-zlib stopped the link at "cannot find -lz". With the portlib it is linked as
+    # before; without it, a link that really needed zlib says "undefined reference" instead of "-lz".
     if(EXISTS "${DEVKITPRO}/portlibs/switch/lib/libz.a")
         target_link_libraries(rexglue_switch_libs INTERFACE z)
     endif()
@@ -56,6 +57,8 @@ if(NOT TARGET rexglue_switch_startup)
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_vulkan_stubs.c"
         # kameo-nx (2026-11-05): the NRO's code on 2 MB blocks.
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_code_blocks.cpp"
+        # Port 1018 (sims3-nx): a relaunch, or an exit to the dashboard, through the system.
+        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_restart.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_perf.cpp"
         # FPS and resolution for the console overlays (SaltyNX) and Reverse-NX reading.
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_saltynx.cpp"
@@ -71,6 +74,8 @@ if(NOT TARGET rexglue_switch_startup)
     target_link_options(rexglue_switch_startup INTERFACE
         "LINKER:--wrap=threadCreate,--wrap=threadClose"
         "LINKER:--wrap=nvFenceWait,--wrap=nvGpuChannelKickoff,--wrap=nvMapCreate"
+        # Port 1280 (nfsmw-nx): how many NvMaps are alive (switch_perf.cpp).
+        "LINKER:--wrap=nvMapClose"
         "LINKER:--wrap=nvAddressSpaceAllocFixed,--wrap=nvioctlNvhostAsGpu_MapBufferEx"
         "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=bqDequeueBuffer"
         # renut-ultimate (2026-11-16, port 145): async present (switch_perf.cpp, banjo_async_present).
@@ -79,6 +84,15 @@ if(NOT TARGET rexglue_switch_startup)
         # blur-nx (2026-11-23, the boot crash): deko3d's aborts write rex_crash.log and leave a record on the stack
         # (switch_perf.cpp, __wrap_diagAbortWithResult).
         "LINKER:--wrap=diagAbortWithResult")
+    if(REXGLUE_SWITCH_LIBRARY_CALLS)  # port 1489: std::mutex in one step (sdk/src/core/library_calls_switch.cpp)
+        target_link_options(rexglue_switch_startup INTERFACE
+            "LINKER:--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock,--wrap=pthread_mutex_trylock"
+            "LINKER:--wrap=pthread_cond_signal,--wrap=pthread_cond_broadcast"  # port 1698: a notify with nobody waiting
+            "LINKER:--wrap=pthread_cond_wait"  # port 1699: a wait in one step
+            "LINKER:--wrap=eventWait"  # port 1698: a wait for one event (libnx's own callers too)
+            # Port 1925: newlib's second printf and scanf (without floating point) and its wide strftime: library_text_switch.cpp.
+            "LINKER:--wrap=_svfiprintf_r,--wrap=_vfiprintf_r,--wrap=__ssvfiscanf_r,--wrap=__svfiscanf_r,--wrap=wcsftime")
+    endif()
 endif()
 
 function(rexglue_switch_configure_target target_name)

@@ -165,7 +165,7 @@ const char* const kCodigos[blur::kMenuLanguages] = {"en", "fr", "de", "it", "es"
                                                    "ru", "pt", "ja", "ko", "zh-Hans", "zh-Hant"};
 
 // The shaders (deko3d_glsl.bin) this version reads. Raise it when they change, and put it in the release notes.
-constexpr int kShaders = 1;
+constexpr int kShaders = 2;
 constexpr const char* kWeb = "stevensnd.github.io/nfsmw-nx-installer";
 
 template <typename V>
