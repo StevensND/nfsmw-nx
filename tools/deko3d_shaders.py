@@ -18,6 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import deko3d_glsl  # noqa: E402
+import uam_age  # noqa: E402  (port 2095)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Port 637 (nier-nx, its Mac build): the tools' names without .exe off Windows.
@@ -71,6 +72,8 @@ def main():
     a = ap.parse_args()
     global NO_UAM, UAM_TIMEOUT
     NO_UAM = a.no_uam
+    if not NO_UAM:
+        uam_age.warn(UAM)  # port 2095
     UAM_TIMEOUT = a.uam_timeout
     for d in ('vk', 'glsl', 'dksh'):
         os.makedirs(os.path.join(a.out, d), exist_ok=True)

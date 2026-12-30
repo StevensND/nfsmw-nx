@@ -17,11 +17,11 @@
 #include <vector>
 
 #include <rex/filesystem.h>
+#include <rex/filesystem/fs_lock.h>  // port 1013
 #include <rex/filesystem/wildcard.h>
 #include <rex/memory/mapped_memory.h>
 #include <rex/string/buffer.h>
 #include <rex/system/xtypes.h>
-#include <rex/thread/mutex.h>
 
 namespace rex::system {
 class KernelState;
@@ -127,7 +127,8 @@ class Entry {
   bool Delete(Entry* entry);
   bool Delete();
   virtual bool Truncate() { return false; }
-  X_STATUS Rename(const std::filesystem::path& file_path);
+  // 'replace_existing': a file that has the new name is replaced (port 1015; false: a name collision).
+  X_STATUS Rename(const std::filesystem::path& file_path, bool replace_existing);
   void Touch();
 
   // If successful, out_file points to a new file. When finished, call
@@ -148,6 +149,10 @@ class Entry {
  protected:
   Entry(Device* device, Entry* parent, const std::string_view path);
 
+  // Port 1015: a child out of the listing (null when it is none), and one that a rename replaced (replaced_children_).
+  std::unique_ptr<Entry> TakeChild(const Entry* child);
+  void RetireChild(Entry* child);
+
   virtual std::unique_ptr<Entry> CreateEntryInternal(const std::string_view name,
                                                      uint32_t attributes) {
     (void)name;
@@ -158,12 +163,13 @@ class Entry {
     (void)entry;
     return false;
   }
-  virtual X_STATUS RenameEntryInternal(const std::vector<std::string_view>& path_parts) {
+  virtual X_STATUS RenameEntryInternal(const std::vector<std::string_view>& path_parts, bool replace_existing) {
     (void)path_parts;
+    (void)replace_existing;
     return X_STATUS_NOT_SUPPORTED;
   }
 
-  rex::thread::global_critical_region global_critical_region_;
+  fs_critical_region fs_region_;  // port 1013: the file system's own lock
   Device* device_;
   Entry* parent_;
   std::string path_;
@@ -177,6 +183,10 @@ class Entry {
   uint64_t write_timestamp_;
   std::vector<std::unique_ptr<Entry>> children_;
   bool delete_on_close_ = false;
+  // Port 1015: files a rename replaced or that moved away. Kept until their folder's entry goes: an open guest file may
+  // still point at one. 'replaced_': it no longer owns a host file, so deleting it must not delete the new one.
+  std::vector<std::unique_ptr<Entry>> replaced_children_;
+  bool replaced_ = false;
   bool times_pending_ = false;  // port 548: made from a quick listing, LoadTimes not called yet
 };
 

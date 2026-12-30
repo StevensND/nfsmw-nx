@@ -27,6 +27,7 @@
 
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/guest/guest_memory.h"  // pgr4-nx (2026-12-10): GuestPtr, for the inline test below
+#include "renut_engine/gpu/guest/resources.h"  // port 1640: AskShaderRecord
 
 namespace renut::gpu {
 
@@ -55,6 +56,18 @@ u32 LastBindingOfProbes(u32 shader_va, bool relaxed, int8_t known = -1, bool id_
 // renut-ultimate (2026-12-18, A/B 724): LastBindingOf's two switches now (bit 0 recorded binds, bit 1 lock-free), for
 // a caller that passes them as 'known' (-1: LastBindingOf reads them itself).
 int8_t BindingSwitchesNow();
+// blur-nx (2026-11-17, blur_renut_bindings_lockfree): the table LastBindingOfProbes looks in (d3d/hooks/shader.cpp), from this slot on.
+inline constexpr u32 kLastBindingSlots = 1u << 14;
+extern std::atomic<uint64_t> g_last_binding_fast[kLastBindingSlots];
+constexpr u32 LastBindingSlot(u32 shader_va) { return (shader_va * 2654435761u) >> 18; }
+static_assert(kLastBindingSlots == 1u << (32 - 18));
+// Port 1591 (memory round 3, 2026-12-27): its line asked for: a hint, made where the game sets a vertex shader, some calls before the draw
+// that looks it up (console, Katamari's hub: the first probe waited for memory, ~7 us a frame of the drawing thread).
+// Port 1640: or the first line of the shader's own record, which answers instead (guest/resources.h).
+[[gnu::always_inline]] inline void AskLastBinding(u32 shader_va) {
+  if (!AskShaderRecord(shader_va))
+    __builtin_prefetch(&g_last_binding_fast[LastBindingSlot(shader_va)]);
+}
 // ssasr-nx (2026-11-27, batch 5 H9): raised when a shader's last binding may have changed (d3d/hooks/shader.cpp).
 extern std::atomic<uint32_t> g_last_binding_gen;
 void NoteDrawBindingsChanged();  // pgr4-nx (2026-12-11, A/B 606): raised with it (backend/queued.cpp)
@@ -96,11 +109,51 @@ std::string RecordLockReport();  // blur-nx (2026-11-17): NewOp's memo census an
 void FlushRecordedVertices(u32 device_va);
 // ssasr-nx (2026-11-26, batch 4 #15): FlushRecordedVertices' fast path inline: nothing of this device's waits
 // (blur_renut_flush_fast_local's count; the caller tests HookFastPathsOn).
-extern std::atomic<u32> *const g_recorded_pending_by_device;
-inline bool RecordedVerticesNoneFor(u32 device_va) {
-  // ssasr-nx (2026-11-27): relaxed (was acquire): nonzero goes on to FlushRecordedVertices and its lock.
-  return g_recorded_pending_by_device[(device_va * 2654435761u) >> 26].load(std::memory_order_relaxed) == 0;
+// Port 1412 (host code round, 2026-12-27): with it the immediate Begin*Vertices draws' count of the same device
+// (queued.cpp's DeferredOf), hashed the same way: every hook looks at both, one line and one hash for the two, and no
+// pointer read first. Two counts, not one word: dmc_record_index_pending_count off can take a recorded count below 0.
+struct alignas(8) WaitingVertices {
+  std::atomic<u32> recorded{0};  // g_pending_vertices' entries of these devices, under g_record_mutex
+  std::atomic<u16> deferred{0};  // the draws in queued.cpp's g_deferred, under its lock
+  // Port 1635 (host code round 2, 2026-12-27): 1: the draw in queued.cpp's image ring that waits is one of these devices'. Apart from the
+  // count: whoever makes or takes that draw writes this alone, without the count's lock.
+  std::atomic<u16> image{0};
+};
+#if defined(__SWITCH__)
+[[gnu::visibility("hidden")]]  // (reached without the GOT)
+#endif
+extern WaitingVertices g_vertices_waiting[64];
+inline u32 VerticesWaitingSlot(u32 device_va) { return (device_va * 2654435761u) >> 26; }
+[[gnu::always_inline]] inline bool VerticesWaitingNoneIn(size_t slot) {  // (port 1633: by the slot, when it is known)
+  // ssasr-nx (2026-11-27): relaxed (was acquire): nonzero goes on to the flushes and their locks.
+  const WaitingVertices &w = g_vertices_waiting[slot];
+#if defined(__aarch64__) && defined(__GNUC__)
+  // (all of it in one instruction, each word whole: a relaxed load of each was three)
+  uint32_t recorded, waiting;
+  asm("ldp %w0, %w1, %2" : "=r"(recorded), "=r"(waiting) : "Ump"(w.recorded), "m"(w));
+  return (recorded | waiting) == 0;
+#else
+  return (w.recorded.load(std::memory_order_relaxed) | w.deferred.load(std::memory_order_relaxed) |
+          w.image.load(std::memory_order_relaxed)) == 0;
+#endif
 }
+// Port 1638: nothing but the image ring's draw waits for a device of this slot.
+[[gnu::always_inline]] inline bool VerticesWaitInImageAlone(size_t slot) {
+  const WaitingVertices &w = g_vertices_waiting[slot];
+  return (w.recorded.load(std::memory_order_relaxed) | w.deferred.load(std::memory_order_relaxed)) == 0 &&
+         w.image.load(std::memory_order_relaxed) != 0;
+}
+// tabletennis-nx (2026-12-29): nothing but a draw begun in the draw stream ('image' is 2: queued.cpp kWaitsHeld) waits for a device of this slot.
+[[gnu::always_inline]] inline bool VerticesWaitBegunAlone(size_t slot) {
+  const WaitingVertices &w = g_vertices_waiting[slot];
+  return (w.recorded.load(std::memory_order_relaxed) | w.deferred.load(std::memory_order_relaxed)) == 0 &&
+         w.image.load(std::memory_order_relaxed) == 2;
+}
+// Port 1635: whether a draw waits in the image ring for this device (or for another of its slot).
+[[gnu::always_inline]] inline bool VerticesWaitInImage(u32 device_va) {
+  return g_vertices_waiting[VerticesWaitingSlot(device_va)].image.load(std::memory_order_relaxed) != 0;
+}
+inline bool VerticesWaitingNone(u32 device_va) { return VerticesWaitingNoneIn(VerticesWaitingSlot(device_va)); }
 
 // D3DDevice_RunCommandBuffer on a device that is not recording: queues the
 // buffer's replay on it, with the device's state now (the constants the
@@ -111,7 +164,8 @@ void ReleaseCommandBuffer(u32 command_buffer_va);
 
 // banjo-nx (2026-10-28, the heap): the spare buffers given back while the heap's room is below 256 MB (checked every
 // 5 s; the frame's hook calls it).
-void ReleaseSpareBuffersWhenHeapShort();
+// Port 1699: 'now' and the answer, when to come again, in rex::chrono::RawTicks (backend/memory_report.h LookAtHeap); UINT64_MAX: never.
+uint64_t ReleaseSpareBuffersWhenHeapShort(uint64_t now_ticks);
 // banjo-nx (2026-10-28, the console's OOM): the spare buffers given back now (plume's memory pressure callback: a GPU
 // memory block found no room in the heap). Any thread; takes only the spares' own lock.
 void ReleaseSpareBuffersNow();

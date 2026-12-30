@@ -20,6 +20,7 @@
  * (source/Utils.hpp) and masagrator/ReverseNX-RT (Overlay/include/SaltyNX.h).
  */
 
+#include "rex/ui/present_window.h"  // port 1243
 #include "rex/ui/switch_saltynx.h"
 #include "rex/ui/switch_saltynx_rules.h"
 
@@ -125,11 +126,13 @@ std::atomic<BlockFps*> g_fps{nullptr};
 uint64_t g_tick_previous = 0;   // ring thread only
 unsigned g_tick_pos = 0;      // same
 uint64_t g_frames = 0;    // same
+PresentWindow g_window;   // port 1243: Beat writes, Slide reads
 std::atomic<BlockReverseNx*> g_reverse{nullptr};
 std::atomic<bool> g_reverse_in_base{false};
 std::atomic<bool> g_reverse_active{false};
 /* Turned on by the game (cvar masseffect_switch_saltynx). On by default. */
 std::atomic<int> g_enabled{1};
+std::atomic<bool> g_sliding{true};  // port 1243: switch_overlay_sliding_fps
 /*
  * Connection attempts left. The sysmodule may take longer than us to start, so if it is not there at
  * first, it is retried once per second during the first minute.
@@ -863,6 +866,24 @@ static void CheckConfigOnce() {
   }
 }
 
+// Port 1243 (nfsmw-nx): between Update's seconds, the presents of the last second as soon as their number changes, in the FPS row and in
+// the ten ticks alike (the overlay's second row is frequency / their average), so both rows say the same. The perf thread only, as
+// Update; it never attaches or drops the block. Off: port 633's ticks, one a present.
+void Slide(uint64_t now) {
+  if (!g_sliding.load(std::memory_order_relaxed)) return;
+  BlockFps* block = g_fps.load(std::memory_order_acquire);
+  if (!block || !g_enabled.load(std::memory_order_relaxed) || !ValidBlock(block)) return;
+  const uint64_t freq = armGetSystemTickFreq();
+  const uint32_t fps = g_window.LastSecond(now, freq);
+  if (fps == g_last_fps && block->fps == fps) return;
+  g_last_fps = uint8_t(fps);
+  block->fps = uint8_t(fps);
+  const uint32_t each = uint32_t(freq / (fps ? fps : 1));  // never 0 (port 633)
+  for (unsigned i = 0; i < 10; ++i) block->ticks[i] = each;
+}
+
+void SetSliding(bool on) { g_sliding.store(on, std::memory_order_relaxed); }
+
 void Update(double fps_second, double fps_average, uint32_t width, uint32_t height, uint64_t frames) {
   CheckConfigOnce();
   // Remembered before publishing. If the block appears later (overlay opened afterwards, or SaltyNX
@@ -968,6 +989,7 @@ void Beat(uint32_t width, uint32_t height) {
   }
 
   const uint64_t now = armGetSystemTick();
+  g_window.Add(now);  // port 1243
   if (g_tick_previous != 0) {
     // nfsmw-nx (2026-12-08): ticks[] is Update's (the published second), not each present's time.
     ++g_frames;

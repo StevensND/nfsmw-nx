@@ -27,6 +27,7 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>  // port 1737: MarkExportWrite
 #include <rex/system/xtypes.h>
 
 #if REX_PLATFORM_WIN32
@@ -83,6 +84,8 @@ void FillGuestRandom(void *out, size_t n) {
 
 namespace rex::kernel::xboxkrnl {
 
+using rex::memory::MarkExportWrite;  // port 1737: what fills a buffer of the game's marks its store cards (xmemory.h)
+
 typedef struct {
   uint8_t S[256];  // 0x0
   uint8_t i;       // 0x100
@@ -119,6 +122,7 @@ void XeCryptRc4Ecb_entry(ppc_ptr_t<XECRYPT_RC4_STATE> rc4_ctx, mapped_void data,
     uint8_t b = rc4_ctx->S[(rc4_ctx->S[rc4_ctx->i] + rc4_ctx->S[rc4_ctx->j]) % 0x100];
     data[idx] = (uint8_t)(a ^ b);
   }
+  MarkExportWrite(data.host_address(), size);
 }
 
 void XeCryptRc4_entry(mapped_void key, u32 key_size, mapped_void data, u32 size) {
@@ -251,6 +255,7 @@ void XeCryptSha256Final_entry(ppc_ptr_t<XECRYPT_SHA256_STATE> sha_state, ppc_ptr
 void XeCryptBnQw_SwapDwQwLeBe_entry(ppc_ptr_t<uint64_t> qw_inp, ppc_ptr_t<uint64_t> qw_out,
                                     u32 size) {
   memory::copy_and_swap<uint64_t>(qw_out, qw_inp, size);
+  MarkExportWrite(qw_out.host_address(), size_t(size) * 8);
 }
 
 typedef struct {
@@ -376,6 +381,7 @@ void XeCryptRandom_entry(mapped_void buf, u32 buf_size) {
     FillGuestRandom(static_cast<void *>(buf), buf_size);
   else
     std::memset(buf, 0xFD, buf_size);
+  MarkExportWrite(buf.host_address(), buf_size);
 }
 
 struct XECRYPT_DES_STATE {
@@ -411,6 +417,7 @@ void XeCryptDes3Ecb_entry(ppc_ptr_t<XECRYPT_DES3_STATE> state_ptr, mapped_u64 in
   } else {
     *out = des3.decrypt(*inp);
   }
+  MarkExportWrite(out.host_address(), 8);
 }
 
 void XeCryptDes3Cbc_entry(ppc_ptr_t<XECRYPT_DES3_STATE> state_ptr, mapped_u64 inp, u32 inp_size,
@@ -434,6 +441,7 @@ void XeCryptDes3Cbc_entry(ppc_ptr_t<XECRYPT_DES3_STATE> state_ptr, mapped_u64 in
   }
 
   *feed = last_block;
+  MarkExportWrite(out.host_address(), size_t(inp_size / 8) * 8);
 }
 
 struct XECRYPT_AES_STATE {
@@ -517,6 +525,7 @@ void XeCryptAesEcb_entry(ppc_ptr_t<XECRYPT_AES_STATE> state_ptr, mapped_void inp
   } else {
     aes_decrypt_128(keytab, inp_ptr, out_ptr);
   }
+  MarkExportWrite(out_ptr.host_address(), 16);
 }
 
 void XeCryptAesCbc_entry(ppc_ptr_t<XECRYPT_AES_STATE> state_ptr, mapped_void inp_ptr, u32 inp_size,
@@ -549,6 +558,7 @@ void XeCryptAesCbc_entry(ppc_ptr_t<XECRYPT_AES_STATE> state_ptr, mapped_void inp
       out += 16;
     }
   }
+  MarkExportWrite(out_ptr.host_address(), size_t(out - out_ptr.as<uint8_t*>()));  // (whole blocks)
 }
 
 void XeCryptHmacSha_entry(mapped_void key, u32 key_size_in, mapped_void inp_1, u32 inp_1_size,

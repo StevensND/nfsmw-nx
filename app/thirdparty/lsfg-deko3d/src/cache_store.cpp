@@ -53,7 +53,7 @@ template <typename T>
     return path;
 }
 
-void make_directories(const std::string_view directory) {
+[[gnu::cold]] void make_directories(const std::string_view directory) {
     std::string path;
     path.reserve(directory.size());
 
@@ -137,7 +137,7 @@ std::string module_name(const std::uint32_t index) {
     return std::string{name.data()};
 }
 
-ErrorCode write(const std::string_view directory, Contents& contents) {
+[[gnu::cold]] ErrorCode write(const std::string_view directory, Contents& contents) {
     if (contents.passes.empty() || contents.passes.size() > max_passes) {
         return ErrorCode::invalid_argument;
     }
@@ -213,7 +213,7 @@ ErrorCode write(const std::string_view directory, Contents& contents) {
     return ErrorCode::ok;
 }
 
-ErrorCode read(const std::string_view directory, Loaded& out) {
+[[gnu::cold]] ErrorCode read(const std::string_view directory, Loaded& out) {
     out = Loaded{};
 
     std::vector<std::uint8_t> manifest;

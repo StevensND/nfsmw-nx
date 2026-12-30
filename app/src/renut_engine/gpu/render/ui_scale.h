@@ -42,7 +42,8 @@ HostSurface *UiDepthAfterCompositeLocked(HostSurface *depth);
 // ssasr-nx (2026-12-01, ssasr_ui_depth_partial): the same pass in parts (ui_scale.cpp).
 HostSurface *UiDepthPassLocked(HostSurface *depth, bool begin, const plume::RenderRect *rects, uint32_t rect_count);
 // ssasr-nx (2026-12-01, ssasr_cascade_layers): the pass one to one into 'fb' from the float texture in 'source_slot'.
+// Port 1767: or from a texture of source_w x source_h (0: the same size): the nearest texel.
 bool UiDepthCopyLocked(plume::RenderFramebuffer *fb, plume::RenderFormat depth_format, uint32_t source_slot, uint32_t w,
-                       uint32_t h);
+                       uint32_t h, uint32_t source_w = 0, uint32_t source_h = 0);
 
 }  // namespace renut::gpu

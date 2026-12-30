@@ -17,9 +17,13 @@
 #include <thread>
 
 #include <rex/cvar.h>
+#include <rex/latched_switch.h>  // port 1178
+#include <rex/thread/mutex_in_line.h>  // port 1464
 #include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/sys_counters.h>
+#include <rex/system/kernel_state.h>  // port 2054 (brazuca-nx): PeekAllowed uses it; on the PC nothing else here includes it
+#include <rex/system/util/handle_words.h>  // port 1670
 #include <rex/system/util/object_slot_scan.h>  // port 588
 #include <rex/system/util/object_table.h>
 #include <rex/system/xobject.h>
@@ -143,6 +147,59 @@ struct ObjectTable::ScopedTableWriteLock {
   }
 };
 
+// Port 1670 (host code round 2, 2026-12-27; idea 7700): handle_words.h's array. One object table owns it, the first that has a
+// semaphore to publish, until it is reset.
+namespace {
+static_assert(HandleWords::kFirstHandle == XObject::kHandleBase);
+std::atomic<bool> g_handle_words_owned{false};
+}  // namespace
+
+// Port 1672: an event's word is never given back once it stands in the array; there is room for so many. Under the global region.
+static bool MakeEventLast(rex::thread::EventWord &word) {
+  static uint32_t made = 0;
+  if (word.lasting())
+    return true;
+  if (made == HandleWords::kMostEvents)
+    return false;
+  ++made;
+  word.MakeLasting();
+  return true;
+}
+
+void ObjectTable::SetHandleWord(uint32_t slot, XObject *object) {
+  rex::thread::SemaphoreWord *const word = object->fast_semaphore();
+  rex::thread::EventWord *const event = object->fast_event();
+  if (!word && !event)
+    return;
+  if (!owns_handle_words_ && !g_handle_words_owned.exchange(true, std::memory_order_acq_rel))
+    owns_handle_words_ = true;
+  const bool here = owns_handle_words_ && slot < HandleWords::kHandles;
+  if (event) {  // port 1672
+    if (here && MakeEventLast(*event))
+      g_handle_words.entry[slot].event.store(event, std::memory_order_release);
+  } else if (here && word->lasting()) {
+    g_handle_words.entry[slot].semaphore.store(word, std::memory_order_release);
+  } else {
+    g_handle_words.semaphores_elsewhere.store(true, std::memory_order_release);
+  }
+}
+
+void ObjectTable::ClearHandleWord(uint32_t slot) {
+  if (owns_handle_words_ && slot < HandleWords::kHandles) {
+    g_handle_words.entry[slot].semaphore.store(nullptr, std::memory_order_release);
+    g_handle_words.entry[slot].event.store(nullptr, std::memory_order_release);
+  }
+}
+
+void ObjectTable::PublishWord(XObject *object) {
+  auto global_lock = global_critical_region_.Acquire();
+  for (const X_HANDLE handle : object->handles()) {
+    const uint32_t slot = GetHandleSlot(handle);
+    if (slot < table_capacity_ && table_[slot].object == object)
+      SetHandleWord(slot, object);
+  }
+}
+
 ObjectTable::ObjectTable() {}
 
 ObjectTable::~ObjectTable() { Reset(); }
@@ -155,6 +212,12 @@ void ObjectTable::Reset() {
   // look a handle up).
   ObjectTableEntry *old_table;
   uint32_t old_capacity;
+  for (uint32_t slot = 0; owns_handle_words_ && slot < HandleWords::kHandles; ++slot)  // port 1670
+    ClearHandleWord(slot);
+  if (owns_handle_words_) {
+    owns_handle_words_ = false;
+    g_handle_words_owned.store(false, std::memory_order_release);
+  }
   {
     ScopedTableWriteLock table_lock(*this);
     old_table = table_;
@@ -181,7 +244,9 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t *out_slot) {
   // taken), with the walk's count adjusted to match; a hint that is not usable starts from last_free_entry_ as before.
   uint32_t slot = last_free_entry_;
   uint32_t scan_count = 0;
-  static const bool use_hint = REXCVAR_GET(kernel_handle_scan_hint);  // port 638: read once (InitOnly), not per handle
+  // port 638: read once (InitOnly), not per handle
+  static std::atomic<int8_t> use_hint_slot{0};  // port 1178
+  const bool use_hint = ::rex::LatchedFlag(use_hint_slot, [] { return bool(REXCVAR_GET(kernel_handle_scan_hint)); });
   if (use_hint) {
     const uint32_t start = rex::system::util::ObjectSlotScanStart(scan_from_, last_free_entry_, table_capacity_);
     const uint32_t rank = rex::system::util::ObjectSlotScanRank(start, last_free_entry_, table_capacity_);
@@ -264,6 +329,7 @@ X_STATUS ObjectTable::AddHandle(XObject *object, X_HANDLE *out_handle) {
         entry.object = object;
         entry.handle_ref_count = 1;
       }
+      SetHandleWord(slot, object);  // port 1670: a second handle of a semaphore (a new one has no word yet)
       handle = XObject::kHandleBase + (slot << 2);
       object->handles().push_back(handle);
 
@@ -323,7 +389,9 @@ X_STATUS ObjectTable::ReleaseHandle(X_HANDLE handle) {
     // No more references. Remove it from the table.
     // Port 589 (kernel_handle_release_unlocked): removed under the region (the count can't be raised again between),
     // the object released after it is left. A caller that holds the region itself still releases inside it.
-    static const bool release_unlocked = REXCVAR_GET(kernel_handle_release_unlocked);
+    static std::atomic<int8_t> release_unlocked_slot{0};  // port 1178
+    const bool release_unlocked =
+        ::rex::LatchedFlag(release_unlocked_slot, [] { return bool(REXCVAR_GET(kernel_handle_release_unlocked)); });
     if (!release_unlocked)
       return RemoveHandle(handle);
     XObject *released = nullptr;
@@ -342,7 +410,9 @@ X_STATUS ObjectTable::ReleaseHandle(X_HANDLE handle) {
 X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
   // Port 589 (ds2-nx 4a53af4, kernel_handle_release_unlocked): the removal under the global region, the object released
   // once it is left. false: released inside it, as before.
-  static const bool release_unlocked = REXCVAR_GET(kernel_handle_release_unlocked);
+  static std::atomic<int8_t> release_unlocked_slot{0};  // port 1178
+  const bool release_unlocked =
+      ::rex::LatchedFlag(release_unlocked_slot, [] { return bool(REXCVAR_GET(kernel_handle_release_unlocked)); });
   XObject *released = nullptr;
   X_STATUS result;
   {
@@ -376,6 +446,7 @@ X_STATUS ObjectTable::RemoveHandleLocked(X_HANDLE handle, XObject **out_release)
 
   if (entry->object) {
     auto object = entry->object;
+    ClearHandleWord(GetHandleSlot(handle));  // port 1670
     {
       ScopedTableWriteLock table_lock(*this); // blur-nx (2026-11-13, #56)
       entry->object = nullptr;
@@ -434,6 +505,7 @@ void ObjectTable::PurgeAllObjects() {
     for (uint32_t slot = 0; slot < table_capacity_; slot++) {
       auto &entry = table_[slot];
       if (entry.object && !entry.object->is_host_object()) {
+        ClearHandleWord(slot);  // port 1670
         entry.handle_ref_count = 0;
         purged.push_back(entry.object);
         entry.object = nullptr;
@@ -463,26 +535,83 @@ ObjectTable::ObjectTableEntry *ObjectTable::LookupTable(X_HANDLE handle) {
   return nullptr;
 }
 
-// Generic lookup
-template <>
-object_ref<XObject> ObjectTable::LookupObject<XObject>(X_HANDLE handle) {
-  auto object = ObjectTable::LookupObject(handle, false);
-  auto result = object_ref<XObject>(reinterpret_cast<XObject *>(object));
-  return result;
+namespace {
+// The table's lock, found taken.
+[[gnu::noinline]] void LockTakenTable(std::mutex &table_mutex) {
+  REX_SYS_COUNT(rex::syscount::kObjBlocked, 1);
+  // blur-nx (2026-11-17, the Renut audit's #9, kernel_handle_lookup_spin):
+  // the bounded spin the global region's lookups had (global_lock_spin
+  // tries, a CPU yield between them) before the kernel wait: the lock is
+  // held for a few loads and a retain, and Horizon's mutex hands a released
+  // lock to the waiter it wakes (Blur's race: 296 of 14,193 lookups a
+  // second found it taken).
+  static std::atomic<int8_t> spin_slot{0};  // port 1178
+  if (::rex::LatchedFlag(spin_slot, [] { return bool(REXCVAR_GET(kernel_handle_lookup_spin)); })) {
+    for (int32_t i = REXCVAR_GET(global_lock_spin); i > 0; --i) {
+      CpuRelax();
+      if (rex::thread::TryLock(table_mutex))
+        return;
+    }
+  }
+  table_mutex.lock();
+}
+}  // namespace
+
+// Port 1464 (host code round, 2026-12-27; idea 6631): the lookup itself, with the keys as they stand (the table's own lock,
+// kernel_handle_lookup_own_lock); every other setting, and the first lookup, which reads them, in LookupObjectByKeys.
+[[gnu::noinline]] XObject *ObjectTable::LookupObject(X_HANDLE handle, bool already_locked) {
+  if (handle - 1u >= 0xFFFFFFFDu) [[unlikely]] {  // 0 (nothing), 0xFFFFFFFE and 0xFFFFFFFF (TranslateHandle)
+    handle = TranslateHandle(handle);
+    if (!handle)
+      return nullptr;
+  }
+  if (LoadPlain(g_lookup_mode) != 1) [[unlikely]]
+    return LookupObjectByKeys(handle, already_locked);
+  if (!rex::thread::TryLock(table_mutex_)) [[unlikely]]
+    LockTakenTable(table_mutex_);
+  REX_SYS_COUNT(rex::syscount::kObjLookup, 1);
+  XObject *const object = RetainedAt(handle);
+  rex::thread::Unlock(table_mutex_);
+  return object;
 }
 
-XObject *ObjectTable::LookupObject(X_HANDLE handle, bool already_locked) {
-  handle = TranslateHandle(handle);
-  if (!handle) {
-    return nullptr;
+void ObjectTable::LookupObjects(const X_HANDLE *handles, size_t count, XObject **out) {
+  bool one_by_one = LoadPlain(g_lookup_mode) != 1;
+  for (size_t i = 0; i < count; ++i)
+    one_by_one |= handles[i] - 1u >= 0xFFFFFFFDu;  // (0, this thread, this process: TranslateHandle)
+  if (one_by_one) [[unlikely]] {
+    for (size_t i = 0; i < count; ++i)
+      out[i] = LookupObject(handles[i], false);
+    return;
   }
+  if (!rex::thread::TryLock(table_mutex_)) [[unlikely]]
+    LockTakenTable(table_mutex_);
+  REX_SYS_COUNT(rex::syscount::kObjLookup, count);
+  for (size_t i = 0; i < count; ++i)
+    out[i] = RetainedAt(handles[i]);
+  rex::thread::Unlock(table_mutex_);
+}
 
-  XObject *object = nullptr;
+// What the handle's slot holds, retained; under the lock that keeps it there. (Lower 2 bits are ignored.)
+inline XObject *ObjectTable::RetainedAt(X_HANDLE handle) {
+  const uint32_t slot = GetHandleSlot(handle);
+  if (slot >= table_capacity_)
+    return nullptr;
+  XObject *const object = table_[slot].object;
+  if (object)
+    object->Retain();
+  return object;
+}
+
+// (handle: translated, not 0)
+[[gnu::noinline]] XObject *ObjectTable::LookupObjectByKeys(X_HANDLE handle, bool already_locked) {
   // blur-nx (2026-11-13, #56, kernel_handle_lookup_own_lock): the table's own
   // lock (see table_mutex_); a lookup finding it taken counts as kObjBlocked,
   // as one finding the global region taken did.
   const uint8_t lookup_mode = LookupMode();  // port 456: one latch for both keys
-  const bool own_lock = (lookup_mode & 1u) != 0;
+  if (lookup_mode == 1u)
+    return LookupObject(handle, already_locked);  // (the first lookup: the keys are read now)
+  XObject *object;
   if (lookup_mode == 3u) {
     thread_local uint32_t tl_stripe = UINT32_MAX;
     uint32_t stripe = tl_stripe;
@@ -494,64 +623,25 @@ XObject *ObjectTable::LookupObject(X_HANDLE handle, bool already_locked) {
     reader_stripes_[stripe].count.fetch_add(1u, std::memory_order_seq_cst);
     if (writer_active_.load(std::memory_order_seq_cst) == 0u) [[likely]] {
       REX_SYS_COUNT(rex::syscount::kObjLookup, 1);
-      const uint32_t slot = GetHandleSlot(handle);
-      if (slot < table_capacity_) {
-        object = table_[slot].object;
-        if (object) {
-          object->Retain();
-        }
-      }
+      object = RetainedAt(handle);
       reader_stripes_[stripe].count.fetch_sub(1u, std::memory_order_release);
       return object;
     }
     reader_stripes_[stripe].count.fetch_sub(1u, std::memory_order_release);
+    if (!rex::thread::TryLock(table_mutex_))
+      LockTakenTable(table_mutex_);
+    REX_SYS_COUNT(rex::syscount::kObjLookup, 1);
+    object = RetainedAt(handle);
+    rex::thread::Unlock(table_mutex_);
+    return object;
   }
   std::unique_lock<std::recursive_mutex> region;
-  std::unique_lock<std::mutex> table_lock;
-  if (own_lock) {
-    table_lock = std::unique_lock<std::mutex>(table_mutex_, std::try_to_lock);
-    if (!table_lock.owns_lock()) {
-      REX_SYS_COUNT(rex::syscount::kObjBlocked, 1);
-      // blur-nx (2026-11-17, the Renut audit's #9, kernel_handle_lookup_spin):
-      // the bounded spin the global region's lookups had (global_lock_spin
-      // tries, a CPU yield between them) before the kernel wait: the lock is
-      // held for a few loads and a retain, and Horizon's mutex hands a released
-      // lock to the waiter it wakes (Blur's race: 296 of 14,193 lookups a
-      // second found it taken).
-      static const bool spin = REXCVAR_GET(kernel_handle_lookup_spin);
-      bool got = false;
-      if (spin) {
-        for (int32_t i = REXCVAR_GET(global_lock_spin); i > 0 && !got; --i) {
-          CpuRelax();
-          got = table_lock.try_lock();
-        }
-      }
-      if (!got)
-        table_lock.lock();
-    }
-  } else if (!already_locked) {
+  if (!already_locked) {
     region = AcquireGlobalSpin(global_critical_region_.mutex(),
                                rex::syscount::kObjBlocked);
   }
   REX_SYS_COUNT(rex::syscount::kObjLookup, 1);
-
-  // Lower 2 bits are ignored.
-  uint32_t slot = GetHandleSlot(handle);
-
-  // Verify slot.
-  if (slot < table_capacity_) {
-    ObjectTableEntry &entry = table_[slot];
-    if (entry.object) {
-      object = entry.object;
-    }
-  }
-
-  // Retain the object pointer.
-  if (object) {
-    object->Retain();
-  }
-
-  return object;
+  return RetainedAt(handle);
 }
 
 void ObjectTable::GetObjectsByType(XObject::Type type,

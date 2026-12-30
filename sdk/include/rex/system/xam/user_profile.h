@@ -221,6 +221,8 @@ class UserProfile {
 
   uint64_t xuid() const { return xuid_; }
   std::string name() const { return name_; }
+  // Port 1033 (tekken6-nx): the folder of the profile's settings, whatever the name is.
+  std::string storage_name() const { return "User"; }
   uint32_t signin_state() const { return 1; }
   uint32_t type() const { return 1 | 2; /* local | online profile? */ }
 

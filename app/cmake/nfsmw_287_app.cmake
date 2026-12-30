@@ -29,6 +29,7 @@ set(RENUT_SOURCES
     src/nfsmw/nfsmw_voces_opus.cpp  # nfsmw-nx (2026-12-05): step 8, the voices (MicroTalk); for now the decoder check
     src/nfsmw/nfsmw_audio_remuestreo.cpp
     src/nfsmw/nfsmw_audio_filtro.cpp
+    src/nfsmw/nfsmw_arreglos_juego.cpp
     src/nfsmw/nfsmw_audio_suma.cpp
     src/nfsmw/nfsmw_audio_motor_mezcla.cpp
     src/nfsmw/nfsmw_entorno_mesa.cpp
@@ -121,7 +122,9 @@ inline constexpr const char* kTomlDeSerie = R\"NFSMWTOML(@_nfsmw_toml_texto@)NFS
     file(GLOB _nfsmw_motor_sources "${CMAKE_SOURCE_DIR}/src/nfsmw_motor/*.cpp")
     target_sources(banjo_renut_gpu PRIVATE ${_nfsmw_motor_sources}
                    # banjo_renut_tuning.cpp's thread ticks (the base's app builds it; NFSMW's did not)
-                   "${CMAKE_SOURCE_DIR}/src/profiler/cpu_profiler_switch.cpp")
+                   "${CMAKE_SOURCE_DIR}/src/profiler/cpu_profiler_switch.cpp"
+                   # port 1863 (tools/cast_sites.py; banjo_renut_tuning.cpp's A/B switches it)
+                   "${CMAKE_SOURCE_DIR}/src/cpu/cast_sites.cpp")
     target_compile_definitions(banjo_renut_gpu PRIVATE NFSMW_MOTOR_BASE=1)
     target_include_directories(banjo_renut_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src/nfsmw_motor")
     # The app's older native renderer (src/nfsmw/nfsmw_dk_*, idle with deko3d_d3d but still linked by

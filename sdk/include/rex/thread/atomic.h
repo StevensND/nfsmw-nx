@@ -13,13 +13,26 @@
 
 #include <cstdint>
 
+#include <rex/hot_data.h>  // port 1461
+
 #if !defined(_WIN32)
 // rexglue ports (sasrt-nx, 2026-10-12): 1 puts a `dmb ish` back after every exclusive pair on AArch64 (the legacy
 // __sync builtins' trailing barrier; sdk/src/core/atomic_posix.cpp defines it, the app's key sets it).
-extern "C" unsigned char g_rex_atomic_legacy_barrier;
+extern "C" REX_IN_PROGRAM unsigned char g_rex_atomic_legacy_barrier;
 #endif
 
 namespace rex::thread {
+
+// Port 1676 (host code round 2, 2026-12-27; ideas 7770 to 7773): whether a compare-and-swap or a count ends with the legacy barrier
+// (g_rex_atomic_legacy_barrier, set before the game starts). A caller that keeps a word of settings asks once, when it makes that
+// word, and then uses the _plain forms below: the same exclusive pair, without a look at the byte's own line each time.
+[[nodiscard]] inline bool LegacyBarrierOn() {
+#if defined(__aarch64__) && !defined(_WIN32)
+  return g_rex_atomic_legacy_barrier != 0;
+#else
+  return false;
+#endif
+}
 
 #if defined(_WIN32)
 int32_t atomic_inc(volatile int32_t* value);
@@ -93,6 +106,25 @@ inline bool atomic_cas(int64_t old_value, int64_t new_value, volatile int64_t* v
 
 inline void atomic_store_release(int32_t new_value, volatile int32_t* value) {
   __atomic_store_n(value, new_value, __ATOMIC_RELEASE);
+}
+#endif
+
+// Port 1676: atomic_inc, atomic_dec and atomic_cas (what is there now is told by the branch) with LegacyBarrierOn() answered no.
+#if defined(_WIN32)
+inline int32_t atomic_inc_plain(volatile int32_t* value) { return atomic_inc(value); }
+inline int32_t atomic_dec_plain(volatile int32_t* value) { return atomic_dec(value); }
+inline bool atomic_cas_plain(int32_t old_value, int32_t new_value, volatile int32_t* value) {
+  return atomic_cas(old_value, new_value, value);
+}
+#else
+[[gnu::always_inline]] inline int32_t atomic_inc_plain(volatile int32_t* value) {
+  return __atomic_add_fetch(value, 1, __ATOMIC_SEQ_CST);
+}
+[[gnu::always_inline]] inline int32_t atomic_dec_plain(volatile int32_t* value) {
+  return __atomic_sub_fetch(value, 1, __ATOMIC_SEQ_CST);
+}
+[[gnu::always_inline]] inline bool atomic_cas_plain(int32_t old_value, int32_t new_value, volatile int32_t* value) {
+  return __atomic_compare_exchange_n(value, &old_value, new_value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 #endif
 

@@ -19,7 +19,9 @@
 #include <vector>
 
 #include <rex/chrono/guest_clock.h>
+#include <rex/chrono/reciprocal.h>  // port 1695
 #include <rex/chrono/clock.h>
+#include <rex/cold_sort.h>  // port 1499
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -59,7 +61,7 @@ size_t ExportCensus(const char** names, uint64_t* counts, size_t capacity) {
       if (n) all.emplace_back(n, entry.name);
     }
   }
-  std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  rex::ColdSort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
   const size_t n = std::min(capacity, all.size());
   for (size_t i = 0; i < n; ++i) {
     names[i] = all[i].second;
@@ -321,32 +323,7 @@ inline void PublishInlineRead(AlignedTickBase* slot, uint64_t mark) {
 #endif
 }
 
-// rr6-nx (2026-11-08): floor(x / den) by a multiply. The A57's 64-bit divide (up to about 40 cycles) sat on the
-// chain every time-base read waits on (125/48 here: 50 MHz guest, 19.2 MHz host). With r = floor(2^64 / den),
-// floor(x * r / 2^64) is floor(x / den) or one less (x < 2^64): one compare of the remainder fixes it. Exact.
-[[gnu::always_inline]] inline uint64_t DivideByDen(const TickBase& base, uint64_t x) {
-#if defined(__SIZEOF_INT128__)
-  if (base.recip) [[likely]] {
-    uint64_t q = uint64_t((static_cast<unsigned __int128>(x) * base.recip) >> 64);
-    if (x - q * base.den >= base.den) ++q;
-    return q;
-  }
-#endif
-  return x / base.den;
-}
-
-// floor(2^64 / den) in 64-bit arithmetic: 2^64 = (2^64 - 1) + 1. (A 128-bit divide needs __udivti3, which the PC
-// build's clang on Windows does not link.)
-inline uint64_t ReciprocalOf(uint64_t den) {
-#if defined(__SIZEOF_INT128__)
-  if (den < 2) return 0;
-  const uint64_t all = std::numeric_limits<uint64_t>::max();
-  return all / den + (all % den == den - 1 ? 1 : 0);
-#else
-  (void)den;
-  return 0;
-#endif
-}
+[[gnu::always_inline]] inline uint64_t DivideByDen(const TickBase& base, uint64_t x) { return DivideBy(base.den, base.recip, x); }
 
 inline uint64_t GuestTicksAt(const TickBase& base, uint64_t host_tick_count) {
   const uint64_t delta = host_tick_count > base.host ? host_tick_count - base.host : 0;
@@ -451,6 +428,7 @@ void RecomputeGuestTickScalar() {
 
 // Update the guest timer for all threads.
 // Return a copy of the value so locking is reduced.
+[[gnu::noinline, gnu::cold]] static uint64_t UpdateGuestClockByKeys();
 uint64_t UpdateGuestClock() {
   if (fast_read_.load(std::memory_order_relaxed)) [[likely]] {  // rr6-nx (2026-11-08, clock_count_calls)
     const uint64_t now = HostTicksNow();
@@ -460,6 +438,10 @@ uint64_t UpdateGuestClock() {
     const TickBase& base = *tick_base_.load(std::memory_order_acquire);
     return GuestTicksAt(base, now);
   }
+  return UpdateGuestClockByKeys();
+}
+// (Port 1465, host code round, 2026-12-27: every other setting of the clock's keys, out of the read above.)
+static uint64_t UpdateGuestClockByKeys() {
   uint64_t host_tick_count = Clock::QueryHostTickCount();
 
   if (REXCVAR_GET(clock_no_scaling)) {
@@ -510,19 +492,15 @@ uint64_t UpdateGuestClock() {
   }
 }
 
+static SystemTimeRatio system_time_ratio_{guest_tick_frequency_};
+
 // Offset of the current guest system file time relative to the guest base time.
 inline uint64_t QueryGuestSystemTimeOffset() {
   if (REXCVAR_GET(clock_no_scaling)) {
     return Clock::QueryHostSystemTime() - guest_system_time_base_;
   }
 
-  auto guest_tick_count = UpdateGuestClock();
-
-  uint64_t numerator = 10000000;  // 100ns/10MHz resolution
-  uint64_t denominator = guest_tick_frequency_;
-  reduce_fraction(numerator, denominator);
-
-  return guest_tick_count * numerator / denominator;
+  return system_time_ratio_.Offset(ReadGuestClock());  // (idea 6647: the inline read)
 }
 
 uint64_t Clock::QueryHostTickFrequency() {
@@ -566,6 +544,7 @@ uint64_t Clock::guest_tick_frequency() {
 
 void Clock::set_guest_tick_frequency(uint64_t frequency) {
   guest_tick_frequency_ = frequency;
+  system_time_ratio_ = SystemTimeRatio(frequency);
   RecomputeGuestTickScalar();
 }
 
@@ -592,8 +571,8 @@ uint64_t Clock::QueryGuestSystemTime() {
 }
 
 uint32_t Clock::QueryGuestUptimeMillis() {
-  return static_cast<uint32_t>(std::min<uint64_t>(QueryGuestSystemTimeOffset() / 10000,
-                                                  std::numeric_limits<uint32_t>::max()));
+  const uint64_t ms = REXCVAR_GET(clock_no_scaling) ? QueryGuestSystemTimeOffset() / 10000 : system_time_ratio_.Millis(ReadGuestClock());
+  return static_cast<uint32_t>(std::min<uint64_t>(ms, std::numeric_limits<uint32_t>::max()));
 }
 
 void Clock::SetGuestSystemTime(uint64_t system_time) {
@@ -619,6 +598,8 @@ uint32_t Clock::ScaleGuestDurationMillis(uint32_t guest_ms) {
   } else if (!guest_ms) {
     return 0;
   }
+  if (guest_time_scalar_ == 1.0) [[likely]]  // (port 1465, idea 6648: the same number)
+    return guest_ms;
   // Guest time runs guest_time_scalar_ times as fast as host time, so a guest
   // duration takes 1/scalar of it on the host.
   uint64_t scaled_ms =
@@ -639,6 +620,8 @@ int64_t Clock::ScaleGuestDurationFileTime(int64_t guest_file_time) {
     int64_t relative_time = guest_file_time - static_cast<int64_t>(guest_time);
     int64_t scaled_time = static_cast<int64_t>(relative_time / guest_time_scalar_);
     return static_cast<int64_t>(guest_time) + scaled_time;
+  } else if (guest_time_scalar_ == 1.0 && guest_file_time >= -(int64_t(1) << 53)) [[likely]] {
+    return guest_file_time;  // (port 1465: exact in a double, and divided by one)
   } else {
     // Relative time.
     uint64_t scaled_file_time =

@@ -29,12 +29,16 @@ namespace banjo::hand {
 // The in-run A/B's target 661 (2026-12-17): every ported native declines in its off half (banjo_renut_ab_target = 661).
 constexpr int kSdkAbTarget = 661;
 [[gnu::always_inline]] inline bool SdkOn(unsigned group) {
+#if defined(RENUT_NATIVES_SDK_FIXED_OFF)  // port 1291: as banjo_hand_natives.h's On; bit g set = group g off
+  return ((unsigned(RENUT_NATIVES_SDK_FIXED_OFF) >> group) & 1u) == 0u;
+#else
 #if !defined(SSASR_NO_AB)
   if (::banjo::renut_gpu::g_ab_off_plain == kSdkAbTarget) [[unlikely]] return false;
 #endif
   int word = ::banjo::renut_gpu::g_katamari_sdk_off;
   if (word < 0) [[unlikely]] word = ::banjo::renut_gpu::KatamariSdkInit();
   return ((unsigned(word) >> group) & 1u) == 0u;
+#endif
 }
 }  // namespace banjo::hand
 

@@ -425,8 +425,10 @@ ir_constant_propagation_visitor::visit_enter(ir_loop *ir)
 {
    /* Make a conservative first pass over the loop with an empty ACP set.
     * This also removes any killed entries from the original ACP set.
+    * Not for a loop that never comes back (uam patch 20: port 1203, fh1-nx): what holds before it holds at its start.
     */
-   handle_loop(ir, false);
+   if (!loop_runs_once(ir))
+      handle_loop(ir, false);
 
    /* Then, run it again with the real ACP set, minus any killed entries.
     * This takes care of propagating values from before the loop into it.

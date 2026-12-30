@@ -2,7 +2,10 @@
  * @file    gpu/render/upload_ring.cpp
  */
 #include "renut_engine/gpu/render/upload_ring.h"
+#include "renut_engine/gpu/render/draw_epochs.h"  // port 1602
 #include "renut_engine/gpu/render/upload_ring_sizes.h"  // port 506
+
+#include <rex/cvar.h>
 
 #include <algorithm>
 #include <cstring>
@@ -17,7 +20,21 @@
 extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #endif
 
+// Port 1269 (MPayne3-nx, maafeu, 2026-12-26).
+REXCVAR_DEFINE_BOOL(renut_cpu_filled_blocks, true, "Renut",
+                    "New memory of the upload rings and the vertex copies is not zeroed but for its first and last 64 KB, and "
+                    "flushed once: the CPU writes what the GPU reads there, and both use the same memory again and again "
+                    "without zeroing it (Max Payne 3: some 13 ms of a new scene's first frame). deko3d only. false: zeroed "
+                    "whole, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace renut::gpu {
+
+plume::RenderBufferDesc CpuFilled(plume::RenderBufferDesc desc) {
+  static const bool on = REXCVAR_GET(renut_cpu_filled_blocks);
+  desc.cpuFilled = on;
+  return desc;
+}
 
 namespace {
 // banjo-nx (2026-10-28, the console's new area): the heap's room (what sbrk has not handed out) below 256 MB, the rule
@@ -52,7 +69,7 @@ bool UploadRing::Init(plume::RenderDevice *device, const char *name, bool consta
   return AddChunk(kChunkSize);
 }
 
-bool UploadRing::AddChunk(uint64_t min_size) {
+[[gnu::cold]] bool UploadRing::AddChunk(uint64_t min_size) {
   // Guest shaders on Vulkan read their constants with vk::RawBufferLoad from
   // these allocations: CONSTANT is what gives plume's Vulkan buffer a device
   // address (see AddressableBufferFlags).
@@ -60,7 +77,7 @@ bool UploadRing::AddChunk(uint64_t min_size) {
                      plume::RenderBufferFlag::INDEX | plume::RenderBufferFlag::DEVICE_ADDRESSABLE |
                      (host_cached_ ? plume::RenderBufferFlag::HOST_CACHED : plume::RenderBufferFlag::NONE);
   auto try_create = [&](uint64_t bytes) {
-    return device_->createBuffer(plume::RenderBufferDesc::UploadBuffer(bytes, flags));
+    return device_->createBuffer(CpuFilled(plume::RenderBufferDesc::UploadBuffer(bytes, flags)));  // port 1269
   };
   uint64_t size = std::max(kChunkSize, min_size);
   // Port 506's test (dmc_upload_ring_fail_inject): this chunk's full-size tries refused, as a driver short of memory
@@ -196,60 +213,55 @@ uint64_t UploadRing::Bytes() const {
   return bytes;
 }
 
-UploadAllocation UploadRing::Allocate(uint64_t size, uint64_t alignment) {
+UploadAllocation UploadRing::BindUsedChunk(const plume::RenderBuffer *buffer) const {
   UploadAllocation out;
-  if (size == 0 || chunks_.empty())
-    return out;
-  alignment = std::max<uint64_t>(alignment, 16);
-  for (;;) {
-    Chunk &chunk = chunks_[current_];
-    const uint64_t aligned = (offset_ + alignment - 1) & ~(alignment - 1);
-    if (aligned + size <= chunk.size) {
-      out.ref = plume::RenderBufferReference(chunk.buffer.get(), aligned);
-      out.cpu = chunk.mapped + aligned;
-      out.gpu_address = chunk.address ? chunk.address + aligned : 0;
-      out.size = static_cast<uint32_t>(size);
-      out.chunk_size = chunk.size;  // banjo-nx
-      out.float_constants_set = chunk.float_constants_set.get();
-      out.shared_constants_set = chunk.shared_constants_set.get();
-      offset_ = aligned + size;
-      chunk.written = offset_;
-      return out;
-    }
-    // Next chunk, growing the ring if this frame outgrew every existing one.
-    if (current_ + 1 >= chunks_.size() && !AddChunk(size + kChunkGuard))
-      return out;
-    ++current_;
-    offset_ = kChunkGuard;  // fable2-nx (2026-11-19)
+  for (size_t i = 0; buffer && i <= current_ && i < chunks_.size(); ++i) {
+    const Chunk &chunk = chunks_[i];
+    if (chunk.buffer.get() != buffer)
+      continue;
+    out.ref = plume::RenderBufferReference(chunk.buffer.get(), 0);
+    out.cpu = chunk.mapped;
+    out.gpu_address = chunk.address;
+    out.chunk_size = chunk.size;
+    out.float_constants_set = chunk.float_constants_set.get();
+    out.shared_constants_set = chunk.shared_constants_set.get();
+    break;
   }
+  return out;
 }
 
+// The next chunk, growing the ring if this frame outgrew every existing one.
+[[gnu::cold, gnu::noinline]] bool UploadRing::NextChunk(uint64_t room) {
+  if (current_ + 1 >= chunks_.size() && !AddChunk(room + kChunkGuard))
+    return false;
+  ++current_;
+  SteadyOffLocked();  // port 1602: the next draw asks whether the frame is to be split (render/draw.cpp SplitWhenLongLocked)
+  offset_ = kChunkGuard;  // fable2-nx (2026-11-19)
+  return true;
+}
+
+// Port 1429 (host code round, 2026-12-27): the one allocation (Allocate is it with no more room than its size); it was written twice,
+// and each cleared the 64 bytes of its answer before it filled them.
 UploadAllocation UploadRing::AllocateWithRoom(uint64_t size, uint64_t room, uint64_t alignment) {
-  UploadAllocation out;
-  if (size == 0 || chunks_.empty())
-    return out;
+  if (size == 0 || chunks_.empty()) [[unlikely]]
+    return {};
   room = std::max(room, size);
   alignment = std::max<uint64_t>(alignment, 16);
-  for (;;) {
+  do {
     Chunk &chunk = chunks_[current_];
     const uint64_t aligned = (offset_ + alignment - 1) & ~(alignment - 1);
-    if (aligned + room <= chunk.size) {
-      out.ref = plume::RenderBufferReference(chunk.buffer.get(), aligned);
-      out.cpu = chunk.mapped + aligned;
-      out.gpu_address = chunk.address ? chunk.address + aligned : 0;
-      out.size = static_cast<uint32_t>(size);
-      out.chunk_size = chunk.size;
-      out.float_constants_set = chunk.float_constants_set.get();
-      out.shared_constants_set = chunk.shared_constants_set.get();
-      offset_ = aligned + size;
-      chunk.written = offset_;
-      return out;
+    if (aligned + room <= chunk.size) [[likely]] {
+      chunk.written = offset_ = aligned + size;
+      return {.ref = plume::RenderBufferReference(chunk.buffer.get(), aligned),
+              .cpu = chunk.mapped + aligned,
+              .gpu_address = chunk.address ? chunk.address + aligned : 0,
+              .size = static_cast<uint32_t>(size),
+              .chunk_size = chunk.size,  // banjo-nx
+              .float_constants_set = chunk.float_constants_set.get(),
+              .shared_constants_set = chunk.shared_constants_set.get()};
     }
-    if (current_ + 1 >= chunks_.size() && !AddChunk(room + kChunkGuard))
-      return out;
-    ++current_;
-    offset_ = kChunkGuard;  // fable2-nx (2026-11-19)
-  }
+  } while (NextChunk(room));
+  return {};
 }
 
 UploadAllocation UploadRing::Upload(const void *data, uint64_t size, uint64_t alignment) {

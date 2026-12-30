@@ -195,7 +195,15 @@ extern "C" void RexCardWindowStore(unsigned ea) noexcept;
 #endif
 #define REX_STVLX_C(ea, v) do { REX_STVLX(ea, v); REX_CARD(ea); } while (0)
 #define REX_STVRX_C(ea, v) do { REX_STVRX(ea, v); REX_CARD(ea); } while (0)
-#define REX_GUEST_CAS_C(ea, p, e, d) (REX_CARD(ea), REX_GUEST_CAS(p, e, d))
+// Port 1286 (2026-12-27): a store first, then its page's card (tools/card_order.py says why). RENUT_CARD_BEFORE_CAS: the old order.
+#ifndef REX_CAS_AND_CARD
+#if defined(RENUT_CARD_BEFORE_CAS)
+#define REX_CAS_AND_CARD(card, cas) ((card), (cas))
+#else
+#define REX_CAS_AND_CARD(card, cas) ({ const bool rex_cas_ok_ = (cas); (void)(card); rex_cas_ok_; })
+#endif
+#endif
+#define REX_GUEST_CAS_C(ea, p, e, d) REX_CAS_AND_CARD(REX_CARD(ea), REX_GUEST_CAS(p, e, d))
 #endif  // REX_CARD
 // renut-ultimate (2026-12-09, game-code idea 16; tools/gen_card_runs.py): store-card runs in the generated functions
 // that have no copy, the copies' rule (app/src/cpu/banjo_hot_card_runs.h). gen_card_runs.py puts each such function
@@ -215,9 +223,9 @@ extern "C" void RexCardWindowStore(unsigned ea) noexcept;
 #define REX_CARD_RUN_G(ea) rex_card_direct_g_(base, (u32)(ea))
 #define REX_CARD_FLUSH_G() ((void)0)
 #if defined(REX_CARD_BIT_TEST)  // game-code idea 247
-#define REX_GUEST_CAS_RUN_G(ea, p, e, d) (rex_card_direct_g_(base, (u32)(ea)), REX_GUEST_CAS(p, e, d))
+#define REX_GUEST_CAS_RUN_G(ea, p, e, d) REX_CAS_AND_CARD(rex_card_direct_g_(base, (u32)(ea)), REX_GUEST_CAS(p, e, d))
 #else
-#define REX_GUEST_CAS_RUN_G(ea, p, e, d) (rex_card_gen_(base, ((u32)(ea)) >> 12), REX_GUEST_CAS(p, e, d))
+#define REX_GUEST_CAS_RUN_G(ea, p, e, d) REX_CAS_AND_CARD(rex_card_gen_(base, ((u32)(ea)) >> 12), REX_GUEST_CAS(p, e, d))
 #endif
 #else
 #define REX_CARD_RUN_DECL_G [[maybe_unused]] u32 rex_card_run_g = 0;

@@ -13,6 +13,7 @@
 #include <rex/cvar.h>
 
 #include "profiler/profiler.h"
+#include "renut_engine/gpu/d3d/code_ahead.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"
 #include "renut_engine/perf/frame_stats.h"
 
@@ -40,6 +41,18 @@ REXCVAR_DEFINE_BOOL(banjo_gpu_nvk_draw_contract, false, "NFSMW-NX", "Contrato po
 REXCVAR_DEFINE_INT32(banjo_prewarm_threads, 1, "NFSMW-NX", "Hilos que precalientan la lista de pipelines").range(1, 3);
 REXCVAR_DEFINE_INT32(banjo_ring_core, 1, "NFSMW-NX", "Núcleo del hilo de render del renderizador (-1 = sin fijar)")
     .range(-1, 3);
+// Port 1097 (in renut_nx_ultimate_base, d3d/hooks/draw.cpp, which NFSMW does not compile): its draws do not copy the indices.
+REXCVAR_DEFINE_BOOL(renut_index_copy_at_draw, false, "NFSMW-NX", "Copiar los índices al pedir el dibujo (no se usa)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2045 (en renut_nx_ultimate_base, katamari_keys.cpp; renut_engine/wake_boost.h).
+REXCVAR_DEFINE_INT32(renut_wake_priority, 0, "NFSMW-NX",
+                     "Prioridad del hilo que hace los fotogramas mientras espera (0 = no se sube)")
+    .range(0, 0x3B)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 742: the pace LSFG wants the game at (0: none); lsfg_present.cpp writes it.
+std::atomic<int> g_renut_lsfg_hold_fps{0};
+// The A/B tests of ports 1680-1689 (audio), not in this build: banjo_renut_tuning.cpp writes it.
+int rex_sound_ab_off_ = 0;
 REXCVAR_DEFINE_BOOL(masseffect_native_nvk_cbufs, false, "NFSMW-NX", "Parche de NVK (no se usa con deko3d)");
 REXCVAR_DEFINE_BOOL(masseffect_native_nvk_dynamic, false, "NFSMW-NX", "Parche de NVK (no se usa con deko3d)");
 REXCVAR_DEFINE_BOOL(masseffect_native_nvk_emission, false, "NFSMW-NX", "Parche de NVK (no se usa con deko3d)");
@@ -89,7 +102,7 @@ void AnotarGpu(double ms) {
 }  // namespace nfsmw::contador
 
 namespace banjo::profiler {
-void FrameBoundaryAtSwap() { nfsmw::panel_perfil::AnotarFotogramaJuego(); }
+void FrameBoundaryAtSwap(std::chrono::steady_clock::time_point) { nfsmw::panel_perfil::AnotarFotogramaJuego(); }
 void SetGpuFrameMs(double ms) {
   nfsmw::panel_perfil::AnotarGpu(ms);
   nfsmw::contador::AnotarGpu(ms);
@@ -236,9 +249,32 @@ u32 TouchSlotSlow(u32 va) {
   g_touch_map[index].store(uint64_t(va) << 32 | slot, std::memory_order_relaxed);
   return slot;
 }
+// The line of the device that draws (port 1648): the queue takes the device, its slot and its bytes from it. As
+// SetDrawingDevice of d3d_native_state.cpp, without 'plain': that is the native setters' shortcut, which NFSMW has not.
+void SyncSetterHot() {
+  SetterHot &h = g_setter_hot;
+  h.touch_compare = g_touch_compare;
+  h.tags_apart = g_tags_apart;
+  h.chain_tags_apart_slot = g_chain_tags_apart_slot;
+  h.chain_prefetch_slot = g_chain_prefetch_slot;
+  h.log_slot = g_log_slot;
+  h.chain_shadow = g_chain_shadow;
+  h.apart_slots = ApartSlots(g_tags_apart, g_chain_tags_apart_slot, kTouchSlots);
+}
+void SetDrawingDevice(u32 va, u32 slot, u8 *bytes) {
+  SyncSetterHot();
+  g_setter_hot.dev_slot = slot;
+  g_setter_hot.dev_bytes = bytes;
+  g_setter_hot.dev_va = va;
+}
+u32 PlainDeviceMissing() { return 1; }
+std::string PlainDeviceNames(u32 missing) { return missing ? "NFSMW has no native setters" : ""; }
+// Port 1720: the native setters' code asked for in advance; without them there is none to ask for.
+CodePiece::CodePiece(CodeSite, uintptr_t, uint32_t) {}
 // Katamari's occlusion queries (this game's go through src/nfsmw_motor/consultas.cpp): never open.
 bool g_occlusion_query_open = false;
 float g_occlusion_draw_ratio = 0.0f;
+bool OcclusionExcludeRoomLocked() { return true; }  // port 1988: NFSMW's count is taken around each draw of its own
 void OcclusionExcludeBeginLocked() {}
 void OcclusionExcludeEndLocked() {}
 }  // namespace renut::gpu::native

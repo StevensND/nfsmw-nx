@@ -32,12 +32,15 @@ uint32_t Le32(const uint8_t* p) {
 }
 uint64_t Le64(const uint8_t* p) { return uint64_t(Le32(p)) | (uint64_t(Le32(p + 4)) << 32); }
 
-bool ReadExactly(FileHandle& f, uint64_t offset, void* to, size_t length) {
+// Port 1478 (host code round, 2026-12-27): not inlined, nor this file's handle's Read and destructor. GCC guesses that the FileHandle behind a
+// virtual call is the one class of it that it sees here and puts a copy of its function at every call: ten reads and
+// closes in OpenSfdHevc alone, though the file below a .hevc is never a .hevc.
+[[gnu::noinline]] bool ReadExactly(FileHandle& f, uint64_t offset, void* to, size_t length) {
   size_t got = 0;
   return f.Read(size_t(offset), to, length, &got) && got == length;
 }
 
-void LogBad(const std::filesystem::path& path, const char* why) {
+[[gnu::cold, gnu::noinline]] void LogBad(const std::filesystem::path& path, const char* why) {
   static std::atomic<uint32_t> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
     REXFS_ERROR("[hevc] {}: {}", rex::path_to_utf8(path), why);
@@ -79,6 +82,7 @@ struct Segment {
 class Movie final : public SfdHevcMovie {
  public:
   explicit Movie(std::unique_ptr<FileHandle> file) : file_(std::move(file)) {}
+  [[gnu::noinline]] ~Movie() override {}  // port 1478: one of it, not one in the shared_ptr's code as well
   bool ReadFrame(uint32_t index, std::vector<uint8_t>* out) const override {
     if (index >= frames.size()) return false;
     const SfdHevcFrame& f = frames[index];
@@ -153,14 +157,14 @@ class SfdHevcHandle final : public FileHandle {
         segments_(std::move(segments)),
         pictures_(std::move(pictures)),
         movie_(std::move(movie)) {}
-  ~SfdHevcHandle() override {
+  [[gnu::noinline]] ~SfdHevcHandle() override {
     Registry& r = GetRegistry();
     std::lock_guard<std::mutex> lock(r.mutex);
     auto it = r.movies.find(movie_->id);
     if (it != r.movies.end() && --it->second.open == 0) it->second.closed = std::chrono::steady_clock::now();
   }
 
-  bool Read(size_t file_offset, void* buffer, size_t buffer_length, size_t* out_bytes_read) override {
+  [[gnu::noinline]] bool Read(size_t file_offset, void* buffer, size_t buffer_length, size_t* out_bytes_read) override {
     std::lock_guard<std::mutex> lock(mutex_);
     *out_bytes_read = 0;
     if (file_offset >= header_.size) return true;
@@ -225,10 +229,10 @@ bool HasSfdHevcSuffix(std::string_view name) {
 }
 
 // NAME.hevc.lz4b (kPackedSfdHevcSuffix): the .hevc movie it holds, through OpenLz4Blocks; any other handle as it is.
-static bool IsPacked(const std::filesystem::path& path) {
+[[gnu::noinline]] static bool IsPacked(const std::filesystem::path& path) {
   return HasLz4BlocksSuffix(rex::path_to_utf8(path.filename()));
 }
-static std::unique_ptr<FileHandle> Unpacked(std::unique_ptr<FileHandle> f) {
+[[gnu::noinline]] static std::unique_ptr<FileHandle> Unpacked(std::unique_ptr<FileHandle> f) {
   if (!f || !IsPacked(f->path())) return f;
   return OpenLz4Blocks(std::move(f));  // logs why when it is not a valid .lz4b file
 }

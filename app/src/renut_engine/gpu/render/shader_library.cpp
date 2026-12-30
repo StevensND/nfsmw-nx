@@ -4,6 +4,7 @@
 #include "renut_engine/gpu/render/shader_library.h"
 
 #include <algorithm>
+#include <rex/cold_sort.h>  // port 1499
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -140,7 +141,7 @@ ShaderTable &Table() {
       t.merged_entries.push_back(e);
     }
     const size_t own = t.merged_entries.size() - installed;
-    std::sort(t.merged_entries.begin(), t.merged_entries.end(),
+    rex::ColdSort(t.merged_entries.begin(), t.merged_entries.end(),
               [](const ShaderCacheEntry &a, const ShaderCacheEntry &b) { return a.hash < b.hash; });
     t.entries = t.merged_entries.data();
     t.count = t.merged_entries.size();
@@ -266,6 +267,15 @@ uint64_t ShaderCacheHostBytes() {
   return g_decompressed_bytes.load(std::memory_order_relaxed);
 }
 
+// Port 1087 (BAO-NX, 2026-12-26; reworked): a missing shader an earlier run saved already is not written again. The
+// captures were only kept apart within a run, and each one creates a file on the SD card (about 30 ms) on the thread that
+// loads the shader: 560 missing shaders cost a level load 16 s of writes in every run. The peer listed the folder once and
+// took every name for a whole file; here the file must have the container's size, so one cut short by a crash is written
+// again, and nothing is listed (a folder of thousands).
+REXCVAR_DEFINE_BOOL(renut_shader_capture_keep, true, "Nuts&Bolts/Graphics",
+                    "A shader missing from the shader cache that an earlier run captured already (a file of its name and "
+                    "size in renut_shader_capture_dir) is not written again. false: written once every run");
+
 void CaptureMissingShader(const uint8_t *container, bool pixel_shader, uint64_t hash) {
   std::lock_guard lock(g_capture_mutex);
   if (!g_captured.insert(hash).second)
@@ -279,6 +289,14 @@ void CaptureMissingShader(const uint8_t *container, bool pixel_shader, uint64_t 
       dir / fmt::format("{}_{:016x}.bin", pixel_shader ? "ps" : "vs", hash);
 
   std::error_code ec;
+  if (REXCVAR_GET(renut_shader_capture_keep)) {  // port 1087
+    if (const auto saved = std::filesystem::file_size(path, ec); !ec && size != 0 && saved == size) {
+      RGPU_WARN("Shader {:016X} is not in the shader cache: an earlier run captured it to {}, the next build adds it",
+                hash, path.string());
+      return;
+    }
+    ec.clear();
+  }
   std::filesystem::create_directories(dir, ec);
   std::ofstream out(path, std::ios::binary);
   if (out)

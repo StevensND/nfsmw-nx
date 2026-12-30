@@ -1,14 +1,16 @@
 // blur-nx (2026-11-18): the game menu.
 //
-// Tabs: Settings (the player's file's nine keys and rumble), Achievements (the game's own list, names, gamerscores and
-// images, read from its default.xex at run time: nothing of the game's is in the NRO), P1 to P4 Controls (the Switch
-// buttons that press each Xbox 360 button, input_p1_* ... input_p4_*).
+// Tabs (port 1865, game_menu_pages.h): Graphics, Controls, a game's own rows, System and Achievements, each with a list on top
+// that says which of its pages is shown. Controls has a page a player (the Switch buttons that press each Xbox 360 button,
+// input_p1_* ... input_p4_*), one for the sticks and one for rumble and the Joy-Cons. Achievements: the game's own list, names,
+// gamerscores and images, read from its default.xex at run time: nothing of the game's is in the NRO.
 //
 // - Opened by A+B+X+Y+L+R held together (switch_input_driver.cpp sends F8, this dialog's bind; F8 on the PC too).
 //   The six buttons still held are ignored until they are released.
 // - Closed by + (Start; Escape or F8 on the PC). The game sees untouched controllers from the opening until every
 //   button is released after the close (rex::ui::GameInputBlocked), so the + that closes it does not pause the game.
-// - Up / Down choose, Left / Right (or the confirm button) change, L / R change tabs; the touch screen works too.
+// - Up / Down choose, Left / Right (or the confirm button) change, L / R change tabs; the touch screen works too. On the
+//   list's own row Left / Right turn the page, and the confirm button opens the list.
 // - Settings the running game can take apply at once; the others (marked *) are written for the next start. The
 //   player's file (blur.toml, or the test builds' renut.toml) is written when the menu closes, key by key: the rest of
 //   the file is kept as it is.
@@ -23,12 +25,18 @@
 
 #include <rex/ui/imgui_dialog.h>
 
+#include "game_menu_apply_rule.h"  // port 1980
+#include "game_menu_pages.h"  // port 1865
+
 struct ImFont;
 struct ImFontAtlas;
 struct ImGuiIO;
 
 namespace rex {
 class Runtime;
+namespace input {
+class InputSystem;
+}  // namespace input
 namespace system {
 class AchievementManager;
 }  // namespace system
@@ -66,18 +74,20 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
     std::string label, key, help;
     bool restart = false;          // * (read at start): written for the next start, not applied
     bool always_in_file = true;    // one of the player's file's keys; else written only when not the default
-    bool apply_on_close = false;   // live, but taken when the menu closes (a heavy change: the render targets)
+    bool apply_on_close = false;   // live, but taken when the menu closes
+    bool heavy = false;            // port 1980: live, a heavy change (the render targets): at once, but of presses close together the last (HeavyChoices)
     std::vector<Choice> choices;
     int value = 0;                 // the choice shown (-1: a value of the file's that is none of them, `custom`)
     int running = 0;               // the choice the game runs with (a * setting's value at start)
     int default_choice = 0;
     std::string custom;            // the raw value when value is -1
     bool dirty = false;
+    bool no_wrap = false;          // port 1247: Left at the first choice and Right at the last stay there (a long row of numbers)
+    int page = -1;                 // port 1865: its page (game_menu_pages.h's MenuPage); -1: by its key. A game's hook may name one
     // nfsmw-nx (2026-12-19): a row with no key of its own (its key starts with '#'): each choice sets the next
     // presets[0].size rows to these raw values; the last choice (an empty list) is "custom" and shows those rows.
     std::vector<std::vector<std::string>> presets;
     bool hidden = false;                   // one of those rows, while a preset rules
-    bool no_wrap = false;                  // a number's row: stops at its ends
     std::vector<std::string> choice_help;  // a help for each choice, in place of `help`
     // A row that does something in place of holding a key (SetGameMenuSavesRows): its text is `custom` (value -1).
     std::function<void(int step)> act;
@@ -88,7 +98,6 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
  protected:
   void OnDraw(ImGuiIO& io) override;
 
-
  public:
   // nfsmw-nx (2026-12-19): the menu's language row now (game_menu_text.h), for a game's own dialogs.
   int LanguageRow() const { return UiLanguage(); }
@@ -96,27 +105,38 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
  private:
   static constexpr int kCheatTabs = 3;
   enum class State { kClosed, kOpening, kOpen, kClosing };
-  enum Tab { kSettings, kPicture, kMusic, kSaves, kAchievements, kP1, kP2, kP3, kP4, kCheats, kTabCount = kCheats + kCheatTabs };
 
   void Open();
   void BeginClose();
   void LoadValues();
-  void RefreshMusicText();
   void Change(Setting& s, int step);
   void Apply(Setting& s);
   void SyncPresets(std::vector<Setting>& rows, bool read);  // nfsmw-nx (2026-12-19): the preset rows
-  void StepRow(int step);
+  void RefreshMusicText();                                  // and the music page's rows that act: their texts now
+  void RefreshSaves();                                      // and the saves page's rows, made again when they must be
   void Save();
   bool AnyButtonDown() const;
-  int UiLanguage() const;  // the game's language's row in game_menu_text.h
+  int UiLanguage() const;  // the player's language's row in game_menu_text.h
   void Relabel();          // the rows' texts again in the menu's language
   rex::system::AchievementManager* Achievements() const;
-  int RowCount() const;
-  bool TabShown(int tab) const;
-  void StepTab(int step);  // nfsmw-nx (2026-12-19): past the Picture tab when the game has no rows for it
+  rex::input::InputSystem* Input() const;  // port 1570: the game's controllers (null before the runtime)
+  // Port 1865: the page shown, and its rows.
+  int Page() const { return page_[tab_]; }
+  bool PageShown(int page) const;      // it has rows (the achievements' three: always)
+  std::vector<int> PagesOf(int tab) const;
+  bool TabShown(int tab) const { return IsCheatTab(tab) == cheats_only_ && !PagesOf(tab).empty(); }
+  void SettlePage();                   // the tab's first page with rows, when the one it had has none
+  int FirstRow() const;                // port 2078: -1, the list's own row; 0 where the tab has one page (no list)
+  void TurnPage(int step);             // the tab's next page that is shown, round its end
+  void ShowRow(const Setting& s);      // its tab, its page and itself
+  std::vector<Setting*> Rows();        // the page's rows (none for the achievements)
+  int RowCount();
+  Setting* Chosen();                   // the row chosen, or null (the list's own row, the achievements)
 
   void DrawTabs(float width);
-  void DrawSettingsRows(std::vector<Setting>& rows, bool controls, int player);
+  void DrawPageBar(float width);       // the list's own row
+  void DrawPageList();                 // the list, open, over the page's rows
+  void DrawSettingsRows(const std::vector<Setting*>& rows, bool controls);
   void DrawAchievements();
   void DrawFooter(float height);
   float FooterHeight(float width) const;
@@ -128,24 +148,28 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   std::unique_ptr<rex::ui::AchievementIconCache> icons_;
 
   State state_ = State::kClosed;
-  int tab_ = kSettings;
-  int row_[kTabCount] = {};
+  int tab_ = kTabGraphics;
+  int page_[kMenuTabs] = {kPageResolution, kPagePlayer1, kPageGame, kPageMusic, kPageSaves, kPageSystem, kPageAll,
+                          kPagePursuit, kPageCar, kPageCareer};  // each tab's page
+  int row_[kMenuPages];  // each page's row chosen; -1: the list's own row (from the constructor; FirstRow)
+  bool list_open_ = false;
+  int list_row_ = 0;  // the page chosen in the open list (its place among the tab's)
   bool scroll_to_row_ = false;
   std::vector<Setting> settings_;
-  std::vector<Setting> picture_;  // nfsmw-nx (2026-12-19): SetGameMenuPictureRows; empty: no such tab
-  std::vector<Setting> music_;    // the same, SetGameMenuMusicRows
-  double music_next_ = 0;         // when its tab asks again for what its rows say
-  std::vector<Setting> saves_;    // SetGameMenuSavesRows
+  std::vector<Setting> sticks_;  // port 1247: each stick's response
+  double music_next_ = 0;         // nfsmw-nx (2026-12-19): when the music page asks again for what its rows say
+  std::vector<Setting> saves_;    // SetGameMenuSavesRows (picture and music rows: in settings_, by their page)
   bool saves_stale_ = false;      // a row acted: made again before the next frame's input
-  int saves_seen_ = -1;           // the row the last frame had (-1: another tab)
+  int saves_seen_ = -2;           // the row the last frame had (-2: another page)
   std::vector<Setting> controls_[4];
   std::vector<Setting> cheats_[kCheatTabs];  // SetGameMenuCheatRows: the shown one is made again several times a second
   double cheats_next_ = 0;
   bool cheats_only_ = false;      // opened by OpenCheats
-  int tab_before_cheats_ = kSettings;
-  int cheat_tab_ = kCheats;       // the last one shown
+  int tab_before_cheats_ = kTabGraphics;
+  int cheat_tab_ = kTabPursuit;       // the last one shown
   bool loaded_ = false;
   float row_height_ = 0.0f;
+  HeavyChoices heavy_;             // port 1980
   uint32_t draws_since_open_ = 0;  // port 436: the frames drawn since Open (the log's first and 120th)
 };
 
@@ -156,11 +180,11 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
 using GameMenuRowsHook = void (*)(std::vector<GameMenuDialog::Setting>& settings, int language_row,
                                   const std::string& file);
 void SetGameMenuRows(GameMenuRowsHook hook);
-// nfsmw-nx (2026-12-19): a game's own second tab, right of Settings (NFSMW's picture: motion blur, the yellow filter).
-// The hook returns the tab's name and fills its rows; none set: no such tab.
+// nfsmw-nx (2026-12-19): a game's own Picture page, last of Graphics (NFSMW's motion blur, the yellow filter).
+// The hook returns the page's name and fills its rows; none set: no such page.
 using GameMenuPictureHook = std::string (*)(std::vector<GameMenuDialog::Setting>& rows, int language_row);
 void SetGameMenuPictureRows(GameMenuPictureHook hook);
-// and a third one, right of it (NFSMW's music); shown is called twice a second while that tab is in view
+// and a tab of its own (NFSMW's music); shown is called twice a second while that tab is in view
 void SetGameMenuMusicRows(GameMenuPictureHook hook, void (*shown)());
 // nfsmw-nx (2026-12-27): the cheats' rows, never among the menu's tabs: OpenCheats shows them alone, in three tabs of
 // their own (cheat_tab: 0 to 2). The hook returns that tab's name.

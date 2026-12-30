@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -41,6 +42,12 @@ enum class AchievementUnlockResult {
 
 using AchievementListenerHandle = uint64_t;
 using AchievementCallback = std::function<void(const AchievementEvent&)>;
+
+// Port 1468 (host code round, 2026-12-27; idea 6669): writes `text` to `path` by way of a .tmp file beside it, the folder made
+// first where it is missing; true when the file is in its place. A step that fails is one warning that begins with `who`, and
+// what was there before stays as it is. Port 1297: so it is when the text cannot be written to its end (a full card), and
+// when the new file cannot take the old one's name.
+bool WriteTextFileByTmp(const std::filesystem::path& path, std::string_view text, const char* who);
 
 class AchievementManager {
  public:
@@ -76,6 +83,9 @@ class AchievementManager {
 
  private:
   static uint64_t CurrentFileTime();
+
+  // Adds or overrides, with mutex_ held (port 1468).
+  void PutAchievement(AchievementInfo&& info);
 
   void DispatchCallbacks(
       const std::unordered_map<AchievementListenerHandle, AchievementCallback>& callbacks,

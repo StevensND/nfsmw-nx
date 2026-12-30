@@ -277,8 +277,8 @@ REXCVAR_DEFINE_BOOL(single_tile, false, "Nuts&Bolts/Graphics",
                     "Experimental: with disable_msaa, draw the frame as one tile instead of predicated tiling. "
                     "Breaks the post-process EDRAM layout (bands at the top and bottom of the screen).");
 
-// nfsmw-nx (2026-12-01): sub_821F99C0 is N&B's address; in Need for Speed: Most Wanted it is another function. Off
-// with the other hooks at N&B's / Katamari's addresses (KATAMARI_BANJO_ADDRESS_HOOKS, undefined = 0).
+// Port 1245 (nfsmw-nx, StevensND): Nuts & Bolts' address, so only for its build, as its neighbours are. In another game it hooked
+// whatever function starts there (its return value changed with single_tile and disable_msaa), or stopped the link where none does.
 #if KATAMARI_BANJO_ADDRESS_HOOKS
 REX_EXTERN(__imp__sub_821F99C0);
 REX_HOOK_RAW(sub_821F99C0) {

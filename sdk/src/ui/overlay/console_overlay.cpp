@@ -9,6 +9,7 @@
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
  */
+#include <rex/cold_sort.h>  // port 1499
 #include <rex/ui/overlay/console_overlay.h>
 #include <rex/cvar.h>
 #include <imgui.h>
@@ -172,12 +173,12 @@ void ConsoleDialog::ExecuteCommand(std::string_view cmd) {
 
   if (cmd == "help" || cmd == "?") {
     auto names = rex::cvar::ListFlags();
-    std::sort(names.begin(), names.end());
+    rex::ColdSortWhole(names.begin(), names.end());
     for (auto& n : names) {
       const auto* info = rex::cvar::GetFlagInfo(n);
       std::string line = "  " + n;
       if (info)
-        line += " = " + info->getter() + "  (" + info->description + ")";
+        line += " = " + info->getter() + "  (" + info->description.str() + ")";
       AddLocal(spdlog::level::info, line);
     }
     return;

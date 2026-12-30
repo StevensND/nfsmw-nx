@@ -3530,9 +3530,13 @@ TargetNVC0::createCodeEmitterNVC0(Program::Type type)
 CodeEmitter *
 TargetNVC0::getCodeEmitter(Program::Type type)
 {
+#if 1 // port 1495: TargetGM107 has its own (CodeEmitterGM107); nothing makes a plain TargetNVC0 (Target::create)
+   return NULL;
+#else
    if (chipset >= NVISA_GK20A_CHIPSET)
       return createCodeEmitterGK110(type);
    return createCodeEmitterNVC0(type);
+#endif
 }
 
 } // namespace nv50_ir

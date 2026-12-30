@@ -276,8 +276,12 @@ static int ZSTD_allocateChainTable(const ZSTD_strategy strategy,
  */
 static ZSTD_paramSwitch_e ZSTD_resolveEnableLdm(ZSTD_paramSwitch_e mode,
                                  const ZSTD_compressionParameters* const cParams) {
+#if RENUT_ZSTD_ONE_SHOT  /* port 1923 */
+    return ZSTD_ps_disable;
+#else
     if (mode != ZSTD_ps_auto) return mode;
     return (cParams->strategy >= ZSTD_btopt && cParams->windowLog >= 27) ? ZSTD_ps_enable : ZSTD_ps_disable;
+#endif
 }
 
 static int ZSTD_resolveExternalSequenceValidation(int mode) {
@@ -2733,7 +2737,7 @@ int ZSTD_seqToCodes(const seqStore_t* seqStorePtr)
 static int ZSTD_useTargetCBlockSize(const ZSTD_CCtx_params* cctxParams)
 {
     DEBUGLOG(5, "ZSTD_useTargetCBlockSize (targetCBlockSize=%zu)", cctxParams->targetCBlockSize);
-    return (cctxParams->targetCBlockSize != 0);
+    return !RENUT_ZSTD_ONE_SHOT && (cctxParams->targetCBlockSize != 0);
 }
 
 /* ZSTD_blockSplitterEnabled():
@@ -2745,7 +2749,7 @@ static int ZSTD_blockSplitterEnabled(ZSTD_CCtx_params* cctxParams)
 {
     DEBUGLOG(5, "ZSTD_blockSplitterEnabled (postBlockSplitter=%d)", cctxParams->postBlockSplitter);
     assert(cctxParams->postBlockSplitter != ZSTD_ps_auto);
-    return (cctxParams->postBlockSplitter == ZSTD_ps_enable);
+    return !RENUT_ZSTD_ONE_SHOT && (cctxParams->postBlockSplitter == ZSTD_ps_enable);
 }
 
 /* Type returned by ZSTD_buildSequencesStatistics containing finalized symbol encoding types
@@ -3049,6 +3053,18 @@ ZSTD_entropyCompressSeqStore(
     return cSize;
 }
 
+#if RENUT_ZSTD_ONE_SHOT
+/* Port 1923 (host code round, 2026-12-28): in the place of the block functions for a dictionary, or for a source in several pieces, which
+ * ZSTD_compress() has not: a block without matches, valid if it were ever asked for. */
+static size_t ZSTD_compressBlock_literals(ZSTD_matchState_t* ms, seqStore_t* seqStore, U32 rep[ZSTD_REP_NUM], void const* src, size_t srcSize)
+{
+    (void)ms; (void)seqStore; (void)rep; (void)src;
+    return srcSize;
+}
+#define ZSTD_compressBlock_fast_extDict        ZSTD_compressBlock_literals
+#define ZSTD_compressBlock_fast_dictMatchState ZSTD_compressBlock_literals
+#endif
+
 /* ZSTD_selectBlockCompressor() :
  * Not static, but internal use only (used by long distance matcher)
  * assumption : strat is a valid strategy */
@@ -3229,11 +3245,13 @@ static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
     /* TODO: See 3090. We reduced MIN_CBLOCK_SIZE from 3 to 2 so to compensate we are adding
      * additional 1. We need to revisit and change this logic to be more consistent */
     if (srcSize < MIN_CBLOCK_SIZE+ZSTD_blockHeaderSize+1+1) {
+#if !RENUT_ZSTD_ONE_SHOT
         if (zc->appliedParams.cParams.strategy >= ZSTD_btopt) {
             ZSTD_ldm_skipRawSeqStoreBytes(&zc->externSeqStore, srcSize);
         } else {
             ZSTD_ldm_skipSequences(&zc->externSeqStore, srcSize, zc->appliedParams.cParams.minMatch);
         }
+#endif
         return ZSTDbss_noCompress; /* don't even attempt compression below a certain srcSize */
     }
     ZSTD_resetSeqStore(&(zc->seqStore));
@@ -3262,6 +3280,7 @@ static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
             for (i = 0; i < ZSTD_REP_NUM; ++i)
                 zc->blockState.nextCBlock->rep[i] = zc->blockState.prevCBlock->rep[i];
         }
+#if !RENUT_ZSTD_ONE_SHOT  /* (port 1923: no sequences from outside, no long distance matching) */
         if (zc->externSeqStore.pos < zc->externSeqStore.size) {
             assert(zc->appliedParams.ldmParams.enableLdm == ZSTD_ps_disable);
 
@@ -3369,7 +3388,9 @@ static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
                     );
                     lastLLSize = blockCompressor(ms, &zc->seqStore, zc->blockState.nextCBlock->rep, src, srcSize);
             }   }
-        } else {   /* not long range mode and no external matchfinder */
+        } else
+#endif
+        {   /* not long range mode and no external matchfinder */
             ZSTD_blockCompressor const blockCompressor = ZSTD_selectBlockCompressor(
                     zc->appliedParams.cParams.strategy,
                     zc->appliedParams.useRowMatchFinder,
@@ -5159,6 +5180,9 @@ ZSTD_compress_insertDictionary(ZSTD_compressedBlockState_t* bs,
         RETURN_ERROR_IF(dictContentType == ZSTD_dct_fullDict, dictionary_wrong, "");
         return 0;
     }
+#if RENUT_ZSTD_ONE_SHOT
+    RETURN_ERROR(dictionary_wrong, "built without dictionaries for the compressor (port 1923)");
+#else
 
     ZSTD_reset_compressedBlockState(bs);
 
@@ -5179,6 +5203,7 @@ ZSTD_compress_insertDictionary(ZSTD_compressedBlockState_t* bs,
     /* dict as full zstd dictionary */
     return ZSTD_loadZstdDictionary(
         bs, ms, ws, params, dict, dictSize, dtlm, tfp, workspace);
+#endif
 }
 
 #define ZSTD_USE_CDICT_PARAMS_SRCSIZE_CUTOFF (128 KB)

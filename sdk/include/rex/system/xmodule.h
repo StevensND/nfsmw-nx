@@ -80,7 +80,7 @@ class XModule : public XObject {
   static object_ref<XModule> GetFromHModule(KernelState* kernel_state, void* hmodule);
   static uint32_t GetHandleFromHModule(void* hmodule);
 
-  virtual bool Save(stream::ByteStream* stream) override;
+  bool Save(stream::ByteStream* stream);
   static object_ref<XModule> Restore(KernelState* kernel_state, stream::ByteStream* stream);
 
  protected:

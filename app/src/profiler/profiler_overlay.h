@@ -32,7 +32,7 @@ class ProfilerOverlayDialog : public rex::ui::ImGuiDialog {
   explicit ProfilerOverlayDialog(rex::ui::ImGuiDrawer* drawer) : rex::ui::ImGuiDialog(drawer) {
     rex::ui::RegisterBind("bind_profiler", "F5", "Toggle CPU/GPU profiler", [] {
       rex::cvar::SetFlagByName("banjo_show_profiler", REXCVAR_GET(banjo_show_profiler) ? "false" : "true");
-    });
+    }, rex::ui::BindOpens::kDeveloper);
   }
   ~ProfilerOverlayDialog() override { rex::ui::UnregisterBind("bind_profiler"); }
 

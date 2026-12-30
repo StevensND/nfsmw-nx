@@ -69,6 +69,9 @@ import re
 import struct
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guest_image  # noqa: E402  (port 1043)
+
 ENABLE = 'ctx.fpscr.enableFlushMode();'
 DISABLE = 'ctx.fpscr.disableFlushMode();'
 KNOWN_ON = 'REX_FLUSH_KNOWN_ON();'
@@ -82,6 +85,25 @@ IFGOTO = re.compile(r'^if \(.*\) goto (loc_[0-9A-Fa-f]+);$')
 # Also the return of a leaf function after tools/leaf_locals.py: `{ REX_LEAF_STORE(l_r3, r3); return; }`.
 RETURN = re.compile(r'^(?:\{ (?:REX_LEAF_STORE\(\w+, \w+\); )+)?return\b[^;]*;(?: \})?$')
 DIRECT_CALL = re.compile(r'^__imp__(sub_[0-9A-F]{8})\(ctx, base\);$')
+# Port 1039 (clos2-nx f2409c32b, 2026-12-25): the register save / restore helpers are called by their plain name
+# (`__restgprlr_29(ctx, base);`), and such a call counted as one that may leave any mode. In a game whose registers stay in ctx nearly
+# every function with a frame returns through one, so none had an exit mode or could keep its caller's. They are recompiled
+# functions like any other: their own summary counts, unless a hook names them (HOOKED_HELPERS, filled in main; None: not looked
+# at, as before). RENUT_FLUSH_HELPERS=0: as before.
+HELPER_CALL = re.compile(r'^(__(?:save|rest)(?:gprlr|fpr|vmx)_\d+)\(ctx, base\);$')
+HOOKED_HELPERS = None
+
+
+def direct_callee(s):
+    """The recompiled function the statement calls directly, or None."""
+    m = DIRECT_CALL.match(s)
+    if not m and HOOKED_HELPERS is not None:
+        m = HELPER_CALL.match(s)
+        if m and m.group(1) in HOOKED_HELPERS:
+            m = None
+    return m.group(1) if m else None
+
+
 TRAILING_COMMENT = re.compile(r'^(.*?[;{}:])\s*//.*$')
 # Hands ctx to other code, or touches the mode word some other way.
 RESET = re.compile(r'\bctx\s*[,)]|REX_CALL_INDIRECT_FUNC|fpscr|setjmp|longjmp|FlushMode|REX_FLUSH_')
@@ -192,7 +214,7 @@ class Flow:
                     self.exits.append(k)  # `if (...) return;`
                 if not nxt:
                     self.exits.append(k)  # falls off the end
-            call = DIRECT_CALL.match(s)
+            call = direct_callee(s)
             if forced or incomplete:
                 self.kind[k] = UNKNOWN
             elif s == ENABLE or s in SET_ON:
@@ -200,7 +222,7 @@ class Flow:
             elif s == DISABLE or s in SET_OFF:
                 self.kind[k] = OFF
             elif call:
-                self.kind[k] = ('call', call.group(1))
+                self.kind[k] = ('call', call)
             elif RESET.search(s) or STRUCTURED.match(s) or s[0] == '}' or s[-1] == '{' or \
                     (s[-1] == ':' and not LABEL.match(s)):
                 self.kind[k] = UNKNOWN
@@ -263,10 +285,10 @@ class Flow:
 CONST_ASSIGN = re.compile(r'\.s64 = (-?\d+);$')
 ADD_IMM = re.compile(r'\.s64 = (?:ctx\.)?r\d+\.s64 \+ (-?\d+);$')
 OR_IMM = re.compile(r'\.u64 = (?:ctx\.)?r\d+\.u64 \| (\d+);$')
-ADDRESS = re.compile(r'(?<![0-9A-Fa-f])(8[2-9][0-9A-Fa-f]{6})(?![0-9A-Fa-f])')
+ADDRESS = re.compile(guest_image.ANY_CODE)  # (only addresses of the game's functions are kept)
 
 
-def addresses_in_image(path, wanted, base=None):
+def addresses_in_image(path, wanted, load_base=None):
     """The members of `wanted` (guest addresses) that are in the image as a big-endian 32-bit word, plus its entry
     point. Every section but the unwind table and the relocations, at every byte offset.
 
@@ -277,12 +299,7 @@ def addresses_in_image(path, wanted, base=None):
     if image[:2] != b'MZ' or image[pe:pe + 4] != b'PE\0\0':
         sys.exit('ERROR (post-codegen patch): flush_mode_flow: the image dump is not a PE image')
     sections, opt_size = struct.unpack_from('<H', image, pe + 6)[0], struct.unpack_from('<H', image, pe + 20)[0]
-    if base is None:
-        base = struct.unpack_from('<I', image, pe + 24 + 28)[0]
-    # pgr3-nx (2026-11-30): XDK 2.0.2099's linker left the PE header's ImageBase at 0x00400000 (Project Gotham Racing 3,
-    # title update 5 too); the XEX loads every executable at 0x82000000. Only the RVAs are the PE header's to give.
-    if not 0x80000000 <= base < 0xA0000000:
-        base = 0x82000000
+    base = guest_image.image_base(image, load_base)  # port 1043: a module's PE header keeps the linker's
     found = {(base + struct.unpack_from('<I', image, pe + 24 + 16)[0]) & 0xFFFFFFFF} & wanted
     table = pe + 24 + opt_size
     for i in range(sections):
@@ -351,6 +368,11 @@ def main():
                     open(path, 'w', encoding='utf-8', newline='\n').write(new)
         print('flush_mode_flow: undone in %d files' % changed_files)
         return
+    if os.environ.get('RENUT_FLUSH_HELPERS', '1') != '0':  # port 1039
+        global HOOKED_HELPERS
+        import dead_ctx_defs
+        HOOKED_HELPERS = dead_ctx_defs.hooked_names({'__%s%s_%d' % (k, bank, n) for k in ('save', 'rest')
+                                                     for bank in ('gprlr', 'fpr', 'vmx') for n in range(128)})
 
     # Pass 1: every function. Those with flush-mode statements keep their body for the dataflow; the others only
     # what a "keeps" summary needs: whether anything but direct calls could change the mode, and whom they call.
@@ -396,9 +418,9 @@ def main():
                             c = ADD_IMM.search(s) or OR_IMM.search(s)
                             if c:
                                 lows.add(int(c.group(1)))
-                    c = DIRECT_CALL.match(s)
+                    c = direct_callee(s)
                     if c:
-                        callees.add(c.group(1))
+                        callees.add(c)
                     elif MODE.search(s):
                         has_mode = True
                     elif RESET.search(s):
@@ -453,10 +475,7 @@ def main():
     if a.image and summaries is not None:
         address_of = {int(name[4:], 16): name for name in defined if re.match(r'sub_[0-9A-F]{8}$', name)}
         wanted = set(address_of)
-        image_base = re.search(r'#define REX_IMAGE_BASE (0x[0-9A-Fa-f]+)',
-                               open(os.path.join(a.gen, pchs[0]), encoding='utf-8').read())
-        taken = addresses_in_image(a.image, wanted, int(image_base.group(1), 16) if image_base else None) | \
-            (built & wanted) | \
+        taken = addresses_in_image(a.image, wanted, guest_image.gen_image_base(a.gen)) | (built & wanted) | \
             (addresses_in_text(a.sources, a.tomls) & wanted)
         eligible = {address_of[x] for x in wanted - taken}
         flows = {name: flow for name, (_, _, flow) in with_mode.items()}

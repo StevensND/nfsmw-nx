@@ -42,6 +42,12 @@ void FreeRaw(void *host);
 void Register(u32 guest_va, RecordKind kind);
 void Unregister(u32 guest_va);
 bool Lookup(u32 guest_va, RecordKind *out_kind);
+// Port 1439 (host code round, 2026-12-27): Lookup for one kind: whether guest_va is a record of it.
+bool IsKind(u32 guest_va, RecordKind kind);
+// Port 1640: the block the records come from: its first guest address and its size, 0 before Init; and the host address of the first.
+bool HeapBlock(u32 *base_va, u32 *bytes, void **host);
+// Port 1591: the line Lookup(guest_va) will read, asked for (a hint; any address).
+void Ask(u32 guest_va);
 // Changes whenever a record is unregistered: lookups cached under an older
 // value may name a destroyed record.
 uint64_t Generation();
@@ -90,8 +96,7 @@ void DestroyRecord(T *record) {
 // Our record at guest_va if it is one of 'kind', else nullptr.
 template <typename T>
 T *FindRecord(u32 guest_va, RecordKind kind) {
-  RecordKind found;
-  if (!guest_va || !records::Lookup(guest_va, &found) || found != kind)
+  if (!guest_va || !records::IsKind(guest_va, kind))
     return nullptr;
   return REX_KERNEL_MEMORY()->TranslateVirtual<T *>(guest_va);
 }

@@ -47,10 +47,13 @@
 #endif
 
 #include "cpu/banjo_hot_common.h"
+#include "cpu/hot/natives_fixed.h"  // ports 1291, 2079
+#include "cpu/hot/own_natives.h"    // port 2079: a game's own
 // blur-nx (2026-11-12; port 96): the natives' fmadds / fnmsubs take the generated code's form (tools/fma_single.py
 // writes it into the pch; a file without the pch gets the same definition here).
 #ifndef REX_FMADDS
 #include <rex/ppc/fma_single.h>
+#include <rex/ppc/float_be.h>
 #define REX_FMADDS(a, b, c) rex::ppc::FmaddsSingle((a), (b), (c))
 #endif
 #include <rex/ppc/diet_ops.h>  // katamari-nx: rex::ppc::SingleToDoublePure
@@ -58,16 +61,43 @@
 #include <rex/ppc/vec_matrix.h>  // and VecMatRow
 #include "cpu/hot/renut_pack.h"  // port 687: renut::pack::Pack2101010 (tools/pack2101010_neon.py)
 
+#include <atomic>
+#include <rex/latched_switch.h>  // port 459
+// Port 1291, idea 3500 (2026-12-27): a native's long copy or fill by one shared routine (sdk/src/core/quiet_calls_switch.cpp) that changes
+// only the registers it names, so nothing the code around keeps in a register has to be stored for it. Copied upwards, every load in
+// front of the stores behind it: right for ranges apart and for a destination below its source (what memmove was asked for).
+// (x16: the linker's, which reaches a far routine through it in a program with more than 128 MB of code: port 1541.)
+#if defined(__SWITCH__) && defined(__aarch64__) && !defined(RENUT_NATIVES_LIBC_COPIES)
+[[gnu::always_inline]] inline void RexCopyUp(uint8_t* d, const uint8_t* s, uint64_t n) {
+  register uint8_t* rd_ __asm__("x0") = d;
+  register const uint8_t* rs_ __asm__("x1") = s;
+  register uint64_t rn_ __asm__("x2") = n;
+  __asm__ __volatile__("bl RexQuietCopy" : "+r"(rd_), "+r"(rs_), "+r"(rn_), "+m"(*(uint8_t(*)[])d) : "m"(*(const uint8_t(*)[])s) : "x16", "x30", "v30", "v31", "cc");
+}
+[[gnu::always_inline]] inline void RexFillUp(uint8_t* d, uint8_t v, uint64_t n) {
+  register uint8_t* rd_ __asm__("x0") = d;
+  register uint32_t rv_ __asm__("w1") = v;
+  register uint64_t rn_ __asm__("x2") = n;
+  __asm__ __volatile__("bl RexQuietFill" : "+r"(rd_), "+r"(rn_), "+m"(*(uint8_t(*)[])d) : "r"(rv_) : "x16", "x30", "v30", "cc");
+}
+#else
+[[gnu::always_inline]] inline void RexCopyUp(uint8_t* d, const uint8_t* s, uint64_t n) { std::memmove(d, s, n); }
+[[gnu::always_inline]] inline void RexFillUp(uint8_t* d, uint8_t v, uint64_t n) { std::memset(d, v, n); }
+#endif
+
 // katamari-nx: the in-run A/B's target in its off half (renut_engine/gpu/banjo_renut_tuning.cpp).
 #if defined(SSASR_NO_AB)
 #include "renut_engine/gpu/ssasr_no_ab.h"
 #else
-#include <atomic>
-#include <rex/latched_switch.h>  // port 459
 namespace banjo::renut_gpu {
 extern std::atomic<int> g_ab_off;
 extern int g_ab_off_plain;  // the same, a plain int (the T4 form's choice, A/B 662)
 }  // namespace banjo::renut_gpu
+#endif
+
+// Port 1857: a native's own places for the game's `native` rules (tools/prefetch_ahead.py). A game without a rules file: nothing.
+#if !defined(REX_PF_NATIVE)
+#define REX_PF_NATIVE(function, place, p, ...) ((void)(p))
 #endif
 
 namespace banjo::hand {
@@ -100,15 +130,27 @@ enum : uint32_t {
   kXformChain = 21,  // katamari-nx (2026-11-01, rc10): sub_82277E70
   kBoxTest = 22,     // sub_82265C08
   kXlateMul = 23,    // sub_8223A970
-  kNatives = 24
+  kBaseNatives = 24,
+  kNatives = kBaseNatives + kOwnAddresses.size()  // port 2079: the game's own behind them (own_natives.h; none in the base)
 };
 extern uint8_t g_state[kNatives];
 uint8_t Init(uint32_t which);
+// Port 1291 (2026-12-27). RENUT_NATIVES_FIXED_OFF (app/CMakeLists.txt, option RENUT_NATIVES_FIXED; the Switch build): the answers are
+// constants, made from the game's own settings file (natives_fixed.h; a game's own natives too, port 2079): two loads, two compares and a cold call that could have changed the
+// whole context less at every native (idea 3503). FixedKeysCheck (banjo_hot_guest.cpp) says at the start which key asks for something else.
+// Otherwise, idea 2903: the call that finds a key unread runs the generated body, the later ones the native (both do the same):
+// nothing comes back from the cold way into the native.
+#if defined(RENUT_NATIVES_FIXED_OFF)
+inline constexpr std::array<bool, kNatives> kFixedOn = FixedAnswers<kNatives>(kBaseNatives, kOwnAddresses);
+[[gnu::always_inline]] constexpr bool On(uint32_t which) { return kFixedOn[which]; }
+#else
 [[gnu::always_inline]] inline bool On(uint32_t which) {
   const uint8_t state = g_state[which];
   if (state == 2) [[likely]] return true;
-  return state == 0 && Init(which) == 2;
+  if (state == 0) [[unlikely]] Init(which);
+  return false;
 }
+#endif
 
 namespace detail {
 
@@ -170,36 +212,41 @@ template <class F>
 // 1 <= n <= 64; all loads before all stores (memmove semantics for dst <= src overlap).
 template <bool N = false>
 [[gnu::always_inline]] inline void CopySmall(uint8_t* d, const uint8_t* s, uint32_t n) {
+  // idea 3822: the ends made once
+  const uint8_t* se_ = s + n;
+  if (!__builtin_constant_p(n)) __asm__("" : "+r"(se_));
+  uint8_t* de_ = d + n;
+  if (!__builtin_constant_p(n)) __asm__("" : "+r"(de_));
   if (n >= 16) {
     if (n > 32) {
-      const B16T<N> a = L16<N>(s), b = L16<N>(s + 16), c = L16<N>(s + n - 32), e = L16<N>(s + n - 16);
+      const B16T<N> a = L16<N>(s), b = L16<N>(s + 16), c = L16<N>(se_ - 32), e = L16<N>(se_ - 16);
       S16<N>(d, a);
       S16<N>(d + 16, b);
-      S16<N>(d + n - 32, c);
-      S16<N>(d + n - 16, e);
+      S16<N>(de_ - 32, c);
+      S16<N>(de_ - 16, e);
     } else {
-      const B16T<N> a = L16<N>(s), e = L16<N>(s + n - 16);
+      const B16T<N> a = L16<N>(s), e = L16<N>(se_ - 16);
       S16<N>(d, a);
-      S16<N>(d + n - 16, e);
+      S16<N>(de_ - 16, e);
     }
   } else if (n >= 8) {
     uint64_t a, e;
     std::memcpy(&a, s, 8);
-    std::memcpy(&e, s + n - 8, 8);
+    std::memcpy(&e, se_ - 8, 8);
     std::memcpy(d, &a, 8);
-    std::memcpy(d + n - 8, &e, 8);
+    std::memcpy(de_ - 8, &e, 8);
   } else if (n >= 4) {
     uint32_t a, e;
     std::memcpy(&a, s, 4);
-    std::memcpy(&e, s + n - 4, 4);
+    std::memcpy(&e, se_ - 4, 4);
     std::memcpy(d, &a, 4);
-    std::memcpy(d + n - 4, &e, 4);
+    std::memcpy(de_ - 4, &e, 4);
   } else if (n >= 2) {
     uint16_t a, e;
     std::memcpy(&a, s, 2);
-    std::memcpy(&e, s + n - 2, 2);
+    std::memcpy(&e, se_ - 2, 2);
     std::memcpy(d, &a, 2);
-    std::memcpy(d + n - 2, &e, 2);
+    std::memcpy(de_ - 2, &e, 2);
   } else {
     *d = *s;
   }
@@ -208,40 +255,48 @@ template <bool N = false>
 // 64 < n <= 128; all loads before all stores. (Banjo's calls: a fifth are 64 to 127 bytes.)
 template <bool N = false>
 [[gnu::always_inline]] inline void CopyMedium(uint8_t* d, const uint8_t* s, uint32_t n) {
+  // idea 3822: the ends made once
+  const uint8_t* se_ = s + n;
+  if (!__builtin_constant_p(n)) __asm__("" : "+r"(se_));
+  uint8_t* de_ = d + n;
+  if (!__builtin_constant_p(n)) __asm__("" : "+r"(de_));
   const B16T<N> a = L16<N>(s), b = L16<N>(s + 16), c = L16<N>(s + 32), e = L16<N>(s + 48);
-  const B16T<N> f = L16<N>(s + n - 64), g = L16<N>(s + n - 48), h = L16<N>(s + n - 32), i = L16<N>(s + n - 16);
+  const B16T<N> f = L16<N>(se_ - 64), g = L16<N>(se_ - 48), h = L16<N>(se_ - 32), i = L16<N>(se_ - 16);
   S16<N>(d, a);
   S16<N>(d + 16, b);
   S16<N>(d + 32, c);
   S16<N>(d + 48, e);
-  S16<N>(d + n - 64, f);
-  S16<N>(d + n - 48, g);
-  S16<N>(d + n - 32, h);
-  S16<N>(d + n - 16, i);
+  S16<N>(de_ - 64, f);
+  S16<N>(de_ - 48, g);
+  S16<N>(de_ - 32, h);
+  S16<N>(de_ - 16, i);
 }
 
 // 1 <= n <= 64, every byte = v.
 template <bool N = false>
 [[gnu::always_inline]] inline void FillSmall(uint8_t* d, uint8_t v, uint32_t n) {
+  // idea 3822: the ends made once
+  uint8_t* de_ = d + n;
+  if (!__builtin_constant_p(n)) __asm__("" : "+r"(de_));
   if (n >= 16) {
     const B16T<N> x = Splat16<N>(v);
     S16<N>(d, x);
-    S16<N>(d + n - 16, x);
+    S16<N>(de_ - 16, x);
     if (n > 32) {
       S16<N>(d + 16, x);
-      S16<N>(d + n - 32, x);
+      S16<N>(de_ - 32, x);
     }
   } else {
     const uint64_t x = uint64_t(v) * 0x0101010101010101ull;
     if (n >= 8) {
       std::memcpy(d, &x, 8);
-      std::memcpy(d + n - 8, &x, 8);
+      std::memcpy(de_ - 8, &x, 8);
     } else if (n >= 4) {
       std::memcpy(d, &x, 4);
-      std::memcpy(d + n - 4, &x, 4);
+      std::memcpy(de_ - 4, &x, 4);
     } else if (n >= 2) {
       std::memcpy(d, &x, 2);
-      std::memcpy(d + n - 2, &x, 2);
+      std::memcpy(de_ - 2, &x, 2);
     } else {
       *d = v;
     }
@@ -250,10 +305,28 @@ template <bool N = false>
 
 // [a, a + n) is one stretch of host memory: it does not wrap around 4 GB and (on hosts with the physical-view
 // offset) does not cross its boundary. n >= 1.
+// Port 1291, idea 3816: a range of up to 512 bytes that lies on one page: it does not wrap, and has one store card.
+[[gnu::always_inline]] inline bool OnePage(uint32_t a, uint32_t n) { return (a & 0xFFFu) <= 0x1000u - n; }
+// idea 3819: whether a native writes its function's dead words below the caller's r1 (kGuarded and kLeaveFrames below, for the natives in front of them).
+template <class S>
+inline constexpr bool kDeadWords =
+#if defined(RENUT_HAND_ALL_REGISTERS) || !defined(BANJO_HOT_GUARD_FORMS) || BANJO_HOT_GUARD_FORMS
+    true;
+#else
+    !std::is_same_v<S, ::banjo::hot::Fast>;
+#endif
 [[gnu::always_inline]] inline bool Straight(uint32_t a, uint32_t n) {
-  if (uint64_t(a) + n > 0x100000000ull) return false;
+  if (__builtin_constant_p(n) && n >= 1u) {  // idea 3801
+    if (a > 0u - n) return false;
+  } else if (uint64_t(a) + n > 0x100000000ull) return false;
   return ::banjo::hot::PhysOff(a) == ::banjo::hot::PhysOff(a + n - 1u);
 }
+// Port 1291, idea 3818: a range that the generated body reads as address + displacement. Where REX_LOAD_D_ adds to the host pointer (hosts with one
+// view of guest memory: the Switch) that read runs on behind 4 GB just as the native's does: nothing to ask. Where it wraps the guest
+// address and has a second view (Windows, macOS): the test as before.
+[[gnu::always_inline]] inline bool Reads(uint32_t a, uint32_t n) { return ::banjo::hot::PhysOff(0xFFFFFFFFu) == 0u || Straight(a, n); }
+// Port 1291, idea 2902: the reasons why a native declines are register arithmetic, so they are computed together and asked by one branch (`bool(a) |
+// bool(b)`): one of them alone was a compare and a branch, and none of them is ever true for long.
 
 // sasrt-nx (2026-11-11, port 74; its idea 57, sasrt-nx's of 2026-11-08): the four stvewx of one vector at e0, e0 + 4,
 // e0 + 8, e0 + 12 (e0 4-aligned), merged by tools/localize_native.py (merge_vector_stores): word j of [e0, e0 + 16) gets
@@ -309,15 +382,14 @@ template <class S>
   if (!On(kMemcpy)) [[unlikely]] return false;
   const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, n = ctx.r5.u32, slot = ctx.r1.u32 - 8u;
   s.Hand(kMemcpy, n);
-  if (n) {
-    if (uint32_t(dst - src - 1u) < n - 1u) [[unlikely]] return false;  // dst > src, dst - src < n
-    if (!detail::Straight(dst, n) || !detail::Straight(src, n)) [[unlikely]] return false;
-    if (uint64_t(uint32_t(slot + 7u - dst)) < uint64_t(n) + 7u) [[unlikely]] return false;  // dst covers the slot
+  {
+    if (bool(uint64_t(uint32_t(dst - src - 1u)) < uint64_t(n) - 1u) | bool(!detail::Straight(dst, n)) | bool(!detail::Straight(src, n)) | bool(uint64_t(uint32_t(slot + 7u - dst)) < uint64_t(n) + 7u)) [[unlikely]] return false;  // (idea 2902: one branch)
   }
+  if constexpr (detail::kDeadWords<S>) {
   if (!s.Note(slot, 8)) [[unlikely]] return true;
   const uint64_t saved = __builtin_bswap64(ctx.r3.u64);
   std::memcpy(::banjo::hot::Raw(base, slot), &saved, 8);
-  if (n == 0) return true;
+  }
   if (!s.Note(dst, n)) [[unlikely]] return true;
   ::banjo::hot::Card(base, dst, n);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
@@ -326,10 +398,8 @@ template <class S>
     detail::WithB16([&](auto neon) { detail::CopySmall<decltype(neon)::value>(d, p, n); });
   } else if (n <= 128) {
     detail::WithB16([&](auto neon) { detail::CopyMedium<decltype(neon)::value>(d, p, n); });
-  } else if (uint32_t(src - dst) < n) {
-    std::memmove(d, p, n);  // dst < src (or equal), overlapping: the forward copy is memmove
   } else {
-    std::memcpy(d, p, n);
+    ::RexCopyUp(d, p, n);  // upwards: also for dst < src, overlapping
   }
   return true;
 }
@@ -349,10 +419,9 @@ namespace n_82C116F0 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
   if (!On(kMemset)) [[unlikely]] return false;
-  if (ctx.r5.u64 >> 32) [[unlikely]] return false;
+  if (ctx.r5.u64 - 1u >= 0xFFFFFFFFu) [[unlikely]] return false;  // idea 2920: more than 32 bits, or nothing to do
   const uint32_t dst = ctx.r3.u32, n = ctx.r5.u32;
   s.Hand(kMemset, n);
-  if (n == 0) return true;
   if (!detail::Straight(dst, n)) [[unlikely]] return false;
   if (!s.Note(dst, n)) [[unlikely]] return true;
   ::banjo::hot::Card(base, dst, n);
@@ -360,7 +429,7 @@ template <class S>
   if (n <= 64) {
     detail::WithB16([&](auto neon) { detail::FillSmall<decltype(neon)::value>(d, ctx.r4.u8, n); });
   } else {
-    std::memset(d, int(ctx.r4.u8), n);
+    ::RexFillUp(d, ctx.r4.u8, n);
   }
   return true;
 }
@@ -392,12 +461,10 @@ template <class S>
   const uint32_t count = ctx.r6.u32, src = ctx.r5.u32, mask = ctx.r3.u32 + mask_offset;
   const uint32_t dst = (((ctx.r4.u32 + first) << 4) + ctx.r3.u32) & ~15u;
   s.Hand(kConstants, count);
-  if (mask > 0xFFFFFFF7u) [[unlikely]] return false;
-  if (count > 0x0FFFFFFFu) [[unlikely]] return false;
+  if (bool(mask > 0xFFFFFFF7u) | bool(count > 0x0FFFFFFFu)) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint32_t bytes = count << 4;
   if (count) {
-    if (!detail::Straight(dst, bytes) || !detail::Straight(src, bytes)) [[unlikely]] return false;
-    if (uint32_t(src - dst) < bytes || uint32_t(dst - src) < bytes) [[unlikely]] return false;
+    if (bool(!detail::Straight(dst, bytes)) | bool(!detail::Straight(src, bytes)) | bool(uint32_t(src - dst) < bytes) | bool(uint32_t(dst - src) < bytes)) [[unlikely]] return false;  // (idea 2902: one branch)
   }
   // (Title update 3, banjo-nx 2026-10-29: its writers save no register, so the base's eight zero bytes at r1 - 8 are
   // not written; the guard found them as the one difference of the PC run's 64-call checks.)
@@ -414,7 +481,7 @@ template <class S>
         p += 16;
       } while (p != end);
     } else {
-      std::memcpy(d, p, bytes);
+      ::RexCopyUp(d, p, bytes);
     }
   }
   if (!s.Note(mask, 8)) [[unlikely]] return true;
@@ -503,7 +570,7 @@ template <class S, uint32_t kUnit, uint32_t kFrame>
   const uint32_t device = ctx.r3.u32, reg0 = ctx.r5.u32, src = ctx.r6.u32, frame = ctx.r1.u32 - kFrame;
   constexpr uint32_t kShadow = 64u * kUnit;  // the shadow bytes 64 dirty bits can name (256 or 4096)
   // No address near the top of the 4 GB, so no sum below wraps.
-  if (device > 0xFFFFE000u || frame > 0xFFFFE000u || src > 0xFFFFE000u) [[unlikely]] return false;
+  if (bool(device > 0xFFFFE000u) | bool(frame > 0xFFFFE000u) | bool(src > 0xFFFFE000u)) [[unlikely]] return false;  // (idea 2902: one branch)
   if (kUnit == 64 && (src & 15u)) [[unlikely]] return false;
   // The original's first store, the frame's back chain, comes before it reads anything. Made here before the checks
   // that need the buffer's pointers: should one of them decline, the original starts by storing the same word.
@@ -522,7 +589,7 @@ template <class S, uint32_t kUnit, uint32_t kFrame>
   // words (the original reads the limit again for every run and stores the pointer at the end). The frame word
   // needs no test: it is written before everything else, here as there.
   const uint32_t window = limit - start + 8u;
-  if (Overlap(start, window, src, kShadow) || Overlap(start, window, device + 48, 8)) [[unlikely]] return false;
+  if (Overlap(start, window, src, kShadow) | Overlap(start, window, device + 48, 8)) [[unlikely]] return false;
   if (::banjo::hot::PhysOff(start) != ::banjo::hot::PhysOff(limit + 7u) ||
       ::banjo::hot::PhysOff(src) != ::banjo::hot::PhysOff(src + kShadow - 1u))
     [[unlikely]] return false;
@@ -558,7 +625,7 @@ template <class S, uint32_t kUnit, uint32_t kFrame>
     if (bytes <= 64) {
       detail::WithB16([&](auto neon) { detail::CopySmall<decltype(neon)::value>(d, p, bytes); });
     } else {
-      std::memcpy(d, p, bytes);
+      ::RexCopyUp(d, p, bytes);
     }
     wp += run_bytes;
     bit += length;
@@ -680,8 +747,7 @@ template <class S>
 [[gnu::always_inline]] inline bool Run(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
   if (!On(kAudioFilter)) [[unlikely]] return false;
   const uint32_t self = ctx.r3.u32, fb = ctx.r4.u32, sp = ctx.r1.u32, frame = sp - 112u;
-  if (fb == 0 || self > 0xFFFFE000u || fb > 0xFFFFE000u || sp > 0xFFFFE000u || sp < 0x1000u) [[unlikely]]
-    return false;
+  if (bool(fb == 0) | bool(self > 0xFFFFE000u) | bool(fb > 0xFFFFE000u) | bool(sp > 0xFFFFE000u) | bool(sp < 0x1000u)) [[unlikely]] return false;  // (idea 2902: one branch)
   // GetProcessingData's three words (+12, +16, +20 of the buffer object).
   const uint32_t w0 = Load32(base, fb + 12), w1 = Load32(base, fb + 16), samples = Load32(base, fb + 20);
   const uint32_t nch = (w0 >> 16) & 0xFFu;  // byte +81 of the frame: the word's second byte
@@ -692,7 +758,7 @@ template <class S>
   const uint32_t bytes = 1024u * nch;
   if (nch) {
     if (samples > 0xFFFFFFFFu - bytes || ::banjo::hot::PhysOff(samples) != ::banjo::hot::PhysOff(samples + bytes - 1) ||
-        Overlap(samples, bytes, self + 20, 64) || Overlap(samples, bytes, frame, 112))
+        Overlap(samples, bytes, self + 20, 64) | Overlap(samples, bytes, frame, 112))
       [[unlikely]] return false;
   }
   s.Hand(kAudioFilter, nch);
@@ -884,13 +950,33 @@ namespace katamari {
 // The in-run A/B's target 69 (renut_engine/gpu/banjo_renut_tuning.cpp) sends Katamari's natives back to the generated
 // copies for its off half.
 [[gnu::always_inline]] inline bool KOn(uint32_t which) {
+#if defined(RENUT_NATIVES_FIXED_OFF)
+  return On(which);
+#else
   return On(which) && ::banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 69;
+#endif
 }
 
 // A guest float word (big-endian in memory) that the generated code's float -> double -> float would change: a
 // signalling NaN (exponent all ones, quiet bit clear, mantissa not zero).
-[[gnu::always_inline]] inline bool Snan(uint32_t w) { return (w & 0x7FC00000u) == 0x7F800000u && (w & 0x003FFFFFu); }
+[[gnu::always_inline]] inline bool Snan(uint32_t w) { return uint32_t(w * 2u + 0x00FFFFFEu) < 0x007FFFFEu; }  // idea 3828
 
+// Port 1291, idea 2905: a guest float into the float unit (ldr s; rev32), its bits untouched.
+[[gnu::always_inline]] inline float LoadFw(const uint8_t* p) {
+#if defined(__aarch64__) && defined(__GNUC__)
+  float raw, f;
+  std::memcpy(&raw, p, 4);
+  asm("rev32 %0.8b, %1.8b" : "=w"(f) : "w"(raw));
+  return f;
+#else
+  uint32_t w;
+  std::memcpy(&w, p, 4);
+  w = __builtin_bswap32(w);
+  float f;
+  std::memcpy(&f, &w, 4);
+  return f;
+#endif
+}
 [[gnu::always_inline]] inline uint32_t LoadW(const uint8_t* p) {
   uint32_t w;
   std::memcpy(&w, p, 4);
@@ -915,6 +1001,22 @@ namespace katamari {
 [[gnu::always_inline]] inline simde__m128i Dp(simde__m128i a, simde__m128i b) {
   return simde_mm_castps_si128(simde_mm_dp_ps(simde_mm_castsi128_ps(a), simde_mm_castsi128_ps(b), 0xFF));
 }
+// Port 1291, idea 4101 (2026-12-27): the vector registers that something in the program reads behind a call (every path of its guest text:
+// tools/codegen_batch9.py writes app/generated/native_vec_read.h); a native neither makes nor leaves the others. Without that file, in the
+// guard's forms and with RENUT_HAND_ALL_REGISTERS: every register, as before.
+#if (!defined(BANJO_HOT_GUARD_FORMS) || BANJO_HOT_GUARD_FORMS) || defined(RENUT_HAND_ALL_REGISTERS) || !__has_include("native_vec_read.h")
+inline constexpr uint32_t kVecRead = 0xFFFFFFFFu;
+#else
+#include "native_vec_read.h"  // app/generated: #define RENUT_NATIVE_VEC_READ
+inline constexpr uint32_t kVecRead = RENUT_NATIVE_VEC_READ;
+#endif
+// The same without the guard's exception: what a generated copy leaves (batch 9, idea 4103), for a check that has one below it.
+#if __has_include("native_vec_read.h")
+#include "native_vec_read.h"
+inline constexpr uint32_t kVecReadBehindCalls = RENUT_NATIVE_VEC_READ;
+#else
+inline constexpr uint32_t kVecReadBehindCalls = 0xFFFFFFFFu;
+#endif
 [[gnu::always_inline]] inline void PutV(PPCVRegister& r, simde__m128i v) {
   simde_mm_store_si128(reinterpret_cast<simde__m128i*>(r.u8), v);
 }
@@ -931,11 +1033,69 @@ namespace katamari {
   return simde_mm_castps_si128(::rex::ppc::DpPair(::rex::ppc::DpProd<0xFF>(simde_mm_castsi128_ps(a), simde_mm_castsi128_ps(x)),
                                                   ::rex::ppc::DpProd<0xFF>(simde_mm_castsi128_ps(a), simde_mm_castsi128_ps(y))));
 }
+// batch 10, idea 3826: a row with its words in memory order, and row b of a product of such rows: MatRow with every lane counted from the other end.
+[[gnu::always_inline]] inline simde__m128i RowWordsTurned(simde__m128i v) {
+#if defined(__aarch64__)
+  return simde__m128i_from_neon_u8(vrev32q_u8(simde__m128i_to_neon_u8(v)));
+#else
+  return simde_mm_shuffle_epi8(v, simde_mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3));
+#endif
+}
+[[gnu::always_inline]] inline simde__m128i RowFromWords(const uint8_t* p) {
+  return RowWordsTurned(simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(p)));
+}
+[[gnu::always_inline]] inline void RowToWords(uint8_t* p, simde__m128i v) {
+  simde_mm_storeu_si128(reinterpret_cast<simde__m128i*>(p), RowWordsTurned(v));
+}
+[[gnu::always_inline]] inline simde__m128i RowTimesRows(simde__m128i b_, simde__m128i a0, simde__m128i a1, simde__m128i a2, simde__m128i a3) {
+  const simde__m128 b = simde_mm_castsi128_ps(b_);
+  const simde__m128 t0 = simde_mm_add_ps(simde_mm_mul_ps(::rex::ppc::VecSplatLane<3>(b), simde_mm_castsi128_ps(a3)),
+                                         simde_mm_mul_ps(::rex::ppc::VecSplatLane<2>(b), simde_mm_castsi128_ps(a2)));
+  const simde__m128 t1 = simde_mm_add_ps(simde_mm_mul_ps(::rex::ppc::VecSplatLane<1>(b), simde_mm_castsi128_ps(a1)),
+                                         simde_mm_mul_ps(::rex::ppc::VecSplatLane<0>(b), simde_mm_castsi128_ps(a0)));
+  return simde_mm_castps_si128(simde_mm_add_ps(t0, t1));
+}
+// batch 10, idea 3829: the rows of a unit matrix as they lie in memory, from the image's two words 0.0 and 1.0 (0x82000B34, 0x82000B38), and the
+// last row of a translation: x, y, z (at p) and the 1.0.
+struct UnitRows {
+  simde__m128i r[4];
+};
+[[gnu::always_inline]] inline UnitRows UnitRowsRaw(uint8_t* base) {
+  UnitRows o;
+#if defined(__aarch64__)
+  const uint32x2_t c = vreinterpret_u32_u8(vld1_u8(::banjo::hot::Raw(base, 0x82000B34u)));  // 0.0, 1.0
+  const uint32x4_t a = vcopyq_lane_u32(vdupq_lane_u32(c, 0), 0, c, 1);
+  o.r[0] = simde__m128i_from_neon_u32(a);
+  o.r[1] = simde__m128i_from_neon_u32(vextq_u32(a, a, 3));
+  o.r[2] = simde__m128i_from_neon_u32(vextq_u32(a, a, 2));
+  o.r[3] = simde__m128i_from_neon_u32(vextq_u32(a, a, 1));
+#else
+  const simde__m128i c = simde_mm_loadl_epi64(reinterpret_cast<const simde__m128i*>(::banjo::hot::Raw(base, 0x82000B34u)));
+  o.r[0] = simde_mm_shuffle_epi32(c, 0x01);
+  o.r[1] = simde_mm_shuffle_epi32(c, 0x04);
+  o.r[2] = simde_mm_shuffle_epi32(c, 0x10);
+  o.r[3] = simde_mm_shuffle_epi32(c, 0x40);
+#endif
+  return o;
+}
+[[gnu::always_inline]] inline simde__m128i TranslationRowRaw(const uint8_t* p, simde__m128i last) {
+  uint64_t xy;
+  uint32_t z;
+  std::memcpy(&xy, p, 8);
+  std::memcpy(&z, p + 8, 4);
+#if defined(__aarch64__)
+  return simde__m128i_from_neon_u64(vsetq_lane_u64(xy, vreinterpretq_u64_u32(vsetq_lane_u32(z, simde__m128i_to_neon_u32(last), 2)), 0));
+#else
+  return simde_mm_insert_epi64(simde_mm_insert_epi32(last, int32_t(z), 2), int64_t(xy), 0);
+#endif
+}
+[[gnu::always_inline]] inline void StoreRowsRaw(uint8_t* d, const UnitRows& u) {
+  for (int k = 0; k < 4; ++k) simde_mm_storeu_si128(reinterpret_cast<simde__m128i*>(d + 16 * k), u.r[k]);
+}
 // Idea 148: one of four guest float words a signalling NaN (Snan(uint32_t) of each): a mask, all ones in its lane.
 [[gnu::always_inline]] inline simde__m128i SnanLanes(simde__m128i w) {
-  const simde__m128i exp = simde_mm_cmpeq_epi32(simde_mm_and_si128(w, simde_mm_set1_epi32(0x7FC00000)), simde_mm_set1_epi32(0x7F800000));
-  const simde__m128i none = simde_mm_cmpeq_epi32(simde_mm_and_si128(w, simde_mm_set1_epi32(0x003FFFFF)), simde_mm_setzero_si128());
-  return simde_mm_andnot_si128(none, exp);
+  // idea 3828: 2w of a signalling NaN is 0xFF000002 to 0xFF7FFFFE; moved to the lowest signed numbers.
+  return simde_mm_cmpgt_epi32(simde_mm_set1_epi32(int32_t(0x807FFFFEu)), simde_mm_add_epi32(simde_mm_add_epi32(w, w), simde_mm_set1_epi32(int32_t(0x80FFFFFEu))));
 }
 // Any bit of m set. (Not a movemask of it: that sees the bytes' top bits only, and the box test's flags are 0x80000000 and
 // 0x40000000; the PC's guard run of 2026-12-13 found that.)
@@ -970,26 +1130,22 @@ template <class S>
                                           uint32_t which) {
   if (!KOn(which)) [[unlikely]] return false;
   const uint32_t dst = ctx.r3.u32, b_va = ctx.r4.u32;
-  if (!detail::Straight(dst, 64) || !detail::Straight(a_va, 64) || !detail::Straight(b_va, 64)) [[unlikely]]
-    return false;
+  if (bool(!detail::OnePage(dst, 64)) | bool(!detail::Straight(a_va, 64)) | bool(!detail::Straight(b_va, 64))) [[unlikely]] return false;  // (idea 2902: one branch)
   s.Hand(which, 64);
   const uint8_t* pa = ::banjo::hot::Raw(base, a_va);
   const uint8_t* pb = ::banjo::hot::Raw(base, b_va);
   // The generated statements, in their order, on locals (vmrghw vD,vA,vB = unpackhi_epi32(vB, vA) in this layout).
 #if !defined(RENUT_HAND_MATRIX_DOTS)
-  const simde__m128i a0 = LoadV(pa), a1 = LoadV(pa + 16), a2 = LoadV(pa + 32), a3 = LoadV(pa + 48);
-  const simde__m128i b0 = LoadV(pb), b1 = LoadV(pb + 16), b2 = LoadV(pb + 32), b3 = LoadV(pb + 48);
-  // a's columns, for the registers the original leaves (v1-v10: dot products and their merges).
-  const simde__m128i t8 = simde_mm_unpackhi_epi32(a2, a0), t6 = simde_mm_unpacklo_epi32(a2, a0);
-  const simde__m128i t7 = simde_mm_unpackhi_epi32(a3, a1), t5 = simde_mm_unpacklo_epi32(a3, a1);
-  const simde__m128i c10 = simde_mm_unpackhi_epi32(t7, t8), c9 = simde_mm_unpackhi_epi32(t5, t6);
-  const simde__m128i c8 = simde_mm_unpacklo_epi32(t7, t8), c7 = simde_mm_unpacklo_epi32(t5, t6);
+  // idea 3826: words in memory order (lane j = guest word j); the lanes of the registers left behind counted from there.
+  const simde__m128i a0 = RowFromWords(pa), a1 = RowFromWords(pa + 16), a2 = RowFromWords(pa + 32), a3 = RowFromWords(pa + 48);
+  const simde__m128i b0 = RowFromWords(pb), b1 = RowFromWords(pb + 16), b2 = RowFromWords(pb + 32), b3 = RowFromWords(pb + 48);
   ctx.fpscr.enableFlushMode();
-  const simde__m128i v0 = MatRow(b0, a0, a1, a2, a3), v13 = MatRow(b1, a0, a1, a2, a3);
-  const simde__m128i v12 = MatRow(b2, a0, a1, a2, a3), v11 = MatRow(b3, a0, a1, a2, a3);
-  const simde__m128i v1 = Dp(b0, c8), v2 = Dp(b1, c9), v3 = Dp(b0, c9), v4 = Dp(b2, c10);
-  const simde__m128i v5 = DpPair(b2, c7, c8), v6 = DpPair(b1, c9, c10);
-  const simde__m128i v7 = Dp(b3, c7), v8 = Dp(b3, c8), v9 = Dp(b3, c9), v10 = DpPair(b3, c7, c8);
+  const simde__m128i w0 = RowTimesRows(b0, a0, a1, a2, a3), w1 = RowTimesRows(b1, a0, a1, a2, a3);
+  const simde__m128i w2 = RowTimesRows(b2, a0, a1, a2, a3), w3 = RowTimesRows(b3, a0, a1, a2, a3);
+  const simde__m128i v0 = simde_mm_shuffle_epi32(w0, 0x1B), v13 = simde_mm_shuffle_epi32(w1, 0x1B), v12 = simde_mm_shuffle_epi32(w2, 0x1B), v11 = simde_mm_shuffle_epi32(w3, 0x1B);
+  const simde__m128i v1 = simde_mm_shuffle_epi32(w0, 0x55), v2 = simde_mm_shuffle_epi32(w1, 0xAA), v3 = simde_mm_shuffle_epi32(w0, 0xAA), v4 = simde_mm_shuffle_epi32(w2, 0x00);
+  const simde__m128i v5 = simde_mm_shuffle_epi32(w2, 0x77), v6 = simde_mm_shuffle_epi32(w1, 0x22);
+  const simde__m128i v7 = simde_mm_shuffle_epi32(w3, 0xFF), v8 = simde_mm_shuffle_epi32(w3, 0x55), v9 = simde_mm_shuffle_epi32(w3, 0xAA), v10 = simde_mm_shuffle_epi32(w3, 0x77);
 #else
   simde__m128i v12 = LoadV(pa), v11 = LoadV(pa + 16), v10 = LoadV(pa + 32), v9 = LoadV(pa + 48);
   simde__m128i v0 = LoadV(pb), v13 = LoadV(pb + 16);
@@ -1034,29 +1190,36 @@ template <class S>
   v11 = simde_mm_unpackhi_epi32(v10, v11);
 #endif
   if (!s.Note(dst, 64)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, dst, 64);
+  ::banjo::hot::CardPage(base, dst >> 12);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
+#if !defined(RENUT_HAND_MATRIX_DOTS)
+  RowToWords(d, w0);
+  RowToWords(d + 16, w1);
+  RowToWords(d + 32, w2);
+  RowToWords(d + 48, w3);
+#else
   StoreV(d, v0);
   StoreV(d + 16, v13);
   StoreV(d + 32, v12);
   StoreV(d + 48, v11);
+#endif
   ctx.r8.s64 = 64;
   ctx.r9.s64 = 16;
   ctx.r10.s64 = 32;
-  PutV(ctx.v0, v0);
-  PutV(ctx.v1, v1);
-  PutV(ctx.v2, v2);
-  PutV(ctx.v3, v3);
-  PutV(ctx.v4, v4);
-  PutV(ctx.v5, v5);
-  PutV(ctx.v6, v6);
-  PutV(ctx.v7, v7);
-  PutV(ctx.v8, v8);
-  PutV(ctx.v9, v9);
-  PutV(ctx.v10, v10);
-  PutV(ctx.v11, v11);
-  PutV(ctx.v12, v12);
-  PutV(ctx.v13, v13);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 0 & 1) PutV(ctx.v0, v0);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 1 & 1) PutV(ctx.v1, v1);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 2 & 1) PutV(ctx.v2, v2);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 3 & 1) PutV(ctx.v3, v3);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 4 & 1) PutV(ctx.v4, v4);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 5 & 1) PutV(ctx.v5, v5);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 6 & 1) PutV(ctx.v6, v6);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 7 & 1) PutV(ctx.v7, v7);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 8 & 1) PutV(ctx.v8, v8);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 9 & 1) PutV(ctx.v9, v9);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 10 & 1) PutV(ctx.v10, v10);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 11 & 1) PutV(ctx.v11, v11);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 12 & 1) PutV(ctx.v12, v12);
+  if constexpr (::banjo::hand::katamari::kVecRead >> 13 & 1) PutV(ctx.v13, v13);
   return true;
 }
 
@@ -1075,10 +1238,10 @@ template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
   if (!katamari::KOn(kMatCopy)) [[unlikely]] return false;
   const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32;
-  if (uint32_t(dst - src - 1u) < 63u) [[unlikely]] return false;  // dst > src, dst - src < 64
-  if (!detail::Straight(dst, 64) || !detail::Straight(src, 64)) [[unlikely]] return false;
+  if (bool(uint32_t(dst - src - 1u) < 63u) | bool(!detail::OnePage(dst, 64)) | bool(!detail::Reads(src, 64))) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint8_t* p = ::banjo::hot::Raw(base, src);
-#if !defined(RENUT_HAND_SNAN_WORDS)  // game-code idea 148: the test on the words as they lie (big-endian)
+#if defined(REX_NX_SNAN_PASS)  // idea 3800: the generated copy keeps the bits too
+#elif !defined(RENUT_HAND_SNAN_WORDS)  // game-code idea 148: the test on the words as they lie (big-endian)
   if (katamari::SnanBytes(p)) [[unlikely]] return false;
 #else
   uint32_t nan = 0;
@@ -1087,7 +1250,7 @@ template <class S>
 #endif
   s.Hand(kMatCopy, 64);
   if (!s.Note(dst, 64)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, dst, 64);
+  ::banjo::hot::CardPage(base, dst >> 12);
   detail::WithB16([&](auto neon) { detail::CopySmall<decltype(neon)::value>(::banjo::hot::Raw(base, dst), p, 64); });
   return true;
 }
@@ -1126,25 +1289,23 @@ template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
   if (!katamari::KOn(kMatTranslation)) [[unlikely]] return false;
   const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32;
-  if (!detail::Straight(dst, 64) || !detail::Straight(src, 12)) [[unlikely]] return false;
-  if (uint32_t(src - dst) < 64u || uint32_t(dst - src) < 12u) [[unlikely]] return false;
-  if (uint32_t(0x82000B34u + 7u - dst) < 64u + 7u) [[unlikely]] return false;  // dst covers the two constants
+  if (bool(!detail::OnePage(dst, 64)) | bool(!detail::Reads(src, 12)) | bool(uint32_t(src - dst + (12u - 1u)) < 64u + 12u - 1u) | bool(uint32_t(0x82000B34u + 7u - dst) < 64u + 7u)) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint32_t one = katamari::LoadW(::banjo::hot::Raw(base, 0x82000B38u));
-  const uint32_t zero = katamari::LoadW(::banjo::hot::Raw(base, 0x82000B34u));
+  [[maybe_unused]] const uint32_t zero = katamari::LoadW(::banjo::hot::Raw(base, 0x82000B34u));
   const uint8_t* p = ::banjo::hot::Raw(base, src);
-  const uint32_t x = katamari::LoadW(p), y = katamari::LoadW(p + 4), z = katamari::LoadW(p + 8);
+  [[maybe_unused]] const uint32_t x = katamari::LoadW(p), y = katamari::LoadW(p + 4), z = katamari::LoadW(p + 8);
+#if !defined(REX_NX_SNAN_PASS)  // idea 3827: the generated body keeps the bits too
   if (katamari::Snan(one) | katamari::Snan(zero) | katamari::Snan(x) | katamari::Snan(y) | katamari::Snan(z))
     [[unlikely]] return false;
+#endif
   s.Hand(kMatTranslation, 64);
   // Each word goes out as float(double(float)) of its own bits: the same bits for every value but a signalling NaN.
-  const uint32_t words[16] = {one, zero, zero, zero, zero, one, zero, zero, zero, zero, one, zero, x, y, z, one};
+  // idea 3829: the words as they lie in memory, no array.
+  katamari::UnitRows rows = katamari::UnitRowsRaw(base);
+  rows.r[3] = katamari::TranslationRowRaw(p, rows.r[3]);
   if (!s.Note(dst, 64)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, dst, 64);
-  uint8_t* d = ::banjo::hot::Raw(base, dst);
-  for (uint32_t k = 0; k < 16; ++k) {
-    const uint32_t be = __builtin_bswap32(words[k]);
-    std::memcpy(d + 4 * k, &be, 4);
-  }
+  ::banjo::hot::CardPage(base, dst >> 12);
+  katamari::StoreRowsRaw(::banjo::hot::Raw(base, dst), rows);
   ctx.f13.f64 = katamari::WidenF(one);  // r11 and f0 are locals of the generated function (2026-10-30 evening)
   return true;
 }
@@ -1191,17 +1352,16 @@ template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
   if (!katamari::KOn(kMatIdentity)) [[unlikely]] return false;
   const uint32_t dst = ctx.r3.u32;
-  if (!detail::Straight(dst, 64)) [[unlikely]] return false;
-  if (uint32_t(0x82000B34u + 7u - dst) < 64u + 7u) [[unlikely]] return false;  // dst covers the two constants
+  if (bool(!detail::OnePage(dst, 64)) | bool(uint32_t(0x82000B34u + 7u - dst) < 64u + 7u)) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint32_t one = katamari::LoadW(::banjo::hot::Raw(base, 0x82000B38u));
-  const uint32_t zero = katamari::LoadW(::banjo::hot::Raw(base, 0x82000B34u));
+  [[maybe_unused]] const uint32_t zero = katamari::LoadW(::banjo::hot::Raw(base, 0x82000B34u));
+#if !defined(REX_NX_SNAN_PASS)  // idea 3827: the generated body keeps the bits too
   if (katamari::Snan(one) | katamari::Snan(zero)) [[unlikely]] return false;
+#endif
   s.Hand(kMatIdentity, 64);
   if (!s.Note(dst, 64)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, dst, 64);
-  uint8_t* d = ::banjo::hot::Raw(base, dst);
-  const uint32_t be_one = __builtin_bswap32(one), be_zero = __builtin_bswap32(zero);
-  for (uint32_t k = 0; k < 16; ++k) std::memcpy(d + 4 * k, (k % 5 == 0) ? &be_one : &be_zero, 4);
+  ::banjo::hot::CardPage(base, dst >> 12);
+  katamari::StoreRowsRaw(::banjo::hot::Raw(base, dst), katamari::UnitRowsRaw(base));  // idea 3829
   ctx.f13.f64 = katamari::WidenF(one);  // r11 and f0 are locals of the generated function (2026-10-30 evening)
   return true;
 }
@@ -1222,9 +1382,7 @@ template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   if (!katamari::KOn(kMatCompare)) [[unlikely]] return false;
   const uint32_t a_va = ctx.r3.u32, b_va = ctx.r4.u32, slot = ctx.r1.u32 - 16u;
-  if (!detail::Straight(a_va, 64) || !detail::Straight(b_va, 64) || !detail::Straight(slot, 4)) [[unlikely]]
-    return false;
-  if (uint32_t(slot + 3u - a_va) < 64u + 3u || uint32_t(slot + 3u - b_va) < 64u + 3u) [[unlikely]] return false;
+  if (bool(!detail::Reads(a_va, 64)) | bool(!detail::Reads(b_va, 64)) | bool(uint32_t(slot + 3u - a_va) < 64u + 3u) | bool(uint32_t(slot + 3u - b_va) < 64u + 3u)) [[unlikely]] return false;  // (idea 2902: one branch)
   s.Hand(kMatCompare, 64);
   ctx.fpscr.disableFlushMode();
   const uint8_t* pa = ::banjo::hot::Raw(base, a_va);
@@ -1233,22 +1391,19 @@ template <class S>
   float eps_f;
   std::memcpy(&eps_f, &eps_bits, 4);
   const double eps = double(eps_f);  // f0 in the original
+  float masked_f = 0.0f;
   uint32_t k = 0, masked = 0;
   double a_k = 0.0, abs_k = 0.0;
   bool all = true;
   for (;; ++k) {
     float fa, fb;
-    const uint32_t wa = katamari::LoadW(pa + 4 * k), wb = katamari::LoadW(pb + 4 * k);
-    std::memcpy(&fa, &wa, 4);
-    std::memcpy(&fb, &wb, 4);
+    fa = katamari::LoadFw(pa + 4 * k);
+    fb = katamari::LoadFw(pb + 4 * k);
     a_k = double(fa);
     const double diff = REX_FSUBS(double(fb), a_k);
     const float single = float(diff);
-    uint32_t bits;
-    std::memcpy(&bits, &single, 4);
-    masked = bits & 0x7FFFFFFFu;
-    float abs_f;
-    std::memcpy(&abs_f, &masked, 4);
+    const float abs_f = __builtin_fabsf(single);
+    masked_f = abs_f;
     abs_k = double(abs_f);
     if (!(abs_k < eps)) {
       all = false;
@@ -1257,7 +1412,7 @@ template <class S>
     if (k == 15) break;
   }
   if (!s.Note(slot, 4)) [[unlikely]] return true;
-  const uint32_t be = __builtin_bswap32(masked);
+  const uint32_t be = __builtin_bswap32(std::bit_cast<uint32_t>(masked_f));
   std::memcpy(::banjo::hot::Raw(base, slot), &be, 4);
   ctx.f13.f64 = abs_k;
   if (k != 0) ctx.f12.f64 = a_k;
@@ -1277,12 +1432,10 @@ namespace n_827E73A8 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
   if (!katamari::KOn(kCopyWords)) [[unlikely]] return false;
-  if (ctx.r5.u64 >> 32) [[unlikely]] return false;
+  if (ctx.r5.u64 - 1u >= 0xFFFFFFFFu) [[unlikely]] return false;  // idea 2920: more than 32 bits, or nothing to do
   const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, n = ctx.r5.u32;
   s.Hand(kCopyWords, n);
-  if (n == 0) return true;
-  if (uint32_t(dst - src - 1u) < n - 1u) [[unlikely]] return false;  // dst > src, dst - src < n
-  if (!detail::Straight(dst, n) || !detail::Straight(src, n)) [[unlikely]] return false;
+  if (bool(uint32_t(dst - src - 1u) < n - 1u) | bool(!detail::Straight(dst, n)) | bool(!detail::Straight(src, n))) [[unlikely]] return false;  // (idea 2902: one branch)
   if (!s.Note(dst, n)) [[unlikely]] return true;
   ::banjo::hot::Card(base, dst, n);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
@@ -1292,7 +1445,7 @@ template <class S>
   else if (n <= 128)
     detail::WithB16([&](auto neon) { detail::CopyMedium<decltype(neon)::value>(d, p, n); });
   else
-    std::memmove(d, p, n);  // dst < src overlapping (the forward copy is memmove's then) or apart
+    ::RexCopyUp(d, p, n);  // dst < src overlapping (the forward copy is memmove's then) or apart
   return true;
 }
 
@@ -1310,9 +1463,9 @@ template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
   if (!katamari::KOn(kStringHash)) [[unlikely]] return false;
   const uint32_t at = ctx.r3.u32;
-  if (!detail::Straight(at, 4)) [[unlikely]] return false;
   const uint32_t str = katamari::LoadW(::banjo::hot::Raw(base, at));
-  if (str >= 0xDFFF0000u) [[unlikely]] return false;
+  constexpr bool kViews = REX_PHYS_HOST_OFFSET(0xFFFFFFFFu) != 0;  // batch 9 idea 2931: another view of the physical range (PC)
+  if (kViews && str >= 0xDFFF0000u) [[unlikely]] return false;
   const uint8_t* p = ::banjo::hot::Raw(base, str);
   uint64_t r8 = ctx.r8.u64, r9 = 0, r10 = p[0];
   uint32_t k = 0;
@@ -1321,8 +1474,8 @@ template <class S>
     ++k;
     r8 = uint32_t(uint32_t(r9) << 10);
     r9 = r8 + r9;
-    if (k >= 0x10000u) [[unlikely]] return false;  // nothing written yet
-    r10 = p[k];
+    if (kViews && k >= 0x10000u) [[unlikely]] return false;  // nothing written yet
+    r10 = *++p;
     r8 = uint32_t(r9) >> 6;
     r9 = r8 ^ r9;
   }
@@ -1355,15 +1508,13 @@ template <class S>
   if (!katamari::KOn(kVec4Update)) [[unlikely]] return false;
   if (ctx.r4.s32 == -1) return true;
   const uint32_t holder = ctx.r3.u32 + 372u, src = ctx.r5.u32;
-  if (!detail::Straight(holder, 4) || !detail::Straight(src, 16)) [[unlikely]] return false;
+  if (!detail::Reads(src, 16)) [[unlikely]] return false;
   const uint32_t table_ptr = katamari::LoadW(::banjo::hot::Raw(base, holder)) + 16u;
-  if (!detail::Straight(table_ptr, 4)) [[unlikely]] return false;
   const uint64_t r10a = uint32_t(ctx.r4.u32 << 3);
   const uint64_t r10b = ctx.r4.u64 + r10a;
   const uint32_t offset = uint32_t(uint32_t(r10b) << 3);
   const uint32_t el = uint32_t(uint64_t(katamari::LoadW(::banjo::hot::Raw(base, table_ptr))) + offset);
-  if (!detail::Straight(el, 70)) [[unlikely]] return false;
-  if (uint32_t(src - el) < 70u || uint32_t(el - src) < 16u) [[unlikely]] return false;
+  if (bool(!detail::OnePage(el, 70)) | bool(uint32_t(src - el + (16u - 1u)) < 70u + 16u - 1u)) [[unlikely]] return false;  // (idea 2902: one branch)
   ctx.fpscr.disableFlushMode();
   s.Hand(kVec4Update, 16);
   const uint8_t* ps = ::banjo::hot::Raw(base, src);
@@ -1396,7 +1547,7 @@ template <class S>
     }
   }
   if (!s.Note(el, 16) || !s.Note(el + 64u, 6)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, el, 70);
+  ::banjo::hot::CardPage(base, el >> 12);
   for (uint32_t i = 0; i < 4; ++i) {
     const uint32_t be = __builtin_bswap32(::rex::ppc::QuietSingleBits(ws[i]));
     std::memcpy(pe + 4 * i, &be, 4);
@@ -1427,6 +1578,7 @@ namespace katamari {
 
 // [a, a + n) and [b, b + m) share a byte (n, m >= 1; neither wraps: callers test Straight first).
 [[gnu::always_inline]] inline bool Overlap(uint32_t a, uint32_t n, uint32_t b, uint32_t m) {
+  if (__builtin_constant_p(n) && __builtin_constant_p(m) && n - 1u < 0x40000000u && m - 1u < 0x40000000u) return uint32_t(a - b + (n - 1u)) < n + m - 1u;  // idea 3832
   return uint32_t(a - b) < m || uint32_t(b - a) < n;
 }
 
@@ -1491,7 +1643,7 @@ template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   if (!katamari::KOn(kMatProduct)) [[unlikely]] return false;
   const uint32_t dst = ctx.r3.u32 & ~15u, a = ctx.r4.u32 & ~15u, b = ctx.r5.u32 & ~15u;
-  if (!detail::Straight(dst, 64) || !detail::Straight(a, 64) || !detail::Straight(b, 64)) [[unlikely]] return false;
+  if (bool(!detail::OnePage(dst, 64)) | bool(!detail::Straight(a, 64)) | bool(!detail::Straight(b, 64))) [[unlikely]] return false;  // (idea 2902: one branch)
   s.Hand(kMatProduct, 64);
   using katamari::Dp;
   using katamari::LoadV;
@@ -1549,7 +1701,7 @@ template <class S>
   const simde__m128i row3 = simde_mm_unpackhi_epi32(v12, v0);
 #endif
   if (!s.Note(dst, 64)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, dst, 64);
+  ::banjo::hot::CardPage(base, dst >> 12);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
   katamari::StoreV(d, row0);
   katamari::StoreV(d + 16, row1);
@@ -1573,9 +1725,9 @@ template <class S>
   if (!katamari::KOn(kVecSet)) [[unlikely]] return false;
   const uint32_t obj = ctx.r3.u32, dst = obj + 4168u, flag = obj + 3604u;
   const uint32_t src[4] = {ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32};
-  if (!detail::Straight(dst, 68) || !detail::Straight(flag, 4)) [[unlikely]] return false;
+  if (!detail::OnePage(dst, 68)) [[unlikely]] return false;
   for (uint32_t k = 0; k < 4; ++k) {
-    if (!detail::Straight(src[k], 16) || katamari::Overlap(src[k], 16, dst, 68) ||
+    if (!detail::Straight(src[k], 16) || katamari::Overlap(src[k], 16, dst, 68) |
         katamari::Overlap(src[k], 16, flag, 4)) [[unlikely]]
       return false;
   }
@@ -1590,7 +1742,7 @@ template <class S>
   katamari::Fence();
   w[16] = katamari::FloatBits(ctx.f1.f64);  // read after the switch: the original's stfs runs with the mode off
   if (!s.Note(dst, 68) || !s.Note(flag, 4)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, dst, 68);
+  ::banjo::hot::CardPage(base, dst >> 12);
   ::banjo::hot::Card(base, flag, 4);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
   for (uint32_t k = 0; k < 17; ++k) katamari::StoreW(d + 4 * k, w[k]);
@@ -1620,8 +1772,7 @@ template <class S>
   const uint32_t obj = ctx.r3.u32, pt = ctx.r4.u32, sp = ctx.r1.u32;
   if (sp & 15u) [[unlikely]] return false;
   const uint32_t tmp = sp - 16u;
-  if (!detail::Straight(obj + 4u, 4) || !detail::Straight(pt, 12) || !detail::Straight(tmp, 16)) [[unlikely]]
-    return false;
+  if (bool(!detail::Reads(pt, 12)) | bool(!detail::OnePage(tmp, 16))) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint32_t box = obj + katamari::LoadW(::banjo::hot::Raw(base, obj + 4u));
   if (!detail::Straight(box, 28)) [[unlikely]] return false;
   const uint8_t* pp = ::banjo::hot::Raw(base, pt);
@@ -1631,7 +1782,7 @@ template <class S>
   const double y = ::rex::ppc::SingleToDoubleAnyMode(katamari::LoadW(pp + 4));
   const double yy = ::rex::ppc::MulSingleAnyMode(y, y);
   const double x = ::rex::ppc::SingleToDoubleAnyMode(katamari::LoadW(pp));
-  const double z = SingleToDoublePure(katamari::LoadW(pp + 8));
+  const double z = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pp + 8));
   // renut-ultimate (2026-11-12, port 96): the rounding is REX_FMADDS (the generated code's fmadds form); the exact
   // sums still decide the declines (a denormal sum: rounding is monotonic, so REX_FMADDS's result is a normal float
   // or zero exactly where the exact sum is).
@@ -1642,17 +1793,17 @@ template <class S>
   if (s2 != 0.0 && std::fabs(s2) < 0x1p-126) [[unlikely]] return false;
   const double dist = REX_FSQRTS(REX_FMADDS(z, z, xy));
   // The diagonal (fsubs with the flush mode off).
-  const double d0 = ::rex::ppc::SubSingleAnyMode(SingleToDoublePure(katamari::LoadW(pb + 16)),
-                                                 SingleToDoublePure(katamari::LoadW(pb)));
-  const double d1 = ::rex::ppc::SubSingleAnyMode(SingleToDoublePure(katamari::LoadW(pb + 20)),
-                                                 SingleToDoublePure(katamari::LoadW(pb + 4)));
-  const double d2 = ::rex::ppc::SubSingleAnyMode(SingleToDoublePure(katamari::LoadW(pb + 24)),
-                                                 SingleToDoublePure(katamari::LoadW(pb + 8)));
+  const double d0 = ::rex::ppc::SubSingleAnyMode(::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pb + 16)),
+                                                 ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pb)));
+  const double d1 = ::rex::ppc::SubSingleAnyMode(::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pb + 20)),
+                                                 ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pb + 4)));
+  const double d2 = ::rex::ppc::SubSingleAnyMode(::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pb + 24)),
+                                                 ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pb + 8)));
   // The vector the original loads back from the stack: the three components and the fourth word as it was.
   alignas(16) uint8_t vbuf[16];
-  katamari::StoreW(vbuf, katamari::FloatBits(d0));
-  katamari::StoreW(vbuf + 4, katamari::FloatBits(d1));
-  katamari::StoreW(vbuf + 8, katamari::FloatBits(d2));
+  ::rex::ppc::FloatToBigEndian(vbuf, float(d0));
+  ::rex::ppc::FloatToBigEndian(vbuf + 4, float(d1));
+  ::rex::ppc::FloatToBigEndian(vbuf + 8, float(d2));
   std::memcpy(vbuf + 12, ::banjo::hot::Raw(base, tmp + 12u), 4);
   const simde__m128 v13 = simde_mm_castsi128_ps(katamari::LoadV(vbuf));
   const simde__m128 v0 = simde_mm_dp_ps(v13, v13, 0xEF);
@@ -1677,7 +1828,7 @@ template <class S>
   const simde__m128i out = REX_VSEL(simde_mm_castps_si128(v11), simde_mm_castps_si128(len), simde_mm_castps_si128(v0));
   alignas(16) uint8_t obuf[16];
   katamari::StoreV(obuf, out);
-  const double f12 = SingleToDoublePure(katamari::LoadW(obuf));
+  const double f12 = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(obuf));
   const double third2 = SingleToDoublePure(REX_RO_CFG_U32(0x820563DC, 0x3F2AAAABu, REX_LOAD_U32(0x820563DCu)));
   const double limit = ::rex::ppc::MulSingleAnyMode(f12, third2);
   PPCCRRegister cr6{};
@@ -1685,7 +1836,7 @@ template <class S>
   s.Hand(kSphereBox, 16);
   ctx.r3.u64 = cr6.lt ? 1u : 0u;
   if (!s.Note(tmp, 16)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, tmp, 16);
+  ::banjo::hot::CardPage(base, tmp >> 12);
   std::memcpy(::banjo::hot::Raw(base, tmp), obuf, 16);
   katamari::Fence();  // everything above in the entry mode
   ctx.fpscr.enableFlushMode();
@@ -1710,17 +1861,17 @@ template <class S>
   if (!katamari::KOn(kRotate)) [[unlikely]] return false;
   const uint32_t mtx = ctx.r3.u32, in = ctx.r4.u32, out = ctx.r5.u32;
   const int32_t n = ctx.r6.s32;
-  if (n < 0 || n > 65536) [[unlikely]] return false;
+  if (bool(n < 0) | bool(n > 65536)) [[unlikely]] return false;  // (idea 2902: one branch)
   if (n == 0) return true;
   const uint32_t bytes = 12u * uint32_t(n);
-  if (!detail::Straight(mtx, 44) || !detail::Straight(in, bytes) || !detail::Straight(out, bytes) ||
+  if (!detail::Reads(mtx, 44) || !detail::Straight(in, bytes) || !detail::Straight(out, bytes) ||
       katamari::Overlap(out, bytes, mtx, 44)) [[unlikely]]
     return false;
   s.Hand(kRotate, bytes);
   ctx.fpscr.disableFlushMode();
   katamari::Fence();
   const uint8_t* pm = ::banjo::hot::Raw(base, mtx);
-  auto m = [&](uint32_t off) { return ::rex::ppc::SingleToDoublePure(katamari::LoadW(pm + off)); };
+  auto m = [&](uint32_t off) { return ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pm + off)); };
   const double m0 = m(0), m4 = m(4), m8 = m(8), m16 = m(16), m20 = m(20), m24 = m(24), m32 = m(32), m36 = m(36),
                m40 = m(40);
   if (!s.Note(out, bytes)) [[unlikely]] return true;
@@ -1729,16 +1880,16 @@ template <class S>
   uint8_t* po = ::banjo::hot::Raw(base, out);
   using katamari::Round1;
   for (uint32_t k = 0; k < uint32_t(n); ++k, pi += 12, po += 12) {
-    const double x = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi));
-    const double y = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi + 4));
-    const double z = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi + 8));
+    const double x = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pi));
+    const double y = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pi + 4));
+    const double z = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pi + 8));
     // renut-ultimate (2026-11-12, port 96): the fmadds as REX_FMADDS (the generated code's form)
     const double ox = REX_FMADDS(m0, x, REX_FMADDS(m32, z, REX_FMULS(m16, y)));
-    katamari::StoreW(po, katamari::FloatBits(ox));
+    ::rex::ppc::FloatToBigEndian(po, float(ox));
     const double oy = REX_FMADDS(x, m4, REX_FMADDS(m36, z, REX_FMULS(m20, y)));
-    katamari::StoreW(po + 4, katamari::FloatBits(oy));
+    ::rex::ppc::FloatToBigEndian(po + 4, float(oy));
     const double oz = REX_FMADDS(y, m24, REX_FMADDS(m8, x, REX_FMULS(z, m40)));
-    katamari::StoreW(po + 8, katamari::FloatBits(oz));
+    ::rex::ppc::FloatToBigEndian(po + 8, float(oz));
   }
   return true;
 }
@@ -1762,17 +1913,17 @@ template <class S>
   if (!katamari::KOn(kTransform)) [[unlikely]] return false;
   const uint32_t mtx = ctx.r3.u32, in = ctx.r4.u32, out = ctx.r5.u32, sp = ctx.r1.u32;
   const uint32_t n = ctx.r6.u32;
-  if (in == out || n > 65536u) [[unlikely]] return false;
+  if (bool(in == out) | bool(n > 65536u)) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint32_t bytes = 12u * n, frame = sp - 160u;
-  if (!detail::Straight(mtx, 64) || !detail::Straight(frame, 160)) [[unlikely]] return false;
-  if (n && (!detail::Straight(in, bytes) || !detail::Straight(out, bytes) || katamari::Overlap(in, bytes, out, bytes) ||
-            katamari::Overlap(out, bytes, mtx, 64) || katamari::Overlap(out, bytes, frame, 160))) [[unlikely]]
+  if (bool(!detail::Reads(mtx, 64)) | bool(!detail::Straight(frame, 160))) [[unlikely]] return false;  // (idea 2902: one branch)
+  if (n && (!detail::Straight(in, bytes) || !detail::Straight(out, bytes) || katamari::Overlap(in, bytes, out, bytes) |
+            katamari::Overlap(out, bytes, mtx, 64) | katamari::Overlap(out, bytes, frame, 160))) [[unlikely]]
     return false;
   s.Hand(kTransform, bytes);
   ctx.fpscr.disableFlushMode();
   katamari::Fence();
   const uint8_t* pm = ::banjo::hot::Raw(base, mtx);
-  auto m = [&](uint32_t off) { return ::rex::ppc::SingleToDoublePure(katamari::LoadW(pm + off)); };
+  auto m = [&](uint32_t off) { return ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pm + off)); };
   const double m0 = m(0), m4 = m(4), m8 = m(8), m12 = m(12), m16 = m(16), m20 = m(20), m24 = m(24), m28 = m(28),
                m32 = m(32), m36 = m(36), m40 = m(40), m44 = m(44), m48 = m(48), m52 = m(52), m56 = m(56),
                m60 = m(60);
@@ -1790,27 +1941,27 @@ template <class S>
   bool temp_written = false;
   uint32_t temp_bits = 0;
   for (uint32_t k = 0; k < n; ++k, pi += 12, po += 12) {
-    const double x = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi));
-    const double y = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi + 4));
-    const double z = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi + 8));
+    const double x = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pi));
+    const double y = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pi + 4));
+    const double z = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(pi + 8));
     // renut-ultimate (2026-11-12, port 96): the fmadds as REX_FMADDS (the generated code's form)
     const double ox = REX_FADDS(REX_FMADDS(m0, x, REX_FMADDS(m32, z, REX_FMULS(m16, y))), m48);
     const double oy = REX_FADDS(REX_FMADDS(m4, x, REX_FMADDS(m36, z, REX_FMULS(m20, y))), m52);
     const double oz = REX_FADDS(REX_FMADDS(m8, x, REX_FMADDS(m40, z, REX_FMULS(m24, y))), m56);
     double w = REX_FADDS(REX_FMADDS(m44, z, REX_FMADDS(m12, x, REX_FMULS(m28, y))), m60);
     if (w == one) {
-      katamari::StoreW(po, katamari::FloatBits(ox));
-      katamari::StoreW(po + 4, katamari::FloatBits(oy));
-      katamari::StoreW(po + 8, katamari::FloatBits(oz));
+      ::rex::ppc::FloatToBigEndian(po, float(ox));
+      ::rex::ppc::FloatToBigEndian(po + 4, float(oy));
+      ::rex::ppc::FloatToBigEndian(po + 8, float(oz));
       continue;
     }
     temp_bits = katamari::FloatBits(w) & 0x7FFFFFFFu;
     temp_written = true;
     if (::rex::ppc::SingleToDoublePure(temp_bits) < eps) w = eps;
     const double inv = REX_FDIVS(one, w);
-    katamari::StoreW(po, katamari::FloatBits(REX_FMULS(ox, inv)));
-    katamari::StoreW(po + 4, katamari::FloatBits(REX_FMULS(oy, inv)));
-    katamari::StoreW(po + 8, katamari::FloatBits(REX_FMULS(oz, inv)));
+    ::rex::ppc::FloatToBigEndian(po, float(REX_FMULS(ox, inv)));
+    ::rex::ppc::FloatToBigEndian(po + 4, float(REX_FMULS(oy, inv)));
+    ::rex::ppc::FloatToBigEndian(po + 8, float(REX_FMULS(oz, inv)));
   }
   if (temp_written) {
     if (!s.Note(frame, 4)) [[unlikely]] return true;
@@ -1837,14 +1988,13 @@ template <class S>
   if (!katamari::KOn(kIntegrate)) [[unlikely]] return false;
   const uint32_t obj = ctx.r3.u32, sp = ctx.r1.u32;
   const int32_t n = ctx.r4.s32;
-  if (n > 65536) [[unlikely]] return false;
-  if (!detail::Straight(obj, 170) || !detail::Straight(sp - 8u, 8)) [[unlikely]] return false;
+  if (bool(n > 65536) | bool(!detail::Reads(obj, 170))) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint8_t* po = ::banjo::hot::Raw(base, obj);
   const uint8_t toggled = uint8_t(po[169] ^ 1u);
   if (toggled > 1u) [[unlikely]] return false;
   const uint32_t arr = katamari::LoadW(po + 16);
   const uint32_t bytes = n > 0 ? 96u * uint32_t(n) : 0u;
-  if (n > 0 && (!detail::Straight(arr, bytes) || katamari::Overlap(arr, bytes, obj, 170) ||
+  if (n > 0 && (!detail::Straight(arr, bytes) || katamari::Overlap(arr, bytes, obj, 170) |
                 katamari::Overlap(arr, bytes, sp - 8u, 8))) [[unlikely]]
     return false;
   // The two slot offsets (the original's two paths on the low byte of r7 give the same pair, swapped).
@@ -1853,7 +2003,7 @@ template <class S>
   const uint32_t read_slot = (by_toggle ? uint32_t(toggled == 0) : toggled) << 5;
   s.Hand(kIntegrate, bytes);
   if (!s.Note(sp - 8u, 8) || !s.Note(obj + 169u, 1) || (n > 0 && !s.Note(arr, bytes))) [[unlikely]] return true;
-  std::memset(::banjo::hot::Raw(base, sp - 8u), 0, 8);  // std r31,-8(r1): the local r31, never set before
+  if constexpr (detail::kDeadWords<S>) std::memset(::banjo::hot::Raw(base, sp - 8u), 0, 8);  // std r31,-8(r1): the local r31, never set before
   ::banjo::hot::Card(base, obj + 169u, 1);
   ::banjo::hot::Raw(base, obj)[169] = toggled;
   if (n <= 0) return true;
@@ -1864,7 +2014,7 @@ template <class S>
   const double dt = ctx.f1.f64;
   const double f2 = ctx.f2.f64;
   uint8_t* body = ::banjo::hot::Raw(base, arr);
-  auto F = [](const uint8_t* p) { return double(std::bit_cast<float>(katamari::LoadW(p))); };
+  auto F = [](const uint8_t* p) { return double(katamari::LoadFw(p)); };
   using katamari::Round1;
   for (int32_t k = 0; k < n; ++k, body += 96) {
     const uint8_t* rd = body + read_slot;
@@ -1872,7 +2022,7 @@ template <class S>
     // Positions (three) and rotation (four): slot + rate x dt, in the original's order.
     for (uint32_t c = 0; c < 7; ++c) {
       const double v = REX_FMADDS(F(body + 64 + 4 * c), dt, F(rd + 4 * c));  // port 96: the generated form
-      katamari::StoreW(wr + 4 * c, katamari::FloatBits(v));
+      ::rex::ppc::FloatToBigEndian(wr + 4 * c, float(v));
     }
     const double q1 = F(wr + 4);
     double sum = REX_FMULS(q1, q1);
@@ -1881,11 +2031,11 @@ template <class S>
     sum = REX_FMADDS(q2, q2, sum);
     sum = REX_FMADDS(q3, q3, sum);
     const double inv = REX_FDIVS(one, REX_FSQRTS(sum));
-    katamari::StoreW(wr, katamari::FloatBits(REX_FMULS(q0, inv)));
-    katamari::StoreW(wr + 4, katamari::FloatBits(REX_FMULS(q1, inv)));
-    katamari::StoreW(wr + 8, katamari::FloatBits(REX_FMULS(q2, inv)));
-    katamari::StoreW(wr + 12, katamari::FloatBits(REX_FMULS(q3, inv)));
-    katamari::StoreW(wr + 28, katamari::FloatBits(f2));
+    ::rex::ppc::FloatToBigEndian(wr, float(REX_FMULS(q0, inv)));
+    ::rex::ppc::FloatToBigEndian(wr + 4, float(REX_FMULS(q1, inv)));
+    ::rex::ppc::FloatToBigEndian(wr + 8, float(REX_FMULS(q2, inv)));
+    ::rex::ppc::FloatToBigEndian(wr + 12, float(REX_FMULS(q3, inv)));
+    ::rex::ppc::FloatToBigEndian(wr + 28, float(f2));
   }
   return true;
 }
@@ -1906,7 +2056,7 @@ template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   if (!katamari::KOn(kSine)) [[unlikely]] return false;
   const uint32_t sp = ctx.r1.u32;
-  if ((sp & 15u) || !detail::Straight(sp - 48u, 48)) [[unlikely]] return false;
+  if (bool(sp & 15u) | bool(!detail::Straight(sp - 48u, 48))) [[unlikely]] return false;  // (idea 2902: one branch)
   s.Hand(kSine, 48);
   // stfs f1,-48(r1); the sign of the stored single onto pi (0x40490FDB) by rlwimi.
   const uint32_t angle_bits = std::bit_cast<uint32_t>(::rex::ppc::DoubleToSingleAnyMode(ctx.f1.f64));
@@ -1952,9 +2102,9 @@ template <class S>
   katamari::StoreV(out, simde_mm_castps_si128(v13));
   katamari::StoreV(out + 16, simde_mm_castps_si128(v0));
   katamari::StoreV(out + 32, simde_mm_castps_si128(v10));
-  const double a = ::rex::ppc::SingleToDoublePure(katamari::LoadW(out + 16));
-  const double b = ::rex::ppc::SingleToDoublePure(katamari::LoadW(out));
-  const double c = ::rex::ppc::SingleToDoublePure(katamari::LoadW(out + 32));
+  const double a = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(out + 16));
+  const double b = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(out));
+  const double c = ::rex::ppc::SingleToDoublePureF(katamari::LoadFw(out + 32));
   ctx.f1.f64 = ::rex::ppc::AddSingleAnyMode(::rex::ppc::AddSingleAnyMode(b, a), c);
   if (!s.Note(sp - 48u, 48)) [[unlikely]] return true;
   ::banjo::hot::Card(base, sp - 48u, 48);
@@ -1974,6 +2124,7 @@ template <class S>
 #include "me/me_verify.h"  // the "[verify]" line's counts
 REXCVAR_DECLARE(bool, katamari_hand_transform_chain_verify);
 REXCVAR_DECLARE(bool, banjo_cpu_verify);  // banjo_enhancements.cpp: every CPU enhancement checks every use
+REXCVAR_DECLARE(bool, banjo_hot_poison_dead);  // banjo_hot_guest.cpp
 
 namespace banjo::hand {
 
@@ -1998,7 +2149,7 @@ inline constexpr bool kGuarded = true;
 inline constexpr bool kGuarded = false;
 #endif
 template <uint32_t F, bool All>
-inline constexpr uint32_t kLeaveV = All ? 0xFFFFFFFFu : HandLive<F>::v;
+inline constexpr uint32_t kLeaveV = All ? 0xFFFFFFFFu : HandLive<F>::v & ::banjo::hand::katamari::kVecRead;
 #if defined(RENUT_HAND_ALL_REGISTERS)
 inline constexpr bool kLeaveFrames = true;
 #else
@@ -2095,21 +2246,17 @@ constexpr uint32_t kZeroVa = 0x82000B34u;      // and the zero the original stor
   M4 o;
   for (int k = 0; k < 4; ++k) o.r[k] = katamari::MatRow(b.r[k], a.r[0], a.r[1], a.r[2], a.r[3]);
   if (regs) {
-    const V t8 = simde_mm_unpackhi_epi32(a.r[2], a.r[0]), t6 = simde_mm_unpacklo_epi32(a.r[2], a.r[0]);
-    const V t7 = simde_mm_unpackhi_epi32(a.r[3], a.r[1]), t5 = simde_mm_unpacklo_epi32(a.r[3], a.r[1]);
-    const V c10 = simde_mm_unpackhi_epi32(t7, t8), c9 = simde_mm_unpackhi_epi32(t5, t6);
-    const V c8 = simde_mm_unpacklo_epi32(t7, t8), c7 = simde_mm_unpacklo_epi32(t5, t6);
     regs[0] = o.r[0];
-    regs[1] = katamari::Dp(b.r[0], c8);
-    regs[2] = katamari::Dp(b.r[1], c9);
-    regs[3] = katamari::Dp(b.r[0], c9);
-    regs[4] = katamari::Dp(b.r[2], c10);
-    regs[5] = katamari::DpPair(b.r[2], c7, c8);
-    regs[6] = katamari::DpPair(b.r[1], c9, c10);
-    regs[7] = katamari::Dp(b.r[3], c7);
-    regs[8] = katamari::Dp(b.r[3], c8);
-    regs[9] = katamari::Dp(b.r[3], c9);
-    regs[10] = katamari::DpPair(b.r[3], c7, c8);
+    regs[1] = simde_mm_shuffle_epi32(o.r[0], 0xAA);
+    regs[2] = simde_mm_shuffle_epi32(o.r[1], 0x55);
+    regs[3] = simde_mm_shuffle_epi32(o.r[0], 0x55);
+    regs[4] = simde_mm_shuffle_epi32(o.r[2], 0xFF);
+    regs[5] = simde_mm_shuffle_epi32(o.r[2], 0x88);
+    regs[6] = simde_mm_shuffle_epi32(o.r[1], 0xDD);
+    regs[7] = simde_mm_shuffle_epi32(o.r[3], 0x00);
+    regs[8] = simde_mm_shuffle_epi32(o.r[3], 0xAA);
+    regs[9] = simde_mm_shuffle_epi32(o.r[3], 0x55);
+    regs[10] = simde_mm_shuffle_epi32(o.r[3], 0x88);
     regs[11] = o.r[3];
     regs[12] = o.r[2];
     regs[13] = o.r[1];
@@ -2179,7 +2326,16 @@ constexpr uint32_t kZeroVa = 0x82000B34u;      // and the zero the original stor
 
 // n_82759D20's matrix: the identity with the last row (x, y, z, 1), the words as they are.
 [[gnu::always_inline]] inline M4 Translation(uint32_t one, uint32_t zero, const uint32_t v[3]) {
+#if defined(__aarch64__)  // idea 3833
+  uint32x4_t a = vsetq_lane_u32(one, vdupq_n_u32(zero), 3);
+  __asm__("" : "+w"(a));
+  uint32x4_t b = vextq_u32(a, a, 1), c = vextq_u32(a, a, 2), d = vextq_u32(a, a, 3);
+  d = vsetq_lane_u32(v[2], vsetq_lane_u32(v[1], vsetq_lane_u32(v[0], d, 3), 2), 1);
+  __asm__("" : "+w"(b), "+w"(c), "+w"(d));
+  return {{simde__m128i_from_neon_u32(a), simde__m128i_from_neon_u32(b), simde__m128i_from_neon_u32(c), simde__m128i_from_neon_u32(d)}};
+#else
   return {{Row(one, zero, zero, zero), Row(zero, one, zero, zero), Row(zero, zero, one, zero), Row(v[0], v[1], v[2], one)}};
+#endif
 }
 
 // n_8275A828 for one vector (its formulas; the flush mode must be off): the 3x3 part of m turns (x, y, z).
@@ -2477,11 +2633,11 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
   using ::rex::ppc::SingleToDoublePure;
   if (!KOn(kMatCopy) || !KOn(kMatMul) || !KOn(kMatTranslation) || !KOn(kRotate)) return false;
   const uint32_t O = e.r31.u32, R = e.r1.u32, F = R - 176;
-  if (!detail::Straight(O, 1792) || !detail::Straight(F, 400)) return false;
+  if (bool(!detail::Straight(O, 1792)) | bool(!detail::Straight(F, 400))) [[unlikely]] return false;  // (idea 2902: one branch)
   // What the original writes: four of the object's matrices, its three floats at 1504 and the stack [F, R + 224).
   auto written = [&](uint32_t va, uint32_t n) {
-    return Overlap(va, n, O, 128) || Overlap(va, n, O + 320, 64) || Overlap(va, n, O + 1504, 12) ||
-           Overlap(va, n, O + 1596, 64) || Overlap(va, n, F, 400);
+    return Overlap(va, n, O, 128) | Overlap(va, n, O + 320, 64) | Overlap(va, n, O + 1504, 12) |
+           Overlap(va, n, O + 1596, 64) | Overlap(va, n, F, 400);
   };
   const uint32_t a = L32(base, O + 1728);
   const bool x = a != 0 && L8(base, O + 1678) != 0;
@@ -2518,6 +2674,12 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
   if (b != 0)
     for (uint32_t k = 0; k < 3; ++k) aux[k] = QuietSingleBits(L32(base, b + 100 + 4 * k));
   const bool turn = b != 0 && L8(base, b + 150) != 1;
+  // Port 1857 (2026-12-28): the next object of the walk that calls this (sub_822772C0's list, linked at +1500) is asked for from here on, two to
+  // four lines at a time between the products: 750 cycles in which this core wants nothing from the memory. At the list's link, where
+  // the game's rule asked for all of them at once, each line waited for the one before (docs/memory-predictor.md). The rules
+  // (82277E70 native ..) say which lines; without them this reads and asks nothing.
+  const uint32_t next = L32(base, O + 1500);
+  REX_PF_NATIVE(0x82277E70u, 0, next);
 
   // First half. Path x: three products (mode on), the rotation of the vector at 1660 and the adds (mode off).
   M4 r30;
@@ -2587,6 +2749,7 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
     }
   }
   const uint32_t vec_kept[3] = {vec[0], vec[1], vec[2]};  // r1 + 112 in path 3 holds the sums (vec), see below
+  REX_PF_NATIVE(0x82277E70u, 1, next);
 
   // Second half, mode on: the parent's product, the first translate call (T x the matrix as it was), the second
   // matrix (o + 1596) and its translate call.
@@ -2598,6 +2761,7 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
   if (b != 0) r30 = MatMulRegs(r30, bm, nullptr);
   M4 tmp = r30;
   r30 = MatMulRegs(tr, tmp, nullptr);
+  REX_PF_NATIVE(0x82277E70u, 2, next);
   M4 last;
   if (x) {
     last = MatMulRegs(s, m256, nullptr);  // the copy of r1 + 160, then its products
@@ -2624,6 +2788,7 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
   }
 
   // The writes: every location the original writes, with the bytes it leaves there, and its cards.
+  REX_PF_NATIVE(0x82277E70u, 3, next);
   using ::banjo::hot::Card;
   uint8_t* sp = ::banjo::hot::Raw(base, R);
   StoreM(base, O + 320, r30);
@@ -2661,6 +2826,7 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
   Card(base, O, 64);
   StoreM(base, O + 64, r30);
   Card(base, O + 64, 64);
+  REX_PF_NATIVE(0x82277E70u, 4, next);
 
   // The registers the copy and its natives leave.
   ctx.r3.s64 = e.r31.s64 + 64;
@@ -2692,6 +2858,248 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
   return true;
 }
 
+// Port 1861 (2026-12-28; ideas 5950 to 5954): THE FORM THAT RUNS on the Switch, the same loads, products, sums and stores as Registers<false>, written
+// so that the compiler can keep them in registers. The console's samples (demo levels: 1,060 thousand cycles a frame in Registers<false>, 10.9 % of
+// the main thread, 750 a call) had a quarter of them on loads and stores of its own frame, and as much on tests whose answer changes nothing:
+//   5950  Each of the four paths stands alone, in a straight line. One body for all four kept every matrix of every path alive over the others'
+//         branches: 816 bytes of frame, up to four matrices stored and loaded again, copies of whole registers on the way of the sums.
+//   5951  The rows with their words in memory order (rev32, one step of 3 cycles) instead of the generated code's order (a table lookup, three steps, 6
+//         cycles), as katamari::MatMul has them since idea 3826: every lane counted from the other end, the same products and sums.
+//   5952  No signalling-NaN tests: they made this native decline where the copies' lfs / stfs pairs quieted such a word. With REX_NX_SNAN_PASS those
+//         pairs keep its bits (ideas 3800 and 3827 took the same test out of the natives called here), so both ways give the same bytes.
+//   5953  The turned vector: when none of its twelve words is a denormal or a signalling NaN (one test on the four vectors) the three sums of
+//         REX_FMULS and REX_FMADDS are three fused steps of single precision, as FmaddsSingle's own fast way is; else Rotate below, out of line.
+//   5954  The store cards once for all of the object's ranges: O and O + 1659 are always written and less than a page apart, so the pages that are
+//         written are theirs; f11 to f13 and the vectors only where something reads them (hand_live_out.h).
+// RENUT_HAND_CHAIN_GENERIC (CMake RENUT_HAND_CHAIN_STRAIGHT=OFF): Registers<false>, as before. Check compares whichever runs with the full form and
+// with the reference path.
+#if defined(__aarch64__) && defined(REX_NX_SNAN_PASS) && defined(KATAMARI_NO_MODE_SWITCH) && !defined(RENUT_HAND_MATRIX_DOTS) && \
+    !defined(RENUT_HAND_CHAIN_GENERIC) && !defined(RENUT_HAND_ALL_REGISTERS)
+#define RENUT_HAND_CHAIN_WORDS 1
+namespace words {
+using F4 = float32x4_t;
+struct Rows {
+  F4 a, b, c, d;
+};
+[[gnu::always_inline]] inline F4 In(const uint8_t* p) { return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p))); }
+[[gnu::always_inline]] inline uint8x16_t Turned(F4 v) { return vrev32q_u8(vreinterpretq_u8_f32(v)); }
+[[gnu::always_inline]] inline Rows InRows(const uint8_t* p) { return {In(p), In(p + 16), In(p + 32), In(p + 48)}; }
+// katamari::RowTimesRows: row b of a product, m the first operand's rows.
+[[gnu::always_inline]] inline F4 Row(F4 b, const Rows& m) {
+  const F4 t0 = vaddq_f32(vmulq_laneq_f32(m.d, b, 3), vmulq_laneq_f32(m.c, b, 2));
+  const F4 t1 = vaddq_f32(vmulq_laneq_f32(m.b, b, 1), vmulq_laneq_f32(m.a, b, 0));
+  return vaddq_f32(t0, t1);
+}
+[[gnu::always_inline]] inline Rows Mul(const Rows& m, const Rows& b) { return {Row(b.a, m), Row(b.b, m), Row(b.c, m), Row(b.d, m)}; }
+// (x, y, z, l) from (?, x, y, z) and a vector whose first lane is l; and from (x, y, z, ?).
+[[gnu::always_inline]] inline F4 Last(F4 v, F4 l) { return vextq_f32(v, l, 1); }
+[[gnu::always_inline]] inline F4 Last3(F4 v, F4 l) {
+  v = vextq_f32(v, v, 3);
+  __asm__("" : "+w"(v));  // (two rotations, not one table lookup in two registers)
+  return vextq_f32(v, l, 1);
+}
+// Three floats at p, the fourth lane the third float again: read from the word in front of them.
+[[gnu::always_inline]] inline F4 In3(const uint8_t* p) {
+  const F4 v = In(p - 4);
+  return vextq_f32(v, vdupq_laneq_f32(v, 3), 1);
+}
+[[gnu::noinline, gnu::cold]] static F4 TurnAny(Rows m, F4 v) {
+  M4 g;
+  const F4 r[4] = {m.a, m.b, m.c, m.d};
+  for (int k = 0; k < 4; ++k) g.r[k] = simde_mm_shuffle_epi32(simde__m128i_from_neon_u32(vreinterpretq_u32_f32(r[k])), 0x1B);
+  uint32_t in[4], out[4];
+  vst1q_u32(in, vreinterpretq_u32_f32(v));
+  Rotate(g, in, out);
+  out[3] = 0;
+  return vreinterpretq_f32_u32(vld1q_u32(out));
+}
+// Rotate: lanes 0 to 2 of the answer (lane 3: anything); v's lane 3 is one of its others.
+[[gnu::always_inline]] inline F4 Turn(const Rows& m, F4 v) {
+  F4 one = vdupq_n_f32(1.0f);
+  __asm__("" : "+w"(one));  // (GCC takes x * 1 for x)
+  // times one: every value is itself but a denormal (zero in this mode) and a signalling NaN (quiet)
+  const auto same = [&](F4 x) { return vceqq_u32(vreinterpretq_u32_f32(vmulq_f32(x, one)), vreinterpretq_u32_f32(x)); };
+  const uint32x4_t all = vandq_u32(vandq_u32(same(m.a), same(m.b)), vandq_u32(same(m.c), same(v)));
+  if (vminvq_u32(all) == 0) [[unlikely]] return TurnAny(m, v);
+  float32x2_t xy = vmul_laneq_f32(vget_low_f32(m.b), v, 1);
+  xy = vfma_laneq_f32(xy, vget_low_f32(m.c), v, 2);
+  xy = vfma_laneq_f32(xy, vget_low_f32(m.a), v, 0);
+  float z = vmuls_laneq_f32(vgetq_lane_f32(m.c, 2), v, 2);
+  z = vfmas_laneq_f32(z, vgetq_lane_f32(m.a, 2), v, 0);
+  z = vfmas_laneq_f32(z, vgetq_lane_f32(m.b, 2), v, 1);
+  return vcombine_f32(xy, vset_lane_f32(z, vdup_n_f32(0.0f), 0));
+}
+[[gnu::always_inline]] inline void Out(uint8_t* p, F4 v) { vst1q_u8(p, Turned(v)); }
+[[gnu::always_inline]] inline void Out3(uint8_t* p, F4 v) {
+  const uint8x16_t w = Turned(v);
+  vst1_u8(p, vget_low_u8(w));
+  vst1q_lane_u32(reinterpret_cast<uint32_t*>(p + 8), vreinterpretq_u32_u8(w), 2);
+}
+}  // namespace words
+
+// What every path needs: the object, 0.0 and 1.0, the first matrix, a translation's rows (the last one is the path's).
+struct Chain {
+  uint8_t* o;
+  uint32_t next;  // port 1857: the walk's next object, see Registers; Ask<k>: the lines its rule names for place k, between two calculations
+  words::F4 zero, one;
+  words::Rows t, c;
+  [[gnu::always_inline]] Chain(uint8_t* base, uint32_t O) {
+    using words::F4;
+    o = ::banjo::hot::Raw(base, O);
+    next = katamari::LoadW(o + 1500);
+    const float32x2_t k = vreinterpret_f32_u8(vrev32_u8(vld1_u8(::banjo::hot::Raw(base, kZeroVa))));
+    zero = vdupq_lane_f32(k, 0), one = vdupq_lane_f32(k, 1);
+    F4 r0 = vextq_f32(one, zero, 3);
+    __asm__("" : "+w"(r0));  // (as idea 3833's: three rotations, not three insertions)
+    F4 r1 = vextq_f32(zero, r0, 3);
+    __asm__("" : "+w"(r1));
+    F4 r2 = vextq_f32(zero, r1, 3);
+    __asm__("" : "+w"(r2));
+    t = {r0, r1, r2, r2};
+    c = words::InRows(::banjo::hot::Raw(base, kIdentityVa));
+    Ask<0>(base, r2, c.a);
+  }
+  template <int kPlace>
+  [[gnu::always_inline]] void Ask([[maybe_unused]] uint8_t* base, [[maybe_unused]] words::F4& made, [[maybe_unused]] words::F4& used) const {
+    REX_PF_NATIVE(0x82277E70u, kPlace, next, made, used);
+  }
+  // The writes: the first matrix (times the translation here) to three places, the second one, the pages' cards, the registers.
+  [[gnu::always_inline]] bool Leave(PPCContext& __restrict ctx, uint8_t* base, const Entry& e, const words::Rows& r, words::Rows l, int path, bool turned, words::F4 first = vdupq_n_f32(0.0f)) {
+    using namespace words;
+    Ask<3>(base, l.d, t.a);
+    const uint8x16_t r0 = Turned(Row(r.a, t)), r1 = Turned(Row(r.b, t)), r2 = Turned(Row(r.c, t)), r3 = Turned(Row(r.d, t));
+    for (const uint32_t at : {320u, 0u, 64u}) vst1q_u8(o + at, r0), vst1q_u8(o + at + 16, r1), vst1q_u8(o + at + 32, r2), vst1q_u8(o + at + 48, r3);
+    Out(o + 1596, l.a), Out(o + 1612, l.b), Out(o + 1628, l.c), Out(o + 1644, l.d);
+    Ask<4>(base, l.d, t.b);
+    // (the last product's v1: lane 1 of its first row)
+    simde_mm_store_si128(reinterpret_cast<V*>(ctx.v1.u8), simde__m128i_from_neon_u32(vreinterpretq_u32_f32(vdupq_laneq_f32(l.a, 1))));
+    const uint32_t O = e.r31.u32, p0 = O >> 12, p1 = (O + 1659u) >> 12;
+    ::banjo::hot::CardPage(base, p0);
+    if (p1 != p0) ::banjo::hot::CardPage(base, p1);
+    ctx.lr = uint64_t(uint32_t(ctx.lr));
+    ctx.r3.s64 = e.r31.s64 + 64;
+    ctx.r4.s64 = e.r31.s64 + 320;
+    if (path < 3 || turned) {
+      ctx.r5.s64 = e.r1.s64 + (path < 3 ? (turned ? 128 : 96) : 144);
+      ctx.r6.s64 = 1;
+    }
+    ctx.r8.s64 = 64;
+    ctx.r9.s64 = 16;
+    ctx.r10.s64 = 32;
+    // f11 to f13 as Registers leaves them, where anything may read them. (The first form left them out; the console's check of 28 December said so.)
+    constexpr uint32_t kF = HandLive<0x82277E70u>::f;
+    const auto Word = [&](auto lane) { return ::rex::ppc::SingleToDoublePure(uint32_t(vgetq_lane_u32(vreinterpretq_u32_f32(first), decltype(lane)::value))); };
+    if (path == 2) {
+      if constexpr (kF >> 13 & 1) ctx.f13.f64 = Word(std::integral_constant<int, 0>{});
+      if constexpr (kF >> 12 & 1) ctx.f12.f64 = Word(std::integral_constant<int, 1>{});
+      if constexpr (kF >> 11 & 1) ctx.f11.f64 = Word(std::integral_constant<int, 2>{});
+    } else {
+      if constexpr (kF >> 13 & 1) ctx.f13.f64 = katamari::WidenF(uint32_t(vgetq_lane_u32(vreinterpretq_u32_f32(one), 0)));
+      if constexpr (kF >> 12 & 1) {
+        if (path == 1) ctx.f12.f64 = double(vgetq_lane_f32(first, 2));
+        else ctx.f12 = e.f12;
+      }
+      if constexpr (kF >> 11 & 1) ctx.f11 = e.f11;
+    }
+    ctx.r1.s64 = e.r1.s64 + 304;
+    return true;
+  }
+};
+// The object at +1728 is set and byte 1678 is not 0 (paths 1 and 2); path 1 has a parent.
+template <int kPath>
+[[gnu::noinline]] inline bool PathX(PPCContext& __restrict ctx, uint8_t* base, const Entry& e, uint32_t a, uint32_t b) {
+  using namespace words;
+  Chain h(base, e.r31.u32);
+  uint8_t* const o = h.o;
+  Rows m = InRows(o + 256);
+  const Rows n = InRows(o + 192);
+  Rows s = InRows(::banjo::hot::Raw(base, a + 1596));
+  const F4 at = s.d;
+  s.d = vextq_f32(h.zero, vdupq_laneq_f32(s.d, 3), 1);
+  Rows r = Mul(Mul(Mul(h.c, s), m), n);
+  h.Ask<1>(base, r.d, s.a);
+  const F4 first = vaddq_f32(at, Turn(s, In3(o + 1660)));
+  Rows l = Mul(Mul(s, m), n);
+  h.Ask<2>(base, l.d, l.a);
+  bool turned = false;
+  if constexpr (kPath == 2) {
+    h.t.d = Last3(first, h.one);
+    l.d = Last3(first, vdupq_laneq_f32(l.d, 3));
+  } else {
+    const uint8_t* const pb = ::banjo::hot::Raw(base, b);
+    const Rows bm = InRows(pb);
+    F4 aux = In3(pb + 100);
+    if (pb[150] != 1) aux = Turn(r, aux), turned = true;
+    h.t.d = Last3(vaddq_f32(aux, first), h.one);
+    r = Mul(r, bm);
+    l = Mul(h.t, Mul(l, bm));
+  }
+  Out3(o + 1504, first);
+  return h.Leave(ctx, base, e, r, l, kPath, turned, first);
+}
+// Path 3: a parent alone.
+[[gnu::noinline]] inline bool PathB(PPCContext& __restrict ctx, uint8_t* base, const Entry& e, uint32_t b) {
+  using namespace words;
+  Chain h(base, e.r31.u32);
+  Rows m = InRows(h.o + 256);
+  const Rows n = InRows(h.o + 192);
+  Rows r = Mul(Mul(h.c, m), n);
+  h.Ask<1>(base, r.d, m.a);
+  const uint8_t* const pb = ::banjo::hot::Raw(base, b);
+  F4 aux = In3(pb + 100);
+  bool turned = false;
+  if (pb[150] != 1) aux = Turn(r, aux), turned = true;
+  h.t.d = Last3(vaddq_f32(aux, In3(h.o + 1504)), h.one);
+  const Rows bm = InRows(pb);
+  r = Mul(r, bm);
+  h.Ask<2>(base, r.d, m.b);
+  return h.Leave(ctx, base, e, r, Mul(h.t, Mul(Mul(m, n), bm)), 3, turned);
+}
+
+[[gnu::noinline]] inline bool Paths(PPCContext& __restrict ctx, uint8_t* base, const Entry& e) {
+  using namespace words;
+  using katamari::KOn;
+  using katamari::Overlap;
+  if (!KOn(kMatCopy) || !KOn(kMatMul) || !KOn(kMatTranslation) || !KOn(kRotate)) return false;
+  const uint32_t O = e.r31.u32, R = e.r1.u32, F = R - 176;
+  if (bool(!detail::Straight(O, 1792)) | bool(!detail::Straight(F, 400))) [[unlikely]] return false;
+  const uint8_t* const o = ::banjo::hot::Raw(base, O);
+  const auto written = [&](uint32_t va, uint32_t n) {  // (as in Registers)
+    return Overlap(va, n, O, 128) | Overlap(va, n, O + 320, 64) | Overlap(va, n, O + 1504, 12) | Overlap(va, n, O + 1596, 64) | Overlap(va, n, F, 400);
+  };
+  const uint32_t a = katamari::LoadW(o + 1728), b = katamari::LoadW(o + 1788);
+  // The usual path's vector, read before the tests: its line was asked for 170 steps later than the matrices', a second wait for memory behind theirs.
+  F4 v = vreinterpretq_f32_u8(vld1q_u8(o + 1500));
+  __asm__ __volatile__("" : "+w"(v));
+  const bool x = a != 0 && o[1678] != 0;
+  if (x && (!detail::Straight(a + 1596, 64) || written(a + 1596, 64))) return false;
+  if (b != 0 && (!detail::Straight(b, 152) || written(b, 152))) return false;
+  if (x) return b != 0 ? PathX<1>(ctx, base, e, a, b) : PathX<2>(ctx, base, e, a, b);
+  if (b != 0) return PathB(ctx, base, e, b);
+  // Path 4: neither.
+  Rows m = InRows(o + 256);
+  const Rows n = InRows(o + 192);
+  Chain h(base, O);
+  h.t.d = Last(vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(v))), h.one);
+  Rows r = Mul(Mul(h.c, m), n);
+  h.Ask<1>(base, r.d, m.a);
+  Rows l = Mul(m, n);
+  h.Ask<2>(base, l.d, h.t.a);
+  return h.Leave(ctx, base, e, r, Mul(h.t, l), 4, false);
+}
+#endif  // RENUT_HAND_CHAIN_WORDS
+
+// The form that runs. The in-run A/B 1026: its off half takes the old one.
+[[gnu::always_inline]] inline bool Runs(PPCContext& __restrict ctx, uint8_t* base, const Entry& e) {
+#if defined(RENUT_HAND_CHAIN_WORDS)
+#if !defined(SSASR_NO_AB)
+  if (::banjo::renut_gpu::g_ab_off_plain != 1026) [[likely]]
+#endif
+    return Paths(ctx, base, e);
+#endif
+  return Registers<false>(ctx, base, e);
+}
+
 // Run both paths from the same state, keep the reference path's, compare. false = the register path did not cover
 // this call (the reference path must run).
 inline std::atomic<uint32_t> g_calls{0};
@@ -2700,7 +3108,7 @@ inline std::atomic<bool> g_off{false};
 
 inline bool Check(PPCContext& ctx, uint8_t* base, const Entry& e) {
   const uint32_t O = e.r31.u32, F = e.r1.u32 - 176;
-  if (!detail::Straight(O, 1792) || !detail::Straight(F, 400)) return false;
+  if (bool(!detail::Straight(O, 1792)) | bool(!detail::Straight(F, 400))) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint32_t at[5] = {O, O + 320, O + 1504, O + 1596, F};
   const uint32_t len[5] = {128, 64, 12, 64, 400};
   uint8_t before[668], fast[668];
@@ -2718,7 +3126,7 @@ inline bool Check(PPCContext& ctx, uint8_t* base, const Entry& e) {
   std::string diff;
   ctx.fpscr.setcsr(hw);
   PPCContext lean = ctx;
-  if (!Registers<false>(lean, base, e)) diff = "the form that runs declined";
+  if (!Runs(lean, base, e)) diff = "the form that runs declined";
   for (uint32_t k = 0, off = 0; k < 5; off += len[k], ++k) {
     if (k < 4 && diff.empty() && std::memcmp(fast + off, ::banjo::hot::Raw(base, at[k]), len[k]) != 0)
       diff = fmt::format("the form that runs leaves other bytes in the range at {:#010x}", at[k]);
@@ -2737,7 +3145,7 @@ inline bool Check(PPCContext& ctx, uint8_t* base, const Entry& e) {
     const PPCVRegister* xa[14] = {&c.v0, &c.v1, &c.v2, &c.v3, &c.v4, &c.v5, &c.v6, &c.v7, &c.v8, &c.v9, &c.v10, &c.v11, &c.v12, &c.v13};
     const PPCVRegister* xb[14] = {&lean.v0, &lean.v1, &lean.v2, &lean.v3, &lean.v4, &lean.v5, &lean.v6, &lean.v7, &lean.v8, &lean.v9, &lean.v10, &lean.v11, &lean.v12, &lean.v13};
     for (int k = 0; k < 14 && diff.empty(); ++k)
-      if ((Live::v >> k & 1) && std::memcmp(xa[k]->u8, xb[k]->u8, 16) != 0) diff = fmt::format("the form that runs leaves another v{}", k);
+      if ((Live::v & ::banjo::hand::katamari::kVecRead) >> k & 1 && std::memcmp(xa[k]->u8, xb[k]->u8, 16) != 0) diff = fmt::format("the form that runs leaves another v{}", k);
     if (diff.empty() && (c.lr != lean.lr || (c.fpscr.csr ^ lean.fpscr.csr) & ::rex::ppc::FPSCRRegister::GuestMask))
       diff = "the form that runs leaves another lr or flush mode";
   }
@@ -2752,27 +3160,31 @@ inline bool Check(PPCContext& ctx, uint8_t* base, const Entry& e) {
         break;
       }
   }
+  // The copies below the reference path leave out the vectors nothing reads behind a call (batch 9, idea 4103), and with
+  // banjo_hot_poison_dead the copies below it leave garbage in registers that are dead after the return.
+  using Live = HandLive<0x82277E70u>;
+  const bool poison = REXCVAR_GET(banjo_hot_poison_dead);
   auto reg = [&](const char* name, uint64_t a, uint64_t r) {
     if (diff.empty() && a != r) diff = fmt::format("{} register path {:#x} reference {:#x}", name, a, r);
   };
   reg("r1", c.r1.u64, ctx.r1.u64);
-  reg("r3", c.r3.u64, ctx.r3.u64);
-  reg("r4", c.r4.u64, ctx.r4.u64);
-  reg("r5", c.r5.u64, ctx.r5.u64);
-  reg("r6", c.r6.u64, ctx.r6.u64);
-  reg("r8", c.r8.u64, ctx.r8.u64);
-  reg("r9", c.r9.u64, ctx.r9.u64);
-  reg("r10", c.r10.u64, ctx.r10.u64);
-  reg("f11", c.f11.u64, ctx.f11.u64);
-  reg("f12", c.f12.u64, ctx.f12.u64);
-  reg("f13", c.f13.u64, ctx.f13.u64);
+  if (Live::r >> 3 & 1 || !poison) reg("r3", c.r3.u64, ctx.r3.u64);
+  if (Live::r >> 4 & 1 || !poison) reg("r4", c.r4.u64, ctx.r4.u64);
+  if (Live::r >> 5 & 1 || !poison) reg("r5", c.r5.u64, ctx.r5.u64);
+  if (Live::r >> 6 & 1 || !poison) reg("r6", c.r6.u64, ctx.r6.u64);
+  if (Live::r >> 8 & 1 || !poison) reg("r8", c.r8.u64, ctx.r8.u64);
+  if (Live::r >> 9 & 1 || !poison) reg("r9", c.r9.u64, ctx.r9.u64);
+  if (Live::r >> 10 & 1 || !poison) reg("r10", c.r10.u64, ctx.r10.u64);
+  if (Live::f >> 11 & 1 || !poison) reg("f11", c.f11.u64, ctx.f11.u64);
+  if (Live::f >> 12 & 1 || !poison) reg("f12", c.f12.u64, ctx.f12.u64);
+  if (Live::f >> 13 & 1 || !poison) reg("f13", c.f13.u64, ctx.f13.u64);
   reg("lr", c.lr, ctx.lr);
   reg("flush mode", c.fpscr.csr & ::rex::ppc::FPSCRRegister::GuestMask, ctx.fpscr.csr & ::rex::ppc::FPSCRRegister::GuestMask);
   reg("host flush mode", hw_fast & ::rex::ppc::FPSCRRegister::GuestMask, hw_ref & ::rex::ppc::FPSCRRegister::GuestMask);
   const PPCVRegister* va[14] = {&c.v0, &c.v1, &c.v2, &c.v3, &c.v4, &c.v5, &c.v6, &c.v7, &c.v8, &c.v9, &c.v10, &c.v11, &c.v12, &c.v13};
   const PPCVRegister* vb[14] = {&ctx.v0, &ctx.v1, &ctx.v2, &ctx.v3, &ctx.v4, &ctx.v5, &ctx.v6, &ctx.v7, &ctx.v8, &ctx.v9, &ctx.v10, &ctx.v11, &ctx.v12, &ctx.v13};
   for (int k = 0; k < 14 && diff.empty(); ++k)
-    if (std::memcmp(va[k]->u8, vb[k]->u8, 16) != 0) diff = fmt::format("v{} differs", k);
+    if (((poison ? Live::v : 0xFFFFFFFFu) & ::banjo::hand::katamari::kVecReadBehindCalls) >> k & 1 && std::memcmp(va[k]->u8, vb[k]->u8, 16) != 0) diff = fmt::format("v{} differs", k);
   if (!diff.empty()) {
     g_off.store(true, std::memory_order_relaxed);
     REXLOG_ERROR("[hot] DIFFERENCE sub_82277E70 (katamari_hand_transform_chain): {}; object {:#010x}; the reference "
@@ -2812,7 +3224,7 @@ inline bool Check(PPCContext& ctx, uint8_t* base, const Entry& e) {
     g_calls.store(n + 1, std::memory_order_relaxed);
     if (verify || n < 2000 || (n & 255) == 0) {
       if (Check(ctx, base, e)) return true;
-    } else if (Registers<false>(ctx, base, e)) {
+    } else if (Runs(ctx, base, e)) {
       return true;
     }
   }
@@ -2851,16 +3263,29 @@ template <class S>
   using katamari::Overlap;
   if (!KOn(kXlateMul) || !KOn(kMatCopy) || !KOn(kMatTranslation) || !KOn(kMatMul)) [[unlikely]] return false;
   const uint32_t m = ctx.r3.u32, v = ctx.r4.u32, r1 = ctx.r1.u32, f = r1 - 176;
-  if (!detail::Straight(f, 176) || !detail::Straight(m, 64) || !detail::Straight(v, 12)) [[unlikely]] return false;
-  if (Overlap(m, 64, v, 12) || Overlap(m, 64, f, 176) || Overlap(v, 12, f, 176)) [[unlikely]] return false;
-  if (uint32_t(n_82277E70::kZeroVa + 7u - m) < 64u + 7u) [[unlikely]] return false;
+  if (bool(!detail::Straight(f, 176)) | bool(!detail::OnePage(m, 64)) | bool(!detail::Straight(v, 12))) [[unlikely]] return false;  // (idea 2902: one branch)
+  if (bool(Overlap(m, 64, v, 12) | Overlap(m, 64, f, 176) | Overlap(v, 12, f, 176)) | bool(uint32_t(n_82277E70::kZeroVa + 7u - m) < 64u + 7u)) [[unlikely]] return false;
   const uint32_t one = n_82277E70::L32(base, n_82277E70::kOneVa), zero = n_82277E70::L32(base, n_82277E70::kZeroVa);
-  uint32_t vec[3] = {n_82277E70::L32(base, v), n_82277E70::L32(base, v + 4), n_82277E70::L32(base, v + 8)};
+  [[maybe_unused]] uint32_t vec[3] = {n_82277E70::L32(base, v), n_82277E70::L32(base, v + 4), n_82277E70::L32(base, v + 8)};
+#if !defined(REX_NX_SNAN_PASS)  // idea 3827: the generated body keeps the bits too
   if (katamari::Snan(one) | katamari::Snan(zero) | katamari::Snan(vec[0]) | katamari::Snan(vec[1]) |
       katamari::Snan(vec[2])) [[unlikely]]
     return false;
-  n_82277E70::M4 old = n_82277E70::LoadM(base, m);
+#endif
+  // idea 3831: rows with their words in memory order (lane j = guest word j).
+  n_82277E70::M4 old, tr;
+  uint8_t* pm = ::banjo::hot::Raw(base, m);
+  old.r[0] = katamari::RowFromWords(pm), old.r[1] = katamari::RowFromWords(pm + 16), old.r[2] = katamari::RowFromWords(pm + 32), old.r[3] = katamari::RowFromWords(pm + 48);
+  {
+    const katamari::UnitRows u = katamari::UnitRowsRaw(base);
+    tr.r[0] = katamari::RowWordsTurned(u.r[0]);
+    tr.r[1] = simde_mm_shuffle_epi32(tr.r[0], 0x93);  // one element round: 0 1 0 0
+    tr.r[2] = simde_mm_shuffle_epi32(tr.r[0], 0x4E);  // two: 0 0 1 0
+    tr.r[3] = katamari::RowWordsTurned(katamari::TranslationRowRaw(::banjo::hot::Raw(base, v), u.r[3]));
+  }
+#if !defined(REX_NX_SNAN_PASS)  // idea 3827: the generated body keeps the bits too
   if (n_82277E70::Snan(old)) [[unlikely]] return false;
+#endif
   s.Hand(kXlateMul, 64);
   if (!s.Note(r1 - 24, 24) || !s.Note(f, 4) || !s.Note(f + 80, 64) || !s.Note(m, 64)) [[unlikely]] return true;
   // Game-code idea 188: in the form that runs, the live registers only and no dead frame (f: gone at the return).
@@ -2868,7 +3293,7 @@ template <class S>
   constexpr uint32_t kV = kLeaveV<0x8223A970u, kAll>;
   if constexpr (kAll || kLeaveFrames) {
     n_82277E70::TranslateFrame(ctx, base, r1);
-    n_82277E70::StoreM(base, f + 80, old);
+    for (int k = 0; k < 4; ++k) katamari::RowToWords(::banjo::hot::Raw(base, f + 80) + 16 * k, old.r[k]);
     ::banjo::hot::Card(base, f + 80, 64);
   } else {
     ctx.lr = uint64_t(uint32_t(ctx.lr));
@@ -2876,14 +3301,28 @@ template <class S>
   ctx.fpscr.enableFlushMode();
   katamari::Fence();
   n_82277E70::PinM(old);
-  for (auto& w : vec) katamari::PinW(w);
   n_82277E70::V regs[14];
-  n_82277E70::M4 r = n_82277E70::MatMulRegs(n_82277E70::Translation(one, zero, vec), old, regs);
+  n_82277E70::M4 r;
+  for (int k = 0; k < 4; ++k) r.r[k] = katamari::RowTimesRows(old.r[k], tr.r[0], tr.r[1], tr.r[2], tr.r[3]);
+  regs[0] = simde_mm_shuffle_epi32(r.r[0], 0x1B);
+  regs[1] = simde_mm_shuffle_epi32(r.r[0], 0x55);
+  regs[2] = simde_mm_shuffle_epi32(r.r[1], 0xAA);
+  regs[3] = simde_mm_shuffle_epi32(r.r[0], 0xAA);
+  regs[4] = simde_mm_shuffle_epi32(r.r[2], 0x00);
+  regs[5] = simde_mm_shuffle_epi32(r.r[2], 0x77);
+  regs[6] = simde_mm_shuffle_epi32(r.r[1], 0x22);
+  regs[7] = simde_mm_shuffle_epi32(r.r[3], 0xFF);
+  regs[8] = simde_mm_shuffle_epi32(r.r[3], 0x55);
+  regs[9] = simde_mm_shuffle_epi32(r.r[3], 0xAA);
+  regs[10] = simde_mm_shuffle_epi32(r.r[3], 0x77);
+  regs[11] = simde_mm_shuffle_epi32(r.r[3], 0x1B);
+  regs[12] = simde_mm_shuffle_epi32(r.r[2], 0x1B);
+  regs[13] = simde_mm_shuffle_epi32(r.r[1], 0x1B);
   for (int k = 0; k < 14; ++k)
     if (kV >> k & 1) katamari::Pin(regs[k]);
   n_82277E70::PinM(r);
-  ::banjo::hot::Card(base, m, 64);
-  n_82277E70::StoreM(base, m, r);
+  ::banjo::hot::CardPage(base, m >> 12);
+  katamari::RowToWords(pm, r.r[0]), katamari::RowToWords(pm + 16, r.r[1]), katamari::RowToWords(pm + 32, r.r[2]), katamari::RowToWords(pm + 48, r.r[3]);
   ctx.f13.f64 = katamari::WidenF(one);
   ctx.r8.s64 = 64;
   ctx.r9.s64 = 16;
@@ -2949,8 +3388,7 @@ template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   if (!katamari::KOn(kBoxTest)) [[unlikely]] return false;
   const uint32_t r1 = ctx.r1.u32;
-  if (r1 & 0xFu) [[unlikely]] return false;
-  if (!detail::Straight(r1 - 16, 16 + 152)) [[unlikely]] return false;
+  if (bool(r1 & 0xFu) | bool(!detail::Straight(r1 - 16, 16 + 152))) [[unlikely]] return false;  // (idea 2902: one branch)
   const uint32_t corners = katamari::LoadW(::banjo::hot::Raw(base, r1 + 148));
   if (!detail::Straight(corners & ~0xFu, 8 * 16)) [[unlikely]] return false;
   // What the walk over the objects reads next: the game's rule at this load (tools/prefetch_ahead.py; the census charges the
@@ -3025,7 +3463,7 @@ template <class S>
   ctx.fpscr.enableFlushMode();
   katamari::Fence();
 #if !defined(RENUT_HAND_MATRIX_DOTS)
-  katamari::Pin(v9), katamari::Pin(v10), katamari::Pin(v11);
+  katamari::Pin(v9);
 #else
   katamari::Pin(v0), katamari::Pin(v9), katamari::Pin(v10), katamari::Pin(v11), katamari::Pin(v12);
 #endif
@@ -3037,7 +3475,7 @@ template <class S>
   const V b1 = LdV(base, r1 + 96);
   V m0 = katamari::MatRow(v9, a0, a1, a2, a3), m1 = katamari::MatRow(b1, a0, a1, a2, a3);
   V m2 = katamari::MatRow(LdV(base, r1 + 112), a0, a1, a2, a3), m3 = katamari::MatRow(LdV(base, r1 + 128), a0, a1, a2, a3);
-  const V v1 = Dp(b1, v10), v2 = Dp(v9, v11);
+  const V v1 = simde_mm_shuffle_epi32(m1, 0x00), v2 = simde_mm_shuffle_epi32(m0, 0x55);  // idea 3834
   const V v3 = simde_mm_setzero_si128();  // REX_RO_V128(0x82012ED0, 0, 0): the constant all zero
   const V sign = simde_mm_set1_epi32(int(0x80000000)), bit30 = simde_mm_set1_epi32(int(0x40000000));
   const uint8_t* pc = ::banjo::hot::Raw(base, corners & ~0xFu);
@@ -3047,6 +3485,7 @@ template <class S>
   V one = simde_mm_set1_epi32(0x3F800000);
   katamari::Pin(one);
   const simde__m128 w3 = simde_mm_mul_ps(simde_mm_castsi128_ps(one), simde_mm_castsi128_ps(m3));
+  v13 = simde_mm_and_si128(v13, simde_mm_or_si128(sign, bit30));
   for (;;) {
     corner = REX_BSWAP128(simde_mm_load_si128(reinterpret_cast<const V*>(pc)));
     pc += 16;
@@ -3057,10 +3496,13 @@ template <class S>
     const simde__m128 out = simde_mm_add_ps(lo, hi);
     t = simde_mm_castps_si128(out);  // what this iteration leaves at r1 - 16
     const simde__m128 w = ::rex::ppc::VecSplatLane<0>(out);
-    const V above = simde_mm_and_si128(simde_mm_castps_si128(simde_mm_cmpgt_ps(out, w)), sign);
-    const V below = simde_mm_and_si128(
-        simde_mm_castps_si128(simde_mm_cmplt_ps(out, simde_mm_xor_ps(w, simde_mm_castsi128_ps(sign)))), bit30);
-    v13 = simde_mm_and_si128(v13, simde_mm_or_si128(above, below));
+    const V above = simde_mm_castps_si128(simde_mm_cmpgt_ps(out, w));
+    const V below = simde_mm_castps_si128(simde_mm_cmplt_ps(out, simde_mm_xor_ps(w, simde_mm_castsi128_ps(sign))));
+#if defined(__aarch64__)  // port 1291, idea 2909: one select in place of two masks and their sum (sign and bit30 share no bit)
+    v13 = simde_mm_and_si128(v13, simde__m128i_from_neon_u32(vbslq_u32(simde__m128i_to_neon_u32(sign), simde__m128i_to_neon_u32(above), simde__m128i_to_neon_u32(below))));
+#else
+    v13 = simde_mm_and_si128(v13, simde_mm_or_si128(simde_mm_and_si128(above, sign), simde_mm_and_si128(below, bit30)));
+#endif
     if (!katamari::AnyLane(v13)) {
       r10 = 0x80u;
       r3 = 0;
@@ -3075,6 +3517,9 @@ template <class S>
   v5 = Dp(corner, c4);
   v10 = Dp(corner, c5);
   v11 = katamari::DpPair(corner, c4, c5);
+#if defined(__aarch64__)  // batch 9 idea 2916
+  __asm__("" : "+w"(t));
+#endif
   v12 = simde_mm_shuffle_epi32(t, 0x0);
   v6 = m3, v7 = m2, v8 = m1, v9 = m0;
 #else

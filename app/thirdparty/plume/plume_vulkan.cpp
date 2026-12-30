@@ -676,6 +676,10 @@ namespace plume {
             return VK_BLEND_FACTOR_SRC1_ALPHA;
         case RenderBlend::INV_SRC1_ALPHA:
             return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        case RenderBlend::CONSTANT_ALPHA:  // port 1104
+            return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case RenderBlend::INV_CONSTANT_ALPHA:
+            return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
         default:
             assert(false && "Unknown blend factor.");
             return VK_BLEND_FACTOR_MAX_ENUM;

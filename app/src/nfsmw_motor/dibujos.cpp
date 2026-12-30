@@ -38,6 +38,7 @@
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/d3d/d3d.h"
+#include "bordes_menu.h"
 #include "nfsmw_d3d.h"
 #include "seleccion.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
@@ -50,8 +51,27 @@ REXCVAR_DEFINE_BOOL(nfsmw_diag_saltos, false, "NFSMW",
                     "otro mucho mas de lo normal (el salto de luz de Heritage Heights)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(nfsmw_bordes_fondos, true, "NFSMW",
+                    "The front end's full-screen backgrounds reach the screen's edges (statistics, a rival's bio, the results photo, "
+                    "the car viewer, the fades). The Xbox 360 leaves a border with the garage or the race showing round them")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REX_IMPORT(__imp__sub_825A2D80, JuegoStreams, void(u32));   // streams: the vertices' fetches in the mirror
 REX_IMPORT(__imp__sub_825A3AF0, JuegoShaders, void(u32));   // shader load (IM_LOAD to the scratch ring)
+
+namespace renut::gpu {
+// A draw that does not take the queue's short way (backend/queued.cpp, QueuePlainDraw): the base looks here whether it is being
+// recorded into a command buffer or the game brings a declaration of its own, two things NFSMW does not do.
+void DrawPlainOther(u32 device_va, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  DrawCall call;
+  call.primitive = primitive;
+  call.indexed = indexed;
+  (indexed ? call.start_index : call.start_vertex) = start;
+  call.count = count;
+  call.base_vertex = i32(base_vertex);
+  QueueDraw(device_va, call, 0, 0);
+}
+}  // namespace renut::gpu
 
 namespace deko3d_nfsmw {
 
@@ -125,10 +145,14 @@ void FlushStateSinPaquetes(u32 dev, bool dibujo_inmediato) {
   // (8259B090 / 8259B1C8, below), every group from then on.
   if (g_escritura_sin_mascara.load(std::memory_order_relaxed)) [[unlikely]]
     vs_entrada = ps_entrada = ~u64(0);
-  NoteFlushedConstantGroups(vs_entrada | d.Q(0x10), ps_entrada | d.Q(0x18));
-  // The state masks this FlushState cleans say which chunks of the device may have changed (the marked deltas of
-  // backend/queued.cpp, NfsmwTagChunks). +0x30 whole even if it is not cleaned: it only adds chunks.
-  NoteFlushedTags(d.Q(0x20), d.Q(0x28), d.Q(0x30) | m30);
+  // And the state masks it cleans, which say what chunks may have changed (d3d_native.h, TagChunks). +0x30 whole even if it is
+  // not cleaned: it only adds chunks. (All five are in d3d_nfsmw.h, where the engine adds them to the device's.)
+  d3d::NoteFlushedMask(0, vs_entrada | d.Q(0x10));
+  d3d::NoteFlushedMask(1, ps_entrada | d.Q(0x18));
+  d3d::NoteFlushedMask(2, d.Q(0x20));
+  d3d::NoteFlushedMask(3, d.Q(0x28));
+  d3d::NoteFlushedMask(4, d.Q(0x30) | m30);
+  d3d::MirrorVertexShader(d.bytes);
   // LimpiarComoFlushState: +0x30 only if it was not zero on entry; the dumped booleans leave their mask in +0x2CB0.
   const bool booleanos = (u32(d.Q(0x20)) & 0x80000000u) != 0;
   if (m30)
@@ -435,7 +459,6 @@ void DrawVertices(u32 dev, u32 primitiva, u32 inicio, u32 cuenta) {
   Dispositivo d = DispositivoEn(dev);
   if (!d)
     return;
-  PrefetchAlwaysChunks(dev);  // cache hints for the marked delta (backend/queued.cpp)
   IndiceBase(d, inicio);
   FlushStateSinPaquetes(dev, true);
   if (!Listo() || !cuenta)
@@ -444,11 +467,98 @@ void DrawVertices(u32 dev, u32 primitiva, u32 inicio, u32 cuenta) {
   if (diag_saltos) [[unlikely]]
     DiagnosticarSaltos(d, cuenta);
   NotarDibujoConsulta(nullptr, 0, cuenta);  // nfsmw_diag_sol (diagnostics only)
-  DrawCall call;
-  call.primitive = primitiva & 0x3F;
-  call.start_vertex = inicio;
-  call.count = cuenta;
-  QueueDraw(dev, call, 0, 0);
+  QueuePlainDraw(dev, primitiva & 0x3F, inicio, cuenta, 0, false);  // the base's short entry (port 1419)
+}
+
+// The menu's backgrounds that stop short of the screen's edges (bordes_menu.h). A lone quad of 32-byte vertices (the game's
+// ePoly: x, y, z, colour, ...) with the menu's matrix in c0..c7. Called with the device already flushed (the vertices'
+// address up to date). It moves its corners in the game's memory, which the game writes every frame, or leaves in 'foto'
+// the box of the photo whose bands go black after it is drawn.
+bordes::Fondo FondoDelMenu(Dispositivo d, u32 inicio, bordes::Caja &foto) {
+  using bordes::Fondo;
+  const auto *dev = reinterpret_cast<const d3d::Device *>(d.bytes);
+  if (d.B(d3d::kDeviceOffsetStreamStrides) != 32 / 4)
+    return Fondo::Ninguno;
+  const u32 mezcla = u32(dev->m_ControlPacket.BlendControl0) & 0x1FFF1FFF;
+  if ((mezcla != 0x07060706u && mezcla != 0x00010001u) || (u32(dev->m_ControlPacket.VteControl) & 0xF) != 0xF)
+    return Fondo::Ninguno;
+  constexpr u32 kFetch = 0x480, kConstantesVs = 0x780;
+  float c[8];
+  for (u32 i = 0; i < 8; ++i)
+    c[i] = d.F(kConstantesVs + i * 4);
+  if (c[1] != 0.0f || c[3] != 0.0f || c[4] != 0.0f || c[6] != 0.0f || c[7] != 0.0f || c[2] != 0.0f || c[0] == 0.0f || c[5] == 0.0f)
+    return Fondo::Ninguno;
+  const u32 v0 = d.W(kFetch + 95 * 8), v1 = d.W(kFetch + 95 * 8 + 4);
+  const u32 palabras = (v1 >> 2) & 0xFFFFFF;
+  if ((v1 & 3) != 2 || (u64(inicio) + 4) * 8 > palabras)  // 2: each word big-endian
+    return Fondo::Ninguno;
+  const u32 fisica = (v0 & 0x1FFFFFFC) + inicio * 32;
+  be_u32 *vertices = GuestPhysicalPtr<be_u32>(fisica);
+  bordes::Vertice v[4];
+  for (u32 k = 0; k < 4; ++k)
+    v[k] = {std::bit_cast<float>(u32(vertices[k * 8])) * c[0], std::bit_cast<float>(u32(vertices[k * 8 + 1])) * c[5],
+            u32(vertices[k * 8 + 3])};
+  const u32 t0 = d.W(kFetch), t1 = d.W(kFetch + 4), t2 = d.W(kFetch + 8);
+  const u32 ancho = (t2 & 0x1FFF) + 1, alto = ((t2 >> 13) & 0x1FFF) + 1;
+  bordes::Caja caja;
+  const Fondo fondo = bordes::Clasificar(v, ancho, alto, mezcla == 0x07060706u, caja);
+  if (fondo == Fondo::Ninguno) [[likely]]
+    return fondo;
+  if (fondo == Fondo::Vineta) {  // its texture's centre is transparent: otherwise it is a picture and stays as it is
+    const u32 paso = ((t0 >> 22) & 0x1FF) << 5;
+    if ((t1 & 0x3F) != 6 || paso < ancho)
+      return Fondo::Ninguno;
+    for (u32 i = 0; i < bordes::kMuestras; ++i) {
+      u32 x, y;
+      bordes::MuestraCentro(i, ancho, alto, x, y);
+      if (*GuestPhysicalPtr<const u32>((t1 & 0x1FFFF000) + bordes::Texel32(x, y, paso, (t0 >> 31) != 0)) != 0)
+        return Fondo::Ninguno;
+    }
+  }
+  static u32 avisados = 0;  // the game's thread
+  if (!(avisados & (1u << u32(fondo)))) {
+    avisados |= 1u << u32(fondo);
+    static constexpr const char *kNombres[] = {"", "black", "photo", "vignette", "layer"};
+    REXLOG_INFO("[bordes] {}: x {:.3f}..{:.3f}, y {:.3f}..{:.3f}, colour {:08X}, texture {}x{}", kNombres[u32(fondo)], caja.x0,
+                caja.x1, caja.y0, caja.y1, v[0].argb, ancho, alto);
+  }
+  if (fondo == Fondo::Foto) {
+    foto = caja;
+    return fondo;
+  }
+  for (u32 k = 0; k < 4; ++k) {
+    vertices[k * 8] = std::bit_cast<u32>(bordes::Estirado(v[k].x, caja.x0, caja.x1) / c[0]);
+    vertices[k * 8 + 1] = std::bit_cast<u32>(bordes::Estirado(v[k].y, caja.y0, caja.y1) / c[5]);
+  }
+  RexStoreCardsMarkPhysical(fisica, 4 * 32);
+  return fondo;
+}
+
+void DrawVerticesConBordes(u32 dev, u32 primitiva, u32 inicio, u32 cuenta) {
+  static const bool activo = REXCVAR_GET(nfsmw_bordes_fondos);
+  Dispositivo d;
+  if (cuenta != 4 || (primitiva & 0x3F) != 13 || !activo || !Listo() || !(d = DispositivoEn(dev))) {
+    DrawVertices(dev, primitiva, inicio, cuenta);
+    return;
+  }
+  IndiceBase(d, inicio);
+  FlushStateSinPaquetes(dev, true);  // DrawVertices's own finds nothing left to flush
+  bordes::Caja foto;
+  const bordes::Fondo fondo = FondoDelMenu(d, inicio, foto);
+  DrawVertices(dev, primitiva, inicio, cuenta);
+  if (fondo != bordes::Fondo::Foto) [[likely]]
+    return;
+  const u32 x = d.W(d3d::kDeviceOffsetViewport), y = d.W(d3d::kDeviceOffsetViewport + 4);
+  const u32 ancho = d.W(d3d::kDeviceOffsetViewport + 8), alto = d.W(d3d::kDeviceOffsetViewport + 12);
+  if (x != 0 || y != 0 || ancho < 640 || alto < 480 || ancho > 4096 || alto > 4096)
+    return;
+  i32 arriba, abajo;
+  bordes::FilasFuera(foto, alto, arriba, abajo);
+  const float negro[4] = {0, 0, 0, 1};
+  const ClearRect franjas[2] = {{0, 0, i32(ancho), arriba}, {0, abajo, i32(ancho), i32(alto)}};
+  for (const ClearRect &r : franjas)
+    if (r.y2 > r.y1)
+      QueueClear(dev, 0x1, &r, negro, 1.0f, 0);
 }
 
 // void DrawIndexedVertices(D3DDevice*, -, -, UINT StartIndex, UINT IndexCount) [82593C50]
@@ -456,7 +566,6 @@ void DrawIndexedVertices(u32 dev, u32 /*r4*/, u32 /*r5*/, u32 inicio, u32 cuenta
   Dispositivo d = DispositivoEn(dev);
   if (!d)
     return;
-  PrefetchAlwaysChunks(dev);  // cache hints for the marked delta (backend/queued.cpp)
   IndiceBase(d, 0);
   FlushStateSinPaquetes(dev, true);
   if (!Listo() || !cuenta || !d.W(d3d::kDeviceOffsetIndexBuffer))
@@ -465,13 +574,7 @@ void DrawIndexedVertices(u32 dev, u32 /*r4*/, u32 /*r5*/, u32 inicio, u32 cuenta
   if (diag_saltos) [[unlikely]]
     DiagnosticarSaltos(d, cuenta);
   NotarDibujoConsulta(nullptr, 0, cuenta);  // nfsmw_diag_sol (diagnostics only)
-  DrawCall call;
-  call.primitive = kPrimitivaListaTriangulos;
-  call.indexed = true;
-  call.base_vertex = 0;
-  call.start_index = inicio;
-  call.count = cuenta;
-  QueueDraw(dev, call, 0, 0);
+  QueuePlainDraw(dev, kPrimitivaListaTriangulos, inicio, cuenta, 0, true);
 }
 
 // void FlushState(D3DDevice*) [825A40C0]: Clear/Resolve (through their partial dump 825A42E0, which is not this one)
@@ -483,7 +586,7 @@ void FlushState(u32 dev) {
 }  // namespace
 }  // namespace deko3d_nfsmw
 
-DK_NFSMW_GANCHO(sub_82593A10, deko3d_nfsmw::DrawVertices);
+DK_NFSMW_GANCHO(sub_82593A10, deko3d_nfsmw::DrawVerticesConBordes);
 DK_NFSMW_GANCHO(sub_82593C50, deko3d_nfsmw::DrawIndexedVertices);
 DK_NFSMW_GANCHO(sub_825A40C0, deko3d_nfsmw::FlushState);
 

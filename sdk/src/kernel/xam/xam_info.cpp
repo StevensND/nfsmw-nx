@@ -10,6 +10,7 @@
  */
 
 #include <cctype>
+#include <vector>
 #include <rex/cvar.h>
 #include <rex/system/xcontent.h>  // port 735: XLanguage
 #include <rex/filesystem.h>  // pgr3-nx: GetExecutableFolder (xam_relaunch_titles)
@@ -32,7 +33,9 @@
 #endif
 
 #include <fmt/format.h>
+#if REX_PLATFORM_WIN32
 #include <fmt/xchar.h>
+#endif
 
 #if defined(__SWITCH__)
 #include <pthread.h>
@@ -47,6 +50,14 @@ extern "C" unsigned int envSetNextLoad(const char* path, const char* argv);
 extern "C" unsigned int RexCodeBlocksRestore(void);
 extern "C" unsigned int RexSwitchPauseOtherThreads(void);
 extern "C" char** __system_argv;
+// Port 1018 (sims3-nx): a relaunch, or an end, through the system (switch_restart.cpp).
+extern "C" int RexSwitchCanAskSystem(void);
+extern "C" unsigned long long RexSwitchRememberForwarder(const char* nro);
+extern "C" unsigned long long RexSwitchRestartTarget(const char* nro, int* own);
+extern "C" unsigned int RexSwitchLeaveThroughSystem(unsigned long long target);
+extern "C" unsigned int RexSwitchCallAfter(int seconds, void (*call)());
+// Port 1275 (MPayne3-nx): the way back to the homebrew loader with nothing left that a paused thread could hold up (switch_restart.cpp).
+extern "C" [[noreturn]] void RexSwitchLeaveToLoader(const unsigned int* guest, unsigned int count, int pause_host, int swap_back);
 #endif
 
 // renut-ultimate (2026-11-20, port 205): sims3-nx (github.com/Zumoly/sims3-nx, GPL-3.0, v0.1.1). A title that relaunches itself (XamLoaderLaunchTitle of its own
@@ -67,6 +78,26 @@ REXCVAR_DEFINE_BOOL(xam_relaunch_pause_host_threads, true, "Kernel",
 REXCVAR_DEFINE_BOOL(xam_relaunch_restore_code_blocks, true, "Kernel",
                     "Switch: a title relaunch undoes the code blocks' swap (banjo_code_blocks) before the homebrew loader "
                     "takes the NRO back, which it unmaps from its own copy. false: not, as before");
+
+// Port 1275 (MPayne3-nx, maafeu, 2026-12-26; its restart with port 935's two steps ended in "The software was closed because an error
+// occurred", cause not found): what the code does show is an exit that needs locks after the threads are paused.
+REXCVAR_DEFINE_BOOL(xam_relaunch_ordered_exit, true, "Kernel",
+                    "Switch: a title relaunch (xam_relaunch_self) logs first, takes the allocator's and the address space's locks, "
+                    "unmounts the card and only then pauses the other threads, so no lock a paused one holds can stop the exit; "
+                    "the code blocks' swap is undone whole or not at all. false: the threads paused first, as before");
+
+// Port 1018 (sims3-nx, Zumoly, 2026-12-26): the relaunch asks the system for the program again instead of the homebrew
+// loader (why: switch_restart.cpp), and XamLoaderLaunchTitle without a name (out to the dashboard) ends the program, where
+// TerminateTitle leaves its window and host threads behind. Off: neither the peer nor this base has seen it on a console.
+REXCVAR_DEFINE_BOOL(xam_relaunch_by_system, false, "Kernel",
+                    "Switch: a title relaunch (xam_relaunch_self) ends the process and has the system start the program "
+                    "again (its forwarder, or the launcher), for forwarders whose loader cannot take the NRO back (0xD401); "
+                    "an exit to the dashboard ends the program. With nobody to ask for, or a refused start, the homebrew "
+                    "loader's way as before. Off: not yet confirmed on a console (try it with xam_relaunch_test)");
+REXCVAR_DEFINE_INT32(xam_relaunch_test, 0, "Kernel",
+                     "Test (Switch, with xam_relaunch_by_system): this many seconds after the title first asks for its "
+                     "launch data the program is started again through the system. 0: off")
+    .range(0, 3600);
 
 // pgr3-nx (2026-12-01): another executable on the title's own disc that this program carries (generated beside the
 // main one; Project Gotham Racing 3's arcade cabinet starts GAME:\gw.xex, Geometry Wars: Retro Evolved, which goes
@@ -97,6 +128,26 @@ std::string RelaunchFolder() {
 }
 std::string RelaunchFile() { return RelaunchFolder() + "relaunch.bin"; }
 std::string RelaunchTitleFile() { return RelaunchFolder() + "relaunch_title.txt"; }
+
+#if defined(__SWITCH__)
+const char* OwnNro() { return __system_argv && __system_argv[0] ? __system_argv[0] : ""; }  // empty without a loader
+
+// Port 1018: what the next start needs is on the card by now. Does not return when the system took the request; returns, with
+// nothing changed, when the key is off, in an applet, with nobody to ask for, or when the system refused.
+void RestartThroughSystem() {
+  if (!REXCVAR_GET(xam_relaunch_by_system) || !RexSwitchCanAskSystem()) return;
+  int own = 0;
+  const unsigned long long target = RexSwitchRestartTarget(OwnNro(), &own);
+  if (!target) {
+    REXKRNL_INFO("[loader] no program to ask the system for: the homebrew loader's way");
+    return;
+  }
+  REXKRNL_INFO("[loader] asking the system for {} {:016X}", own ? "this program again," : "the forwarder", target);
+  rex::FlushLogging();
+  const unsigned int rc = RexSwitchLeaveThroughSystem(target);
+  REXKRNL_WARN("[loader] the system refused to start {:016X} (0x{:X}): the homebrew loader's way", target, rc);
+}
+#endif
 
 // pgr3-nx: the launch path's file name (lower case) when it names an executable of xam_relaunch_titles, or the main
 // executable while another one runs; empty otherwise.
@@ -197,16 +248,39 @@ void XamFormatTimeString_entry(u32 unk, u64 filetime, mapped_void output_buffer,
 #endif
 }
 
+// Port 1477 (host code round, 2026-12-27): "file://media:/{container}.xzp#{resource}" (module 0) or "section://{module:X},{container}#
+// {resource}", put together here. They were the only UTF-16 texts the Switch build gave to fmt, which brought its whole formatter for
+// char16_t with them (80 KB: every type, floating point too).
+[[gnu::noinline]] static constexpr void Add(std::u16string& to, std::u16string_view text) { to.append(text); }
+static constexpr std::u16string ResourceLocator(uint64_t module, std::u16string_view container, std::u16string_view resource) {
+  std::u16string path;
+  if (!module) {
+    for (std::u16string_view part : {std::u16string_view(u"file://media:/"), container, std::u16string_view(u".xzp#")}) Add(path, part);
+  } else {
+    Add(path, u"section://");
+    const uint32_t handle = uint32_t(module);
+    int shift = 28;
+    while (shift > 0 && (handle >> shift) == 0) shift -= 4;
+    char16_t digits[8] = {};
+    size_t count = 0;
+    for (; shift >= 0; shift -= 4) digits[count++] = u"0123456789ABCDEF"[(handle >> shift) & 15];
+    Add(path, {digits, count});
+    for (std::u16string_view part : {std::u16string_view(u","), container, std::u16string_view(u"#")}) Add(path, part);
+  }
+  Add(path, resource);
+  return path;
+}
+static_assert(ResourceLocator(0, u"xam", u"a.xur") == u"file://media:/xam.xzp#a.xur" &&
+              ResourceLocator(0x820000F0u, u"c", u"r") == u"section://820000F0,c#r" &&
+              ResourceLocator(0x1A0u, u"", u"") == u"section://1A0,#" && ResourceLocator(1ull << 32, u"c", u"r") == u"section://0,c#r");
+
 u32 keXamBuildResourceLocator(uint64_t module, std::u16string_view container,
                               std::u16string_view resource, mapped_void buffer_ptr,
                               uint32_t buffer_count) {
-  std::u16string path;
+  const std::u16string path = ResourceLocator(module, container, resource);
   if (!module) {
-    path = fmt::format(u"file://media:/{}.xzp#{}", container, resource);
     REXKRNL_DEBUG("XamBuildResourceLocator({0}) returning locator to local file {0}.xzp",
                   rex::string::to_utf8(container));
-  } else {
-    path = fmt::format(u"section://{:X},{}#{}", (uint32_t)module, container, resource);
   }
   rex::string::copy_and_swap_truncating(buffer_ptr.as<char16_t*>(), path, buffer_count);
   return 0;
@@ -353,6 +427,21 @@ static void TakeRelaunchData(XamModule* xam) {
   static bool taken = false;
   if (taken) return;
   taken = true;
+#if defined(__SWITCH__)
+  if (REXCVAR_GET(xam_relaunch_by_system)) {  // port 1018
+    if (const unsigned long long id = RexSwitchRememberForwarder(OwnNro())) {
+      REXKRNL_INFO("[loader] started from its own forwarder, {:016X}", id);
+    }
+    if (const int32_t after = REXCVAR_GET(xam_relaunch_test); after > 0) {
+      const unsigned int rc = RexSwitchCallAfter(after, []() {
+        REXKRNL_INFO("[loader] xam_relaunch_test: starting again now");
+        RestartThroughSystem();
+        REXKRNL_WARN("[loader] xam_relaunch_test: not started again");
+      });
+      REXKRNL_INFO("[loader] xam_relaunch_test: a new start in {} s (0x{:X})", after, rc);
+    }
+  }
+#endif
   const std::string file = RelaunchFile();
   FILE* f = std::fopen(file.c_str(), "rb");
   if (!f) return;
@@ -477,9 +566,23 @@ void XamLoaderLaunchTitle_entry(mapped_string raw_name_ptr, u32 flags) {
       }
       std::fclose(f);
     }
+    RestartThroughSystem();  // port 1018: returns when it is off or cannot be done
     envSetNextLoad(__system_argv[0], __system_argv[0]);
     const RexSwitchHandle self = RexSwitchHandleFor(pthread_self());
     auto threads = REX_KERNEL_OBJECTS()->GetObjectsByType<rex::system::XThread>();
+    if (REXCVAR_GET(xam_relaunch_ordered_exit)) {  // port 1275
+      std::vector<unsigned int> guest;
+      for (auto& thread : threads) {
+        if (!thread->thread()) continue;
+        const RexSwitchHandle handle =
+            RexSwitchHandleFor(reinterpret_cast<pthread_t>(thread->thread()->native_handle()));
+        if (handle != REX_SWITCH_INVALID_HANDLE && handle != self) guest.push_back(handle);
+      }
+      REXKRNL_INFO("[loader] pausing {} threads of the game, loading the NRO again", guest.size());
+      rex::FlushLogging();
+      RexSwitchLeaveToLoader(guest.data(), unsigned(guest.size()), REXCVAR_GET(xam_relaunch_pause_host_threads),
+                             REXCVAR_GET(xam_relaunch_restore_code_blocks));
+    }
     uint32_t paused = 0;
     for (auto& thread : threads) {
       if (!thread->thread()) continue;
@@ -495,6 +598,11 @@ void XamLoaderLaunchTitle_entry(mapped_string raw_name_ptr, u32 flags) {
     if (REXCVAR_GET(xam_relaunch_pause_host_threads)) RexSwitchPauseOtherThreads();
     if (REXCVAR_GET(xam_relaunch_restore_code_blocks)) RexCodeBlocksRestore();
     _exit(0);
+  }
+  if (!raw_name_ptr && REXCVAR_GET(xam_relaunch_by_system) && RexSwitchCanAskSystem()) {  // port 1018
+    REXKRNL_INFO("[loader] out to the dashboard: ending the program");
+    rex::FlushLogging();
+    RexSwitchLeaveThroughSystem(0);
   }
 #endif
 

@@ -489,6 +489,7 @@ void PonerFilasStick(std::vector<Fila>& filas, int i) {
   Fila s;
   s.label = kStick[i];
   s.key = "#stick";
+  s.page = blur::kPageSticks;
   s.help = kAyudaStickAlta[i];
   s.choices = {{kOriginal[i], "", ""}, {kAlta[i], "", ""}, {kPersonal[i], "", ""}};
   s.choice_help = {kAyudaStickOriginal[i], kAyudaStickAlta[i], kAyudaStickPersonal[i]};
@@ -771,6 +772,12 @@ std::string FilasMusica(std::vector<Fila>& filas, int idioma) {
   return kMusica[i];
 }
 
+// What the base's menu puts after its help.
+std::string Resto(const std::string& ayuda, int id) {
+  const std::string suya = blur::GameMenuText(id);
+  return ayuda.starts_with(suya) ? ayuda.substr(suya.size()) : std::string();
+}
+
 void AjustarFilas(std::vector<Fila>& filas, int idioma, const std::string&) {
   const int i = idioma >= 0 && idioma < blur::kMenuLanguages ? idioma : 0;
   std::erase_if(filas, [](const Fila& f) { return f.key == "frame_cap"; });
@@ -782,20 +789,22 @@ void AjustarFilas(std::vector<Fila>& filas, int idioma, const std::string&) {
       tras_idioma = n + 1;
     } else if (f.key == "input_rumble") {
       f.key = "input_vibracion";
+      f.page = blur::kPageRumble;
       f.default_choice = 1;  // off, like its cvar
       f.always_in_file = true;
     } else if (f.key == "renut_lsfg_mode") {
       std::erase_if(f.choices, [](const blur::GameMenuDialog::Choice& c) { return c.raw == "2" || c.raw == "3"; });
       f.default_choice = int(f.choices.size()) - 1;  // Off
-      f.help = kAyudaLsfg[i];
+      f.help = kAyudaLsfg[i] + Resto(f.help, blur::H_LSFG);  // and what its menu says of "Dynamic"
     } else if (f.key.rfind("msaa_level", 0) == 0) {
-      f.help = kAyudaMsaa[i];
+      f.help = kAyudaMsaa[i] + Resto(f.help, blur::H_MSAA);  // and what it says of 8x
     }
   }
   if (rex::cvar::GetFlagInfo("nfsmw_limite_fps")) {
     Fila f;
     f.label = blur::GameMenuText(blur::T_FRAMERATE);
     f.key = "nfsmw_limite_fps";
+    f.page = blur::kPageResolution;
     f.help = kAyudaLimite[i];
     f.restart = true;
     f.choices = {{"30 fps", "30", "\"30\""}, {"60 fps", "60", "\"60\""}};

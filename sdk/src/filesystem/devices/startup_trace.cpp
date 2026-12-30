@@ -59,7 +59,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <map>
 #include <mutex>
 #include <new>
@@ -198,9 +197,8 @@ struct State {
   std::map<std::tuple<uint32_t, uint64_t, uint32_t>, uint32_t> range_index;
   std::vector<uint32_t> order;  // range indices in trace order (first occurrences only)
   std::vector<Step> plan;
-  // banjo-nx: deque, not vector: MSVC's std::deque move constructor is not noexcept, so a vector of them
-  // would copy (unique_ptr) when it grows. Same use otherwise.
-  std::deque<std::deque<std::unique_ptr<FileHandle>>> pool;  // per trace file, mutable under mu
+  // Per trace file, at most two (BuildPlan); mutable under mu. (Port 1479: vectors, whose move is noexcept everywhere; were deques.)
+  std::vector<std::vector<std::unique_ptr<FileHandle>>> pool;
   size_t pool_count = 0;
   uint64_t resident = 0;  // bytes in the store + reserved by the read in flight
   uint64_t peak = 0;
@@ -216,8 +214,8 @@ struct State {
   uint64_t sd_calls = 0, sd_bytes = 0, sd_errors = 0, dropped = 0, opens_pooled = 0, opens_taken = 0;
   double sd_seconds = 0;
 
+  // masseffect_io_trace_markers; one that was seen is taken out (port 1479: was a second list of flags)
   std::vector<std::string> markers;
-  std::vector<bool> marker_done;
 };
 
 // Never destroyed: the worker threads are detached and may outlive static destruction.
@@ -288,10 +286,15 @@ std::filesystem::path TracePath(const std::filesystem::path& host_root) {
 // Trace file I/O
 // ---------------------------------------------------------------------------------------------
 
+// Port 1479 (host code round, 2026-12-27): the one place that adds bytes to the trace (each Put and list had its own copy).
+[[gnu::noinline]] void Add(std::vector<uint8_t>& out, const void* bytes, size_t size) {
+  const size_t at = out.size();
+  out.resize(at + size);
+  if (size) std::memcpy(out.data() + at, bytes, size);
+}
 template <typename T>
 void Put(std::vector<uint8_t>& out, const T& v) {
-  const auto* p = reinterpret_cast<const uint8_t*>(&v);
-  out.insert(out.end(), p, p + sizeof(T));
+  Add(out, &v, sizeof(T));
 }
 
 struct Reader {
@@ -395,7 +398,7 @@ bool WriteTrace(State& g, const std::vector<Event>& events,
   // Stat every file once so the stored size and write time are the real ones.
   std::vector<uint8_t> out;
   out.reserve(64 + events.size() * sizeof(Event) + paths.size() * 96);
-  out.insert(out.end(), kMagic, kMagic + 8);
+  Add(out, kMagic, 8);
   Put<uint32_t>(out, kVersion);
   Put<uint32_t>(out, uint32_t(paths.size()));
   Put<uint32_t>(out, uint32_t(events.size()));
@@ -408,12 +411,11 @@ bool WriteTrace(State& g, const std::vector<Event>& events,
       mtime = info.write_timestamp;
     }
     Put<uint16_t>(out, uint16_t(p.size()));
-    out.insert(out.end(), p.begin(), p.end());
+    Add(out, p.data(), p.size());
     Put<uint64_t>(out, size);
     Put<uint64_t>(out, mtime);
   }
-  const auto* ep = reinterpret_cast<const uint8_t*>(events.data());
-  out.insert(out.end(), ep, ep + events.size() * sizeof(Event));
+  Add(out, events.data(), events.size() * sizeof(Event));
   Put<uint64_t>(out, Fnv1a(out.data(), out.size()));
 
   std::error_code ec;
@@ -629,21 +631,17 @@ void DropBehindLocked(State& g) {
   }
 }
 
-struct Handles {
-  std::unordered_map<uint32_t, std::unique_ptr<FileHandle>> open;
-  std::deque<uint32_t> lru;
+struct Handles {  // the last eight files opened, in that order (port 1479: a list of eight, not a hash table and a deque)
+  std::vector<std::pair<uint32_t, std::unique_ptr<FileHandle>>> open;
   FileHandle* Get(State& g, uint32_t file) {
-    auto it = open.find(file);
-    if (it != open.end()) return it->second.get();
+    for (const auto& [id, handle] : open) {
+      if (id == file) return handle.get();
+    }
     auto h = FileHandle::OpenExisting(HostFile(g.root, g.trace_files[file].path),
                                       FileAccess::kGenericRead, false);
     if (!h) return nullptr;
-    if (open.size() >= 8) {
-      open.erase(lru.front());
-      lru.pop_front();
-    }
-    lru.push_back(file);
-    return (open[file] = std::move(h)).get();
+    if (open.size() >= 8) open.erase(open.begin());
+    return open.emplace_back(file, std::move(h)).second.get();
   }
 };
 
@@ -719,7 +717,7 @@ bool ReadRun(State& g, Handles& handles, const std::vector<uint32_t>& run) {
         slices[i] = std::make_shared<std::vector<uint8_t>>(buf.begin() + rel, buf.begin() + rel + n);
       }
     } catch (const std::bad_alloc&) {
-      slices.assign(run.size(), nullptr);
+      slices.clear();  // (none is looked at below: !ok)
       ok = false;
     }
   }
@@ -892,7 +890,6 @@ void OnMount(HostPathDevice* device) {
       if (!m.empty()) g.markers.push_back(std::move(m));
       at = comma + 1;
     }
-    g.marker_done.assign(g.markers.size(), false);
   }
 
   if (want_record) {
@@ -980,14 +977,14 @@ bool OnRead(uint32_t tag, uint64_t offset, std::span<uint8_t> buffer, size_t* ou
       fs.first_read_logged = true;
       const std::string lower = Lower(fs.path);
       for (size_t i = 0; i < g.markers.size(); ++i) {
-        if (!g.marker_done[i] && lower.find(g.markers[i]) != std::string::npos) {
-          g.marker_done[i] = true;
+        if (lower.find(g.markers[i]) != std::string::npos) {
           REXFS_INFO("[io] timeline: {:.2f} s after the VFS mount, guest first reads '{}' "
                      "(marker '{}'; {} reads, {:.1f} MB read so far; preload {})",
                      SecondsSinceMount(), fs.path, g.markers[i], g.guest_reads,
                      double(g.guest_bytes) / 1048576.0,
                      g.preloading ? (g.preload_done.load() ? "finished" : "running")
                                   : (g.recording ? "off (recording)" : "off"));
+          g.markers.erase(g.markers.begin() + ptrdiff_t(i));
           break;
         }
       }
@@ -1080,8 +1077,9 @@ std::unique_ptr<FileHandle> TakePreopened(HostPathDevice* device, const std::str
   if (ti == g.trace_index.end() || ti->second >= g.pool.size() || g.pool[ti->second].empty()) {
     return nullptr;
   }
-  auto h = std::move(g.pool[ti->second].front());
-  g.pool[ti->second].pop_front();
+  auto& handles = g.pool[ti->second];
+  auto h = std::move(handles.front());
+  handles.erase(handles.begin());
   --g.pool_count;
   ++g.opens_taken;
   return h;

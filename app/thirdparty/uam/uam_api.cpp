@@ -4,6 +4,8 @@
 #include "compiler_iface.h"
 #include "uam_log.h"
 
+namespace nv50_ir { void poolTrim() noexcept; }  // port 1186 (mf2_nx, MasaGratoR): nv50_ir_pool.h
+
 namespace uam {
 namespace {
 
@@ -60,6 +62,7 @@ Result compile(Stage stage, const char* glsl) {
         r.ok = c != nullptr;
         if (r.ok) c->WriteDksh(r.dksh);
     }
+    nv50_ir::poolTrim();  // port 1186: the compile's small blocks back
     uam_set_log_callback(nullptr, nullptr);
     return r;
 }

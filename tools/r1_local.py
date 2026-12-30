@@ -152,7 +152,7 @@ def main():
     ap.add_argument('--proof-assumed')
     ap.add_argument('--restore', action='store_true')
     ap.add_argument('--only', help='comma-separated function names')
-    ap.add_argument('--only-file', help='JSON list of function names (the per-function choice, tools/choice.py)')
+    ap.add_argument('--only-file', help='JSON list of function names (the per-function choice, tools/choice.py); empty: every function')
     a = ap.parse_args()
     files = sorted(f for f in os.listdir(a.gen) if re.match(r'\w+_recomp\.\d+\.cpp$', f))
     pch = [f for f in os.listdir(a.gen) if f.endswith('_pch.h')][0]

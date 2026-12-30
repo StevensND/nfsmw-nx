@@ -3,6 +3,9 @@
 #if defined(__SWITCH__)
 
 #include "guest_memory_switch.h"
+#include "lazy_ranges.h"  // port 993
+#include "page_runs.h"    // port 1488
+#include "window_tls_rule.h"  // port 1300
 
 #include <malloc.h>
 #include <stdio.h>
@@ -11,8 +14,6 @@
 
 #include <algorithm>
 #include <memory>  // ssasr-nx (2026-11-27): the TLB test's heap line
-#include <map>
-#include <set>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -29,8 +30,53 @@ constexpr size_t kBlockSize = 0x200000;
 /* kameo-nx (2026-11-05): banjo_window_blocks, see RexGmInit. */
 bool g_window_blocks = true;
 
+/*
+ * Port 1300 (PES18-NX, JohnJames29, 2026-12-27): the window is kept out of the region the kernel puts the threads' local pages
+ * in (window_tls_rule.h). libnx's search looks at what is mapped at that moment, and its reservations bind libnx alone; the
+ * window is empty then and its chunks come in lazily, so a later thread's page could land inside it. The guest then read and
+ * wrote that thread's local storage and IPC buffer at one of its addresses without a fault, and the chunk's map there failed
+ * with 0xD401 (PES18-NX: a frozen console, once in some starts). With this key off: anywhere, as before.
+ */
+bool g_avoid_tls = true;
+rex::gm::TlsSpan g_tls_span;
+uint64_t g_tls_at = 0;
+int g_tls_state = 0;  /* 0 not tried, 1 outside the span, 2 no room outside it */
+
 /* port 56 (mk9-nx 1.0.5): waits of 100 ms for the kernel's memory blocks (RexGmCommit), for RexGmFallbacks. */
 std::atomic<uint64_t> g_block_retries{0};
+
+/*
+ * Port 990 (Enslaved-NX, BlackDes1, and clos2-nx, jetstrike94; 2026-12-26): a page that a view lacks, counted as mapped.
+ *
+ * Port 56's page-by-page fallback took every page whose map failed for "already mapped" and noted the chunk as in the
+ * view. When the kernel had refused the page for another reason (0xCE01: out of its memory blocks; 0xD401 also means that
+ * the page behind it is in use, by an IPC call or a device map), it was missing and stayed missing: RexGmFaultIn answered
+ * "already there", the SDK's handler "accessible, make the access again", and the access faulted for ever without a sleep.
+ * On a sound thread above the system's own that froze the whole console (Enslaved-NX: once in 11 starts); on the main
+ * thread it was a black start with 148,000 faults a second that took the console down (clos2-nx).
+ *
+ * The rule now: only the kernel says that a page is there (KernelHasPage). A chunk noted as in a view may have holes;
+ * the first access to a hole maps that one page (HealHole). Out of kernel blocks: waited for as RexGmCommit does, but
+ * outside the lock. Refused for another reason: the exception handler makes the access through the shadow, which is
+ * always there, so the game goes on, exactly (exception_handler_switch.cpp, ServeRefusedFault). A page that is there and
+ * faults again and again all the same is served the same way. What neither can serve ends with a report after 5 s, never
+ * in an endless loop. A normal run takes none of this: one more kernel call only where a map had failed.
+ *
+ * false (switch_gm_heal_holes): as before the port.
+ */
+bool g_heal_holes = true;
+/* switch_gm_test_holes, a test: every Nth chunk brought into a view loses every 16th page again. 0: off. */
+uint32_t g_test_holes = 0;
+
+/* Port 1488's key (switch_gm_protect_runs): a run of pages gets its new permission in one kernel call. false: a call a page. */
+bool g_protect_runs = true;
+constexpr Result kOutOfBlocks = REX_GM_ERR_OUT_OF_BLOCKS;
+constexpr int kBlockWaits = 50;                    /* of 100 ms, for one access or one RexGmProtect */
+constexpr uint32_t kStuckFaults = 64;              /* faults in a row on a page that is there */
+constexpr uint64_t kStuckGapNs = 2000000ull;       /* a longer pause between two of them starts the count again */
+constexpr uint64_t kRefusedLimitNs = 5000000000ull; /* RexGmRefusedWait */
+constexpr uint64_t kRefusedGapNs = 100000000ull;
+std::atomic<uint64_t> g_holes_healed{0}, g_holes_refused{0}, g_holes_left{0}, g_stuck_pages{0};
 
 constexpr size_t AlignDown(size_t v, size_t a) { return v & ~(a - 1); }
 constexpr size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
@@ -41,7 +87,16 @@ struct Chunk {
     size_t length;
     void*  backing;     /* from the heap. Inaccessible after mapping it as code */
     void*  shadow;      /* the codeAlias: always RW, a back door */
+    /*
+     * Port 1488: the views (a bit each) it is mapped into; a std::set of (view, chunk) pairs before. A chunk is not mapped
+     * into all five views when it is committed: it enters each view the first time it is accessed there. The real ceiling
+     * on Horizon is the process limit on mappable memory, and mapping too much exhausts it.
+     */
+    uint64_t in_views;
+
+    bool InView(size_t view_index) const { return in_views >> view_index & 1; }
 };
+constexpr size_t kMaxViews = 64;  /* bits of in_views; the guest's memory map has ten or so */
 
 /* A view: a span of the window that mirrors the mapping from `offset`. */
 struct View {
@@ -100,23 +155,24 @@ struct State {
     size_t   size = 0;
     VirtmemReservation* reservation = nullptr;
 
-    std::vector<View> views;
-    /* chunks sorted by offset: allows finding the one that covers an offset */
-    std::map<size_t, Chunk> chunks;
+    View   views[kMaxViews]{};
+    size_t view_count = 0;
+    /* sorted by offset: allows finding the one that covers an offset (port 1488: side by side, a std::map before) */
+    std::vector<Chunk> chunks;
     /*
      * Logical permissions per page of the window, keyed by offset from base.
      * Only pages that are not REX_GM_WRITE are stored; REX_GM_WRITE is the common
      * case, so the table stays small. A page with an entry here is unmapped from
      * the window, whether it is committed or not.
+     * Port 1488: runs of pages with one permission; a std::map with an entry a page before.
      */
-    std::map<size_t, RexGmAccess> protection;
+    rex::memory::PageRuns protection;
     /*
-     * Which (view index, chunk offset) pairs are mapped. A chunk is not mapped into
-     * all five views when it is committed: it enters each view the first time it is
-     * accessed there. The real ceiling on Horizon is the process limit on mappable
-     * memory, and mapping too much exhausts it.
+     * Port 993 (Transformers3DOTM-NX, mzy1996, 2026-12-26; switch_lazy_commit_min_mb, 0 = never): committed for the guest,
+     * backed at the first touch. That game commits 880 MB of its 64 KB heap in one call and uses part of it; backed whole,
+     * the process has no memory left and the game does not start. Whole kBlockSize granules, as the chunks are.
      */
-    std::set<std::pair<size_t, size_t>> view_mapped;
+    rex::memory::LazyRanges lazy;
 
     size_t   committed = 0;
     /* sasrt-nx (2026-11-09 night, RexGmDecommitFigures): bytes decommits asked for, and those they freed. */
@@ -125,10 +181,18 @@ struct State {
     uint32_t last_result = 0;
 };
 
-State& S() {
-    static State s;
-    return s;
-}
+/*
+ * Port 1488: made by the compiler, so that no call has to ask whether it is there yet; and never taken apart, as a thread may still fault
+ * while the process ends.
+ */
+union StateStorage {
+    State s;
+    constexpr StateStorage() : s() {}
+    ~StateStorage() {}
+};
+constinit StateStorage g_state;
+
+State& S() { return g_state.s; }
 
 // banjo-nx (2026-10-17): hbloader passes the process handle; an emulator (Ryujinx) runs NROs without a loader, so
 // there is none, and the current-process pseudo-handle stands in for it.
@@ -214,10 +278,7 @@ Handle Proc() {
  * that RexGmFaultIn answers on a console ends the process there. A console always has the loader's handle and keeps
  * the lazy views (the process limit on mappable memory, see RexGmCommit).
  */
-bool EagerViews() {
-  static const bool eager = envGetOwnProcessHandle() == INVALID_HANDLE;
-  return eager;
-}
+bool EagerViews() { return envGetOwnProcessHandle() == INVALID_HANDLE; }
 
 bool Intersect(size_t a, size_t al, size_t b, size_t bl, size_t* lo, size_t* hi) {
     const size_t l = a > b ? a : b;
@@ -229,35 +290,73 @@ bool Intersect(size_t a, size_t al, size_t b, size_t bl, size_t* lo, size_t* hi)
     return true;
 }
 
-/* Finds the chunk that contains an offset of the mapping. */
+/* The first chunk that begins behind an offset of the mapping. */
+size_t ChunkBehind(const State& s, size_t offset) {
+    return static_cast<size_t>(std::upper_bound(s.chunks.begin(), s.chunks.end(), offset,
+                                                [](size_t at, const Chunk& c) { return at < c.offset; }) -
+                               s.chunks.begin());
+}
+
+/* Finds the chunk that contains an offset of the mapping. (Port 1488: the pointer is good until a chunk is added or freed.) */
 Chunk* ChunkAt(State& s, size_t offset) {
-    auto it = s.chunks.upper_bound(offset);
-    if (it == s.chunks.begin()) return nullptr;
-    --it;
-    Chunk& c = it->second;
-    return (offset >= c.offset && offset < c.offset + c.length) ? &c : nullptr;
+    const size_t behind = ChunkBehind(s, offset);
+    if (!behind) return nullptr;
+    Chunk& c = s.chunks[behind - 1];
+    return offset < c.offset + c.length ? &c : nullptr;
 }
 
 /* The view that contains a window address. */
-const View* ViewFor(State& s, uint64_t addr) {
-    for (const View& v : s.views) {
-        const uint64_t lo = reinterpret_cast<uint64_t>(v.base);
-        if (addr >= lo && addr < lo + v.length) return &v;
-    }
+const View* ViewFor(const State& s, uint64_t addr) {
+    for (const View* v = s.views; v != s.views + s.view_count; ++v)
+        if (addr - reinterpret_cast<uint64_t>(v->base) < v->length) return v;
     return nullptr;
 }
 
-RexGmAccess AccessOf(State& s, size_t page_off) {
-    auto it = s.protection.find(page_off);
-    return it == s.protection.end() ? REX_GM_WRITE : it->second;
+/* The logical permission of a page; *stop: where another one begins (port 1488). */
+RexGmAccess AccessOf(const State& s, size_t page_off, size_t* stop = nullptr) {
+    const auto* const run = s.protection.From(page_off);
+    if (run == s.protection.end() || run->begin > page_off) {
+        if (stop) *stop = run == s.protection.end() ? ~size_t(0) : run->begin;
+        return REX_GM_WRITE;
+    }
+    if (stop) *stop = run->end();
+    return static_cast<RexGmAccess>(run->value());
 }
 
-/* Is there committed backing behind this window address? */
+/* Port 993: the smallest commit that is backed at the first touch, in bytes; 0: every commit is backed at once. */
+size_t g_lazy_commit_min = 0;
+constexpr size_t kLazyChunk = 0x400000;  /* as the first touch of physical memory (exception_handler_switch.cpp) */
+constexpr size_t kPhysicalOffset = 0x100000000ull;
+
+bool CommitLocked(State& s, size_t begin, size_t end);
+
+/* Port 993: is this offset committed and not backed yet? Then its 4 MB are backed now (zero-filled, as every new chunk). */
+Chunk* BackLazyAt(State& s, size_t offset) {
+    size_t lo = 0, hi = 0;
+    if (s.lazy.empty() || !s.lazy.At(offset, &lo, &hi)) return nullptr;
+    lo = std::max(lo, AlignDown(offset, kLazyChunk));
+    hi = std::min(hi, AlignDown(offset, kLazyChunk) + kLazyChunk);
+    if (!CommitLocked(s, lo, hi)) return nullptr;
+    s.lazy.Remove(lo, hi);
+    return ChunkAt(s, offset);
+}
+
+/* Is there committed backing behind this window address? (Port 993: or will there be at its first touch.) */
 bool IsCommittedWindowAddress(State& s, uint64_t addr) {
     const View* v = ViewFor(s, addr);
     if (!v) return false;
     const size_t off = v->offset + static_cast<size_t>(addr - reinterpret_cast<uint64_t>(v->base));
-    return ChunkAt(s, off) != nullptr;
+    if (ChunkAt(s, off) != nullptr) return true;
+    size_t lo, hi;
+    return !s.lazy.empty() && s.lazy.At(off, &lo, &hi);
+}
+
+/* Port 990: does the kernel have a page at this window address? A query that fails says nothing: yes, as before. */
+bool KernelHasPage(const uint8_t* page) {
+    MemoryInfo info{};
+    u32 page_info = 0;
+    if (R_FAILED(svcQueryMemory(&info, &page_info, reinterpret_cast<u64>(page)))) return true;
+    return (info.type & 0xFF) != MemType_Unmapped;
 }
 
 /*
@@ -265,9 +364,7 @@ bool IsCommittedWindowAddress(State& s, uint64_t addr) {
  * protection, which are already unmapped. `src` is the shadow address that
  * corresponds to win_off.
  *
- * Walk: `it` always points to the first protected page >= cur. Keys are
- * page-aligned and increasing, so skipping a protected page and advancing the
- * iterator keeps that invariant, and the loop always makes progress.
+ * Walk: `run` is the first run of protected pages that ends behind cur (port 1488); what lies before it is free.
  */
 /*
  * Read-only page: try it, and if it is refused, go back to unmapping
@@ -338,16 +435,12 @@ void UnmapWindowRange(State& s, size_t win_off, uint8_t* src, size_t len) {
     }
     const size_t end = win_off + len;
     size_t cur = win_off;
-    auto it = s.protection.lower_bound(cur);
-    while (cur < end) {
-        if (it != s.protection.end() && it->first == cur) {
-            cur += kPageSize;
-            ++it;
-            continue;
-        }
-        const size_t stop = (it != s.protection.end() && it->first < end) ? it->first : end;
-        UnmapRangeOrPages(s, cur, src + (cur - win_off), stop - cur);  /* port 56 */
-        cur = stop;
+    for (const auto* run = s.protection.From(cur); cur < end; ++run) {
+        const bool more = run != s.protection.end() && run->begin < end;
+        const size_t stop = more ? run->begin : end;
+        if (cur < stop) UnmapRangeOrPages(s, cur, src + (cur - win_off), stop - cur);  /* port 56 */
+        if (!more) break;
+        cur = run->end();
     }
 }
 
@@ -364,9 +457,9 @@ bool MapWindowRangeReadOnly(State& s, size_t win_off, uint8_t* src, size_t len) 
         return false;
     }
     s.mapped += len;
-    for (auto it = s.protection.lower_bound(win_off);
-         it != s.protection.end() && it->first < win_off + len; ++it) {
-        ProtectWithPermissions(s.base + it->first, true);
+    for (const auto* run = s.protection.From(win_off); run != s.protection.end() && run->begin < win_off + len; ++run) {
+        for (size_t p = std::max(run->begin, win_off); p < std::min(run->end(), win_off + len); p += kPageSize)
+            ProtectWithPermissions(s.base + p, true);
     }
     return true;
 }
@@ -382,15 +475,10 @@ bool MapWindowRange(State& s, size_t win_off, uint8_t* src, size_t len) {
     }
     const size_t end = win_off + len;
     size_t cur = win_off;
-    auto it = s.protection.lower_bound(cur);
-    while (cur < end) {
-        if (it != s.protection.end() && it->first == cur) {
-            cur += kPageSize;
-            ++it;
-            continue;
-        }
-        const size_t stop = (it != s.protection.end() && it->first < end) ? it->first : end;
-        const Result rc = svcMapProcessMemory(s.base + cur, Proc(),
+    for (const auto* run = s.protection.From(cur); cur < end; ++run) {
+        const bool more = run != s.protection.end() && run->begin < end;
+        const size_t stop = more ? run->begin : end;
+        const Result rc = cur >= stop ? 0 : svcMapProcessMemory(s.base + cur, Proc(),
                                               reinterpret_cast<u64>(src + (cur - win_off)),
                                               stop - cur);
         if (R_FAILED(rc)) {
@@ -402,8 +490,9 @@ bool MapWindowRange(State& s, size_t win_off, uint8_t* src, size_t len) {
             UnmapWindowRange(s, win_off, src, cur - win_off);
             return false;
         }
-        s.mapped += stop - cur;
-        cur = stop;
+        if (cur < stop) s.mapped += stop - cur;
+        if (!more) break;
+        cur = run->end();
     }
     return true;
 }
@@ -418,23 +507,31 @@ bool MapWindowRange(State& s, size_t win_off, uint8_t* src, size_t len) {
  * fraction of the speed and without any warning. That is exactly the bug the
  * first version had.
  */
-bool ViewIndexFor(State& s, uint64_t addr, size_t* out) {
-    for (size_t i = 0; i < s.views.size(); i++) {
-        const uint64_t lo = reinterpret_cast<uint64_t>(s.views[i].base);
-        if (addr >= lo && addr < lo + s.views[i].length) { *out = i; return true; }
-    }
-    return false;
+bool ViewIndexFor(const State& s, uint64_t addr, size_t* out) {
+    const View* const v = ViewFor(s, addr);
+    if (v) *out = static_cast<size_t>(v - s.views);
+    return v != nullptr;
 }
 
 /* Maps a chunk into one view: the view of the faulting access. */
-bool MapChunkIntoView(State& s, size_t view_index, const Chunk& c) {
+bool MapChunkIntoView(State& s, size_t view_index, Chunk& c) {
     const View& v = s.views[view_index];
     size_t lo, hi;
     if (!Intersect(c.offset, c.length, v.offset, v.length, &lo, &hi)) return false;
     const size_t win_off = static_cast<size_t>(v.base - s.base) + (lo - v.offset);
     uint8_t* src = static_cast<uint8_t*>(c.shadow) + (lo - c.offset);
     if (!MapWindowRange(s, win_off, src, hi - lo)) return false;
-    s.view_mapped.insert({view_index, c.offset});
+    c.in_views |= uint64_t(1) << view_index;
+    if (g_test_holes && !EagerViews()) {  /* port 990 (Enslaved-NX's test): holes made on purpose, for HealHole */
+        static uint32_t chunks = 0;
+        if (++chunks % g_test_holes == 0) {
+            for (size_t p = 0; p < hi - lo; p += 16 * kPageSize) {
+                if (s.protection.Has(win_off + p)) continue;
+                if (R_SUCCEEDED(svcUnmapProcessMemory(s.base + win_off + p, Proc(), reinterpret_cast<u64>(src + p), kPageSize)))
+                    s.mapped -= kPageSize;
+            }
+        }
+    }
     return true;
 }
 
@@ -445,11 +542,15 @@ bool MapChunkIntoView(State& s, size_t view_index, const Chunk& c) {
  * frozen at boot). Here the chunk goes in page by page, the pages already mapped skipped, and is then counted as in the
  * view. Protected pages as MapWindowRange treats them: skipped (unmapped on purpose), or, where watched pages are
  * read-only (g_read_only kSi), mapped and made read-only. Counted, with the first failure, for RexGmFallbacks.
+ *
+ * Port 990: "already mapped" is asked of the kernel. A page that is not there is a hole: the chunk is noted as in the view
+ * all the same (so that RexGmProtect watches its pages) and the hole is mapped at its first access (HealHole). Out of
+ * kernel blocks, the rest of the pages are left as holes too: each further call would only fail.
  */
 std::atomic<uint64_t> g_pagewise_runs{0};
 std::atomic<uint32_t> g_pagewise_first_rc{0};
 
-bool MapChunkIntoViewPagewise(State& s, size_t view_index, const Chunk& c) {
+bool MapChunkIntoViewPagewise(State& s, size_t view_index, Chunk& c) {
     const View& v = s.views[view_index];
     size_t lo, hi;
     if (!Intersect(c.offset, c.length, v.offset, v.length, &lo, &hi)) return false;
@@ -459,38 +560,124 @@ bool MapChunkIntoViewPagewise(State& s, size_t view_index, const Chunk& c) {
     g_pagewise_first_rc.compare_exchange_strong(expected, s.last_result ? s.last_result : 1u);
     size_t mapped = 0, skipped = 0;
     for (size_t p = 0; p < hi - lo; p += kPageSize) {
-        const bool protected_page = s.protection.count(win_off + p) != 0;
-        if (protected_page && g_read_only != ReadOnly::kSi) continue;
-        if (R_SUCCEEDED(svcMapProcessMemory(s.base + win_off + p, Proc(), reinterpret_cast<u64>(src + p), kPageSize))) {
+        const bool protected_page = s.protection.Has(win_off + p);
+        if (protected_page && g_read_only != ReadOnly::kSi) {
+            /* Port 990: a watched page the failed map left behind (its undo was refused too) would not fault. */
+            if (g_heal_holes && KernelHasPage(s.base + win_off + p) &&
+                R_SUCCEEDED(svcUnmapProcessMemory(s.base + win_off + p, Proc(), reinterpret_cast<u64>(src + p), kPageSize)))
+                s.mapped -= std::min(s.mapped, kPageSize);
+            continue;
+        }
+        const Result rc = svcMapProcessMemory(s.base + win_off + p, Proc(), reinterpret_cast<u64>(src + p), kPageSize);
+        if (R_SUCCEEDED(rc)) {
             s.mapped += kPageSize;
             mapped++;
             if (protected_page) ProtectWithPermissions(s.base + win_off + p, true);
         } else {
-            skipped++;  /* already mapped (the overlap) */
+            skipped++;  /* already mapped (the overlap), or a hole (port 990) */
+            if (g_heal_holes && !KernelHasPage(s.base + win_off + p)) {
+                g_holes_left.fetch_add(1, std::memory_order_relaxed);
+                if (rc == kOutOfBlocks) break;
+            }
         }
     }
     g_pagewise_runs.fetch_add(1, std::memory_order_relaxed);
-    s.view_mapped.insert({view_index, c.offset});
+    c.in_views |= uint64_t(1) << view_index;
     return mapped > 0 || skipped > 0;
 }
 
-void UnmapChunkFromViews(State& s, const Chunk& c) {
-    for (size_t i = 0; i < s.views.size(); i++) {
-        auto it = s.view_mapped.find({i, c.offset});
-        if (it == s.view_mapped.end()) continue;  /* never entered this view */
+/* Port 990: what a thread's faults on one page have come to. Under the state's lock; a thread not in the table takes the
+ * place of the one quiet for longest. */
+struct FaultNote {
+    const void* thread = nullptr;
+    size_t page = 0;
+    uint32_t in_a_row = 0;                      /* faults on a page that is there */
+    uint64_t last_ns = 0;
+    size_t refused_page = 0;
+    uint64_t refused_since_ns = 0, refused_last_ns = 0;  /* RexGmRefusedWait */
+};
+FaultNote g_fault_notes[16];
+
+FaultNote& FaultNoteOfThisThread() {
+    const void* const me = armGetTls();
+    FaultNote* quiet = &g_fault_notes[0];
+    for (FaultNote& n : g_fault_notes) {
+        if (n.thread == me) return n;
+        if (std::max(n.last_ns, n.refused_last_ns) < std::max(quiet->last_ns, quiet->refused_last_ns)) quiet = &n;
+    }
+    *quiet = FaultNote{};
+    quiet->thread = me;
+    return *quiet;
+}
+
+uint64_t NowNs() { return armTicksToNs(armGetSystemTick()); }
+
+/* Port 990: what one look at a fault came to. */
+enum class FaultStep {
+    kOther,          /* nothing to map for it: the handler's next steps (as RexGmFaultIn's false always meant) */
+    kRetry,          /* mapped: make the access again */
+    kWaitForBlocks,  /* the kernel is out of memory blocks: a moment later, without the lock */
+    kRefused,        /* the page belongs there and cannot be had */
+};
+
+/*
+ * Port 990: a fault on a page of a chunk that is noted as in the view, and not protected. The kernel does not have it: a
+ * hole, mapped now from the chunk's shadow. The kernel has it: another thread has just brought it in (the next steps make
+ * the access again, as before), unless this thread has faulted on it kStuckFaults times running.
+ */
+FaultStep HealHole(State& s, size_t win_page, const Chunk& c, size_t off_page, uint32_t* failure) {
+    uint8_t* const page = s.base + win_page;
+    if (KernelHasPage(page)) {
+        FaultNote& n = FaultNoteOfThisThread();
+        const uint64_t now = NowNs();
+        n.in_a_row = n.page == win_page && now - n.last_ns < kStuckGapNs ? n.in_a_row + 1 : 1;
+        n.page = win_page;
+        n.last_ns = now;
+        if (n.in_a_row < kStuckFaults) return FaultStep::kOther;
+        if (n.in_a_row == kStuckFaults) g_stuck_pages.fetch_add(1, std::memory_order_relaxed);
+        *failure = REX_GM_ERR_STUCK;
+        return FaultStep::kRefused;
+    }
+    const Result rc = svcMapProcessMemory(
+        page, Proc(), reinterpret_cast<u64>(c.shadow) + (off_page - c.offset), kPageSize);
+    if (R_SUCCEEDED(rc)) {
+        s.mapped += kPageSize;
+        g_holes_healed.fetch_add(1, std::memory_order_relaxed);
+        return FaultStep::kRetry;
+    }
+    s.last_result = rc;
+    *failure = rc;
+    if (rc == kOutOfBlocks) return FaultStep::kWaitForBlocks;
+    g_holes_refused.fetch_add(1, std::memory_order_relaxed);
+    return FaultStep::kRefused;
+}
+
+void UnmapChunkFromViews(State& s, Chunk& c) {
+    for (size_t i = 0; i < s.view_count; i++) {
+        if (!c.InView(i)) continue;  /* never entered this view */
         const View& v = s.views[i];
         size_t lo, hi;
         if (!Intersect(c.offset, c.length, v.offset, v.length, &lo, &hi)) continue;
         const size_t win_off = static_cast<size_t>(v.base - s.base) + (lo - v.offset);
         uint8_t* src = static_cast<uint8_t*>(c.shadow) + (lo - c.offset);
         UnmapWindowRange(s, win_off, src, hi - lo);
-        s.view_mapped.erase(it);
+        c.in_views &= ~(uint64_t(1) << i);
     }
 }
 
+/*
+ * Port 1301 (PES18-NX, JohnJames29, 2026-12-27): the kernel's answer was not looked at. While the code alias is there, the
+ * heap behind it cannot be touched (free writes its list into it: a crash), and what still maps it (a view's page whose unmap
+ * failed) would show the next owner's data. Such a backing is kept, not freed: lost memory, counted (RexGmKeptBackings).
+ */
+std::atomic<uint64_t> g_kept_backings{0}, g_kept_bytes{0};
 void ReleaseChunk(const Chunk& c) {
-    svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(c.shadow),
-                              reinterpret_cast<u64>(c.backing), c.length);
+    if (R_FAILED(svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(c.shadow),
+                                           reinterpret_cast<u64>(c.backing), c.length))) {
+        g_kept_backings.fetch_add(1, std::memory_order_relaxed);
+        g_kept_bytes.fetch_add(c.length, std::memory_order_relaxed);
+        return;
+    }
     free(c.backing);
 }
 
@@ -498,7 +685,7 @@ void ReleaseChunk(const Chunk& c) {
 
 extern "C" {
 
-uint8_t* RexGmInit(size_t size) {
+[[gnu::cold]] uint8_t* RexGmInit(size_t size) {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.base) return s.base;
@@ -513,7 +700,23 @@ uint8_t* RexGmInit(size_t size) {
     virtmemLock();
     {
         const size_t extra = g_window_blocks ? kBlockSize : 0;
-        const uintptr_t found = reinterpret_cast<uintptr_t>(virtmemFindAslr(size + extra, kBlockSize));
+        VirtmemReservation* keep_out = nullptr;  /* port 1300: only while the window is looked for */
+        if (g_avoid_tls) {
+            u64 aslr_start = 0, aslr_size = 0;
+            if (R_SUCCEEDED(svcGetInfo(&aslr_start, InfoType_AslrRegionAddress, CUR_PROCESS_HANDLE, 0)) &&
+                R_SUCCEEDED(svcGetInfo(&aslr_size, InfoType_AslrRegionSize, CUR_PROCESS_HANDLE, 0))) {
+                g_tls_at = reinterpret_cast<uint64_t>(armGetTls());
+                g_tls_span = rex::gm::TlsSpanToAvoid(aslr_start, aslr_size, g_tls_at);
+                if (g_tls_span.hi > g_tls_span.lo)
+                    keep_out = virtmemAddReservation(reinterpret_cast<void*>(g_tls_span.lo), g_tls_span.hi - g_tls_span.lo);
+            }
+        }
+        uintptr_t found = reinterpret_cast<uintptr_t>(virtmemFindAslr(size + extra, kBlockSize));
+        if (keep_out) {
+            virtmemRemoveReservation(keep_out);
+            g_tls_state = found ? 1 : 2;
+            if (!found) found = reinterpret_cast<uintptr_t>(virtmemFindAslr(size + extra, kBlockSize));
+        }
         if (found) s.base = reinterpret_cast<uint8_t*>(g_window_blocks ? AlignUp(found, kBlockSize) : found);
     }
     if (s.base) s.reservation = virtmemAddReservation(s.base, size);
@@ -529,17 +732,18 @@ uint8_t* RexGmInit(size_t size) {
     return s.base;
 }
 
-void RexGmShutdown(void) {
+[[gnu::cold]] void RexGmShutdown(void) {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
 
-    for (auto& kv : s.chunks) {
-        UnmapChunkFromViews(s, kv.second);
-        ReleaseChunk(kv.second);
+    for (Chunk& c : s.chunks) {
+        UnmapChunkFromViews(s, c);
+        ReleaseChunk(c);
     }
     s.chunks.clear();
-    s.views.clear();
+    s.view_count = 0;
     s.protection.clear();
+    s.lazy.clear();  /* port 993 */
     s.committed = 0;
     s.mapped = 0;
 
@@ -557,6 +761,15 @@ void RexGmShutdown(void) {
      */
     g_base_fast.store(nullptr, std::memory_order_release);
     g_size_fast.store(0, std::memory_order_release);
+}
+
+void RexGmSetAvoidTls(bool on) { g_avoid_tls = on; }
+
+int RexGmTlsSpan(uint64_t* tls, uint64_t* lo, uint64_t* hi) {
+    *tls = g_tls_at;
+    *lo = g_tls_span.lo;
+    *hi = g_tls_span.hi;
+    return g_tls_state;
 }
 
 uint8_t* RexGmBase(void) { return g_base_fast.load(std::memory_order_acquire); }
@@ -586,6 +799,16 @@ size_t RexGmChunkCount(void) {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
     return s.chunks.size();
+}
+
+/* Port 1540 (mem_where_switch.cpp): where the index-th piece of the guest's memory is backed, by the alias the host may read; 0: no more. */
+extern "C" size_t RexGmBacking(size_t index, uint64_t* address, size_t* length) {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (index >= s.chunks.size()) return 0;
+    *address = reinterpret_cast<uint64_t>(s.chunks[index].shadow);
+    *length = s.chunks[index].length;
+    return s.chunks.size() - index;
 }
 
 size_t RexGmMappedBytes(void) {
@@ -619,12 +842,35 @@ void RexGmFallbacks(uint64_t* block_retries, uint64_t* pagewise_maps, uint64_t* 
     *first_map_failure = g_pagewise_first_rc.load(std::memory_order_relaxed);
 }
 
-bool RexGmAddView(uint8_t* base, size_t offset, size_t length) {
+uint64_t RexGmKeptBackings(uint64_t* bytes) {
+    *bytes = g_kept_bytes.load(std::memory_order_relaxed);
+    return g_kept_backings.load(std::memory_order_relaxed);
+}
+
+void RexGmSetHealHoles(bool on, uint32_t test_every) {
+    g_heal_holes = on;
+    g_test_holes = test_every;
+}
+
+void RexGmSetProtectRuns(bool on) { g_protect_runs = on; }
+
+void RexGmHoles(uint64_t* left, uint64_t* healed, uint64_t* refused, uint64_t* stuck) {
+    *left = g_holes_left.load(std::memory_order_relaxed);
+    *healed = g_holes_healed.load(std::memory_order_relaxed);
+    *refused = g_holes_refused.load(std::memory_order_relaxed);
+    *stuck = g_stuck_pages.load(std::memory_order_relaxed);
+}
+
+[[gnu::cold]] bool RexGmAddView(uint8_t* base, size_t offset, size_t length) {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.base) return false;
     if (base < s.base || static_cast<size_t>(base - s.base) + length > s.size)
         return false;  /* outside the reserved window */
+    if (s.view_count == kMaxViews) {  /* port 1488 */
+        s.last_result = REX_GM_ERR_NOMEM;
+        return false;
+    }
 
     const View v{base, offset, length};
 
@@ -632,11 +878,11 @@ bool RexGmAddView(uint8_t* base, size_t offset, size_t length) {
      * Nothing is mapped here: what is already committed enters this view the first
      * time it is touched.
      */
-    s.views.push_back(v);
+    const size_t vi = s.view_count++;
+    s.views[vi] = v;
     if (EagerViews()) {
         /* banjo-nx: no faults to map it later (EagerViews): every committed chunk this view covers, now. */
-        const size_t vi = s.views.size() - 1;
-        for (const auto& [off, c] : s.chunks) {
+        for (Chunk& c : s.chunks) {
             size_t lo, hi;
             if (Intersect(c.offset, c.length, v.offset, v.length, &lo, &hi))
                 MapChunkIntoView(s, vi, c);
@@ -674,6 +920,28 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
     const size_t begin = AlignDown(offset, kBlockSize);
     const size_t end   = std::min(AlignUp(offset + length, kBlockSize), s.size);
 
+    /*
+     * Port 993: a very large commit of virtual memory is noted, and backed 4 MB at a time at the first touch. Not without
+     * the fault handler (EagerViews), and not physical memory (its first touch is the handler's step 3). What is noted
+     * already stays so; a smaller commit is backed at once as always.
+     */
+    if (g_lazy_commit_min && !EagerViews() && end <= kPhysicalOffset) {
+        if (s.lazy.All(begin, end)) return true;
+        if (end - begin >= g_lazy_commit_min) {
+            s.lazy.Add(begin, end);  /* the chunks there are found first: ChunkAt before the ranges, everywhere */
+            return true;
+        }
+        s.lazy.Remove(begin, end);
+    }
+    return CommitLocked(s, begin, end);
+}
+
+}  // extern "C"
+
+namespace {
+
+/* Backs [begin, end), whole granules, where there is no chunk yet (RexGmCommit's body before port 993). */
+bool CommitLocked(State& s, size_t begin, size_t end) {
     size_t cur = begin;
     while (cur < end) {
         if (Chunk* existing = ChunkAt(s, cur)) {
@@ -683,9 +951,9 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
 
         /* Where the gap ends: the next chunk, or the end. */
         size_t gap_end = end;
-        auto sig = s.chunks.upper_bound(cur);
-        if (sig != s.chunks.end() && sig->second.offset < gap_end)
-            gap_end = sig->second.offset;
+        const size_t behind = ChunkBehind(s, cur);
+        if (behind < s.chunks.size() && s.chunks[behind].offset < gap_end)
+            gap_end = s.chunks[behind].offset;
 
         const size_t sz = gap_end - cur;
         const size_t align = (sz >= kBlockSize && (cur & (kBlockSize - 1)) == 0)
@@ -703,7 +971,6 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
          * mapped, ended a game started seconds after the last one closed: the blocks are the whole console's, and a
          * process being torn down may still hold them. So a moment later, up to 5 s, before this counts as a failure.
          */
-        constexpr Result kOutOfBlocks = 0xCE01;
         void* shadow = nullptr;
         Result rc = 0;
         for (int attempt = 0;; ++attempt) {
@@ -737,9 +1004,7 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
             svcSleepThread(100000000);
         }
         if (R_FAILED(rc)) {
-            svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
-                                      reinterpret_cast<u64>(backing), sz);
-            free(backing);
+            ReleaseChunk(Chunk{0, sz, backing, shadow});  /* port 1301: freed only if the alias comes down */
             s.last_result = rc;
             return false;
         }
@@ -749,12 +1014,11 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
          * (RexGmFaultIn). Mapping it into all five 360 views multiplies by five the
          * use of the process limit on mappable memory.
          */
-        const Chunk c{cur, sz, backing, shadow};
-        s.chunks[cur] = c;
+        Chunk& c = *s.chunks.insert(s.chunks.begin() + static_cast<ptrdiff_t>(behind), Chunk{cur, sz, backing, shadow, 0});
         s.committed += sz;
         if (EagerViews()) {
             /* banjo-nx: no faults to map it later (EagerViews): into every view that covers it, now. */
-            for (size_t vi = 0; vi < s.views.size(); vi++) {
+            for (size_t vi = 0; vi < s.view_count; vi++) {
                 size_t lo, hi;
                 if (Intersect(c.offset, c.length, s.views[vi].offset, s.views[vi].length, &lo, &hi))
                     MapChunkIntoView(s, vi, c);
@@ -766,13 +1030,13 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
     return true;
 }
 
-bool RexGmFaultIn(uint64_t window_address) {
-    State& s = S();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (!s.base) return false;
+/* One look at a fault, under the state's lock (RexGmFaultIn's body before port 990). `guess`: a look-ahead's load
+ * (SkipSpeculativeLoad): nothing is backed for it. */
+FaultStep FaultStepLocked(State& s, uint64_t window_address, bool guess, uint32_t* failure) {
+    if (!s.base) return FaultStep::kOther;
 
     size_t vi = 0;
-    if (!ViewIndexFor(s, window_address, &vi)) return false;
+    if (!ViewIndexFor(s, window_address, &vi)) return FaultStep::kOther;
 
     /*
      * Page with logical protection: it is unmapped on purpose (write watching, MMIO,
@@ -782,16 +1046,85 @@ bool RexGmFaultIn(uint64_t window_address) {
      */
     const size_t win_off =
         static_cast<size_t>(window_address - reinterpret_cast<uint64_t>(s.base));
-    if (s.protection.find(AlignDown(win_off, kPageSize)) != s.protection.end()) return false;
+    if (s.protection.Has(win_off)) return FaultStep::kOther;
 
     const size_t off = s.views[vi].offset +
                        static_cast<size_t>(window_address -
                                            reinterpret_cast<uint64_t>(s.views[vi].base));
     Chunk* c = ChunkAt(s, off);
-    if (!c) return false;                                       /* not committed */
-    if (s.view_mapped.count({vi, c->offset}) != 0) return false; /* already there */
-    if (MapChunkIntoView(s, vi, *c)) return true;
-    return MapChunkIntoViewPagewise(s, vi, *c);  /* port 56: mk9-nx's fallback */
+    if (!c && !guess) {  /* port 993: committed, and this is its first touch */
+        size_t lo, hi;
+        if (!s.lazy.empty() && s.lazy.At(off, &lo, &hi) && !(c = BackLazyAt(s, off))) {
+            *failure = s.last_result;  /* out of memory: the handler tries for 5 s, then ends with this result */
+            return FaultStep::kRefused;
+        }
+    }
+    if (!c) return FaultStep::kOther;                            /* not committed */
+    if (c->InView(vi)) {                                         /* already there, or a hole (port 990) */
+        return g_heal_holes ? HealHole(s, AlignDown(win_off, kPageSize), *c, AlignDown(off, kPageSize), failure)
+                            : FaultStep::kOther;
+    }
+    const uint32_t earlier = s.last_result;
+    s.last_result = 0;
+    const bool mapped = MapChunkIntoView(s, vi, *c);
+    const uint32_t rc = s.last_result;
+    if (!rc) s.last_result = earlier;  /* RexGmLastResult: the last call that failed */
+    if (mapped) return FaultStep::kRetry;
+    if (g_heal_holes && rc == kOutOfBlocks) {  /* port 990: page by page would need more of them still */
+        *failure = rc;
+        return FaultStep::kWaitForBlocks;
+    }
+    return MapChunkIntoViewPagewise(s, vi, *c) ? FaultStep::kRetry : FaultStep::kOther;  /* port 56: mk9-nx's fallback */
+}
+
+}  // namespace
+
+extern "C" {
+
+bool RexGmFaultIn(uint64_t window_address) {
+    State& s = S();
+    uint32_t failure = 0;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return FaultStepLocked(s, window_address, true, &failure) == FaultStep::kRetry;
+}
+
+/* Port 990: see the header. The waits are made without the lock, so the other threads' faults go on meanwhile. */
+RexGmFault RexGmFaultInResult(uint64_t window_address, uint32_t* failure) {
+    *failure = 0;
+    State& s = S();
+    for (int waits = 0;; ++waits) {
+        FaultStep step;
+        {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            step = FaultStepLocked(s, window_address, false, failure);
+        }
+        switch (step) {
+            case FaultStep::kRetry: *failure = 0; return REX_GM_FAULT_RETRY;
+            case FaultStep::kOther: *failure = 0; return REX_GM_FAULT_OTHER;
+            case FaultStep::kRefused: return REX_GM_FAULT_REFUSED;
+            case FaultStep::kWaitForBlocks: break;
+        }
+        if (waits >= kBlockWaits) return REX_GM_FAULT_REFUSED;
+        g_block_retries.fetch_add(1, std::memory_order_relaxed);
+        svcSleepThread(100000000);
+    }
+}
+
+/* Port 990: see the header. */
+bool RexGmRefusedWait(uint64_t window_address) {
+    State& s = S();
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        FaultNote& n = FaultNoteOfThisThread();
+        const size_t page = AlignDown(static_cast<size_t>(window_address), kPageSize);
+        const uint64_t now = NowNs();
+        if (n.refused_page != page || now - n.refused_last_ns > kRefusedGapNs) n.refused_since_ns = now;
+        n.refused_page = page;
+        n.refused_last_ns = now;
+        if (now - n.refused_since_ns > kRefusedLimitNs) return false;
+    }
+    svcSleepThread(200000);
+    return true;
 }
 
 void RexGmDecommitFigures(size_t* committed, size_t* chunks, size_t* asked, size_t* freed) {
@@ -811,9 +1144,10 @@ bool RexGmDecommit(size_t offset, size_t length) {
     const size_t begin = AlignDown(offset, kPageSize);
     const size_t end   = AlignUp(offset + length, kPageSize);
     s.decommit_asked += end - begin;  /* sasrt-nx (2026-11-09 night) */
+    s.lazy.Remove(AlignUp(begin, kBlockSize), AlignDown(end, kBlockSize));  /* port 993: whole granules, as the chunks */
 
-    for (auto it = s.chunks.begin(); it != s.chunks.end();) {
-        const Chunk c = it->second;
+    size_t kept = 0;  /* (port 1488: the chunks that stay close up in one walk) */
+    for (Chunk& c : s.chunks) {
         /*
          * Only chunks entirely contained in the range are freed: splitting a chunk
          * would also mean splitting its backing, and the backing is a single heap
@@ -824,11 +1158,11 @@ bool RexGmDecommit(size_t offset, size_t length) {
             ReleaseChunk(c);
             s.committed -= c.length;
             s.decommit_freed += c.length;  /* sasrt-nx (2026-11-09 night) */
-            it = s.chunks.erase(it);
         } else {
-            ++it;
+            s.chunks[kept++] = c;
         }
     }
+    s.chunks.erase(s.chunks.begin() + static_cast<ptrdiff_t>(kept), s.chunks.end());
     return true;
 }
 
@@ -844,8 +1178,7 @@ bool RexGmZero(size_t offset, size_t length) {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.base || !length) return false;
     const size_t begin = offset, end = offset + length;
-    for (auto& entry : s.chunks) {
-        const Chunk& c = entry.second;
+    for (const Chunk& c : s.chunks) {
         const size_t lo = std::max(begin, c.offset);
         const size_t hi = std::min(end, c.offset + c.length);
         if (lo < hi && c.shadow) {
@@ -857,7 +1190,7 @@ bool RexGmZero(size_t offset, size_t length) {
 
 bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAccess* out_old) {
     State& s = S();
-    std::lock_guard<std::mutex> lock(s.mutex);
+    std::unique_lock<std::mutex> lock(s.mutex);  /* port 990: given up while it waits for the kernel's blocks */
     if (!s.base) return false;
 
     const uint64_t addr  = reinterpret_cast<uint64_t>(address);
@@ -878,6 +1211,7 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
     if (EagerViews()) return true;
 
     const bool must_be = (access == REX_GM_WRITE);
+    int block_waits = 0;  /* port 990 */
 
     /*
      * Fast path, and the common one: asking for full access on a range that has no
@@ -885,32 +1219,38 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
      * heap, and without this it would walk the range page by page (131,072
      * iterations for the 512 MB of physical memory) to do nothing.
      */
-    if (must_be) {
-        auto it = s.protection.lower_bound(begin);
-        if (it == s.protection.end() || it->first >= end) return true;
-    }
+    if (must_be && !s.protection.Any(begin, end)) return true;
 
-    for (size_t p = begin; p < end; p += kPageSize) {
-        const bool was = (AccessOf(s, p) == REX_GM_WRITE);
+    /*
+     * Port 1488: a run of pages that one permission, one view and one chunk (or none) covers is one step and one kernel
+     * call; it was a call, a look-up of each and an entry a page. Where the kernel refuses the call for the run, its pages
+     * go one by one, each with the answers of port 990, as before.
+     */
+    size_t one_by_one_until = 0;
+    for (size_t p = begin; p < end;) {
+        size_t stop = 0;
+        const bool was = (AccessOf(s, p, &stop) == REX_GM_WRITE);
+        stop = std::min(stop, end);
 
         if (was != must_be) {
             /*
-             * The view is looked up per page: a range can cross the boundary
+             * The view is looked up again where it ends: a range can cross the boundary
              * between two views with different offsets.
              */
             if (const View* v = ViewFor(s, wbase + p)) {
-                const size_t off_mapping =
-                    v->offset + (p - static_cast<size_t>(v->base - s.base));
-                size_t vi = 0;
+                const size_t in_view_at = p - static_cast<size_t>(v->base - s.base);
+                const size_t off_mapping = v->offset + in_view_at;
+                stop = std::min(stop, p + AlignUp(v->length - in_view_at, kPageSize));
+                const size_t behind = ChunkBehind(s, off_mapping);
                 Chunk* c = ChunkAt(s, off_mapping);
+                if (c) stop = std::min(stop, p + (c->offset + c->length - off_mapping));
+                else if (behind < s.chunks.size()) stop = std::min(stop, p + (s.chunks[behind].offset - off_mapping));
                 /*
                  * If the chunk has not entered this view yet, there is nothing to map
                  * or unmap: the permission is recorded and the first access will bring
                  * the chunk in with the right permission already.
                  */
-                const bool in_view = c != nullptr && ViewIndexFor(s, wbase + p, &vi) &&
-                                      s.view_mapped.count({vi, c->offset}) != 0;
-                if (in_view) {
+                if (c && c->InView(static_cast<size_t>(v - s.views))) {
                     const u64 src = reinterpret_cast<u64>(
                         static_cast<uint8_t*>(c->shadow) + (off_mapping - c->offset));
                     /*
@@ -918,27 +1258,56 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
                      * kernel refuses, it falls back to the usual unmap. ProtectWithPermissions
                      * remembers whether it works.
                      */
+                    if (!g_protect_runs || g_read_only != ReadOnly::kNo || p < one_by_one_until) stop = p + kPageSize;
                     if (!ProtectWithPermissions(s.base + p, was)) {
                         const Result rc =
-                            was ? svcUnmapProcessMemory(s.base + p, Proc(), src, kPageSize)
-                                   : svcMapProcessMemory(s.base + p, Proc(), src, kPageSize);
+                            was ? svcUnmapProcessMemory(s.base + p, Proc(), src, stop - p)
+                                   : svcMapProcessMemory(s.base + p, Proc(), src, stop - p);
                         if (R_FAILED(rc)) {
+                            if (stop - p > kPageSize) {
+                                one_by_one_until = stop;
+                                continue;
+                            }
                             s.last_result = rc;
-                            return false;
+                            if (!g_heal_holes) return false;
+                            /*
+                             * Port 990: what counts is what the kernel has now. A page to be mapped that it refused is a
+                             * hole: its first access brings it in (HealHole), so the watch goes all the same (left in the
+                             * table it kept the page faulting with nobody left to answer). A page to be unmapped that is
+                             * not there is as it has to be. One that is there and stays (unmapping one page of a range
+                             * needs blocks too) would be a watch that never fires: waited for, else a failure as before.
+                             */
+                            const bool there = KernelHasPage(s.base + p);
+                            if (was && there) {
+                                if (rc != kOutOfBlocks || block_waits >= kBlockWaits) return false;
+                                ++block_waits;
+                                g_block_retries.fetch_add(1, std::memory_order_relaxed);
+                                lock.unlock();
+                                svcSleepThread(100000000);
+                                lock.lock();
+                                if (!s.base) return false;
+                                continue;  /* the same page again, from the state as it is now */
+                            }
+                            if (!was && !there) g_holes_left.fetch_add(1, std::memory_order_relaxed);
+                        } else if (was) {
+                            s.mapped -= stop - p;
+                        } else {
+                            s.mapped += stop - p;
                         }
-                        if (was) s.mapped -= kPageSize;
-                        else s.mapped += kPageSize;
                     }
                 }
                 /*
                  * Not committed: nothing to map, but the permission is still recorded
                  * and RexGmCommit will honor it on commit.
                  */
+            } else {
+                stop = p + kPageSize;
             }
         }
 
-        if (must_be) s.protection.erase(p);
-        else s.protection[p] = access;
+        if (must_be) s.protection.Clear(p, stop);
+        else s.protection.Set(p, stop, access);
+        p = stop;
     }
     return true;
 }
@@ -997,6 +1366,21 @@ bool RexGmQueryProtect(uint8_t* address, size_t* length, RexGmAccess* out_access
     return true;
 }
 
+/* Port 993: see the header. */
+void RexGmSetLazyCommit(size_t min_bytes) { g_lazy_commit_min = min_bytes; }
+
+bool RexGmAnyLazy(size_t offset, size_t length) {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.base && !s.lazy.empty() && s.lazy.Any(offset, offset + length);
+}
+
+size_t RexGmLazyBytes(void) {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.lazy.bytes();
+}
+
 void* RexGmShadowFor(uint64_t window_address) {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -1008,6 +1392,7 @@ void* RexGmShadowFor(uint64_t window_address) {
     const size_t off_mapping =
         v->offset + static_cast<size_t>(window_address - reinterpret_cast<uint64_t>(v->base));
     Chunk* c = ChunkAt(s, off_mapping);
+    if (!c) c = BackLazyAt(s, off_mapping);  /* port 993 */
     if (!c) return nullptr;
 
     return static_cast<uint8_t*>(c->shadow) + (off_mapping - c->offset);
@@ -1037,7 +1422,7 @@ constexpr size_t kChaseLines = 2048;
 size_t LineOfPage(size_t i) { return static_cast<size_t>((u64(i + 1) * 0x9E3779B97F4A7C15ull) >> 58); }
 
 /* ns per load, the best of 8 passes after a warm-up. Each load's address depends on the last load, so they can't overlap. */
-double ChaseNs(const uintptr_t* addrs, size_t n) {
+[[gnu::noinline]] double ChaseNs(const uintptr_t* addrs, size_t n) {
     u64 best = ~u64(0);
     u64 dep = 0;
     for (int pass = 0; pass < 9; pass++) {
@@ -1058,7 +1443,7 @@ double ChaseNs(const uintptr_t* addrs, size_t n) {
 }
 
 /* The same for instruction fetches: every address holds a ret, so a call does nothing but fetch it. */
-double FetchNs(const uintptr_t* addrs, size_t n) {
+[[gnu::noinline]] double FetchNs(const uintptr_t* addrs, size_t n) {
     u64 best = ~u64(0);
     for (int pass = 0; pass < 9; pass++) {
         const u64 start = armGetSystemTick();
@@ -1069,13 +1454,24 @@ double FetchNs(const uintptr_t* addrs, size_t n) {
     return double(armTicksToNs(best)) / double(n);
 }
 
-void Shuffle(std::vector<uintptr_t>& a) {
+/* Port 1488: the addresses of a race, side by side in one block, and one Race for the six kinds of memory. */
+struct Lines {
+    size_t n = 0;
+    uintptr_t at[kChaseLines];
+    void Add(uintptr_t a) { at[n++] = a; }
+    bool Full() const { return n >= kChaseLines; }
+};
+struct Lists {
+    Lines scattered, grouped;
+};
+
+void Shuffle(Lines& a) {
     u64 x = 0x9E3779B97F4A7C15ull;
-    for (size_t i = a.size(); i > 1; i--) {
+    for (size_t i = a.n; i > 1; i--) {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        std::swap(a[i - 1], a[x % i]);
+        std::swap(a.at[i - 1], a.at[x % i]);
     }
 }
 
@@ -1086,50 +1482,49 @@ void EmitPair(void (*emit)(const char*), const char* what, double scattered, dou
     emit(line);
 }
 
-void CodeAddresses(u64 va, u64 size, bool rets, std::vector<uintptr_t>& scattered, std::vector<uintptr_t>& grouped) {
+/* Shuffles both lists and times them: the ns a line, scattered and grouped. */
+[[gnu::noinline]] void Race(Lists& l, double (*time)(const uintptr_t*, size_t), double* far, double* near) {
+    Shuffle(l.scattered);
+    Shuffle(l.grouped);
+    *far = time(l.scattered.at, l.scattered.n);
+    *near = time(l.grouped.at, l.grouped.n);
+}
+
+void CodeAddresses(u64 va, u64 size, bool rets, Lists& l) {
+    l.scattered.n = l.grouped.n = 0;
     const size_t pages = size / kPageSize;
     const size_t stride = std::max<size_t>(1, pages / kChaseLines);
     constexpr u32 kRet = 0xD65F03C0;
+    /* A line's first ret (none: nothing is added), or the line itself. */
+    const auto add = [rets](Lines& to, u64 at, u64 end) {
+        for (; rets && at < end && *reinterpret_cast<const u32*>(at) != kRet;) at += 4;
+        if (at < end) to.Add(at);
+    };
     for (size_t i = 0; i < kChaseLines && i * stride < pages; i++) {
         const u64 page = va + i * stride * kPageSize;
-        const u64 line = page + LineOfPage(i) * 64;
-        if (!rets) {
-            scattered.push_back(line);
-            continue;
-        }
-        for (u64 at = line; at < page + kPageSize; at += 4) {
-            if (*reinterpret_cast<const u32*>(at) == kRet) {
-                scattered.push_back(at);
-                break;
-            }
-        }
+        add(l.scattered, page + LineOfPage(i) * 64, page + kPageSize);
     }
     const u64 middle = va + (pages / 2) * kPageSize;
     const u64 end = va + size;
-    if (!rets) {
-        for (u64 at = middle; at + 64 <= end && grouped.size() < kChaseLines; at += 64) grouped.push_back(at);
-        return;
-    }
     /* At most one to a line, so that they don't share a fetch. */
-    for (u64 line = middle; line + 64 <= end && line < middle + 512 * kPageSize && grouped.size() < kChaseLines; line += 64) {
-        for (u64 at = line; at < line + 64; at += 4) {
-            if (*reinterpret_cast<const u32*>(at) == kRet) {
-                grouped.push_back(at);
-                break;
-            }
-        }
-    }
+    for (u64 line = middle; line + 64 <= end && (!rets || line < middle + 512 * kPageSize) && !l.grouped.Full(); line += 64)
+        add(l.grouped, line, line + 64);
+}
+
+void CodeRace(void (*emit)(const char*), const char* what, u64 va, u64 size, bool rets) {
+    const std::unique_ptr<Lists> l(new Lists);
+    CodeAddresses(va, size, rets, *l);
+    double far = 0, near = 0;
+    Race(*l, rets ? FetchNs : ChaseNs, &far, &near);
+    EmitPair(emit, what, far, near, l->scattered.n, l->grouped.n);
 }
 
 }  // namespace
 
 extern "C" void RexGmSetWindowBlocks(bool on) { g_window_blocks = on; }
 
-extern "C" void RexGmLatencyTest(void (*emit)(const char*)) {
+extern "C" [[gnu::cold]] void RexGmLatencyTest(void (*emit)(const char*)) {
     State& s = S();
-    std::vector<uintptr_t> scattered, grouped;
-    scattered.reserve(kChaseLines);
-    grouped.reserve(kChaseLines);
     char line[160];
     snprintf(line, sizeof(line), "[tlb] window at 0x%llX: %s a 2 MB boundary", (unsigned long long)RexGmBase(),
              (reinterpret_cast<uintptr_t>(RexGmBase()) & (kBlockSize - 1)) ? "NOT on" : "on");
@@ -1137,69 +1532,47 @@ extern "C" void RexGmLatencyTest(void (*emit)(const char*)) {
 
     const size_t view_count = [&] {
         std::lock_guard<std::mutex> lock(s.mutex);
-        return s.views.size();
+        return s.view_count;
     }();
     for (size_t vi = 0; vi < view_count; vi++) {
-        scattered.clear();
-        grouped.clear();
+        const std::unique_ptr<Lists> l(new Lists);
         double far = 0, near = 0;
         size_t view_start = 0;
         {
             /* The lock keeps every page of the lists mapped while they are read, so none of this can fault. */
             std::lock_guard<std::mutex> lock(s.mutex);
-            if (vi >= s.views.size()) break;
+            if (vi >= s.view_count) break;
             const View& v = s.views[vi];
             view_start = static_cast<size_t>(v.base - s.base);
-            for (const auto& kv : s.chunks) {
-                const Chunk& c = kv.second;
-                if (scattered.size() >= kChaseLines) break;
-                if (!s.view_mapped.count({vi, c.offset})) continue;
+            for (const Chunk& c : s.chunks) {
+                if (l->scattered.Full()) break;
+                if (!c.InView(vi)) continue;
                 size_t lo, hi;
                 if (!Intersect(c.offset, c.length, v.offset, v.length, &lo, &hi)) continue;
                 const size_t win = view_start + (lo - v.offset);
-                for (size_t off = 0; off + kPageSize <= hi - lo && scattered.size() < kChaseLines; off += kPageSize) {
-                    if (s.protection.count(win + off)) continue;
+                for (size_t off = 0; off + kPageSize <= hi - lo && !l->scattered.Full(); off += kPageSize) {
+                    if (s.protection.Has(win + off)) continue;
+                    if (!KernelHasPage(s.base + win + off)) continue;  /* port 990: a fault here would wait for this lock */
                     const uintptr_t page = reinterpret_cast<uintptr_t>(s.base) + win + off;
-                    scattered.push_back(page + LineOfPage(scattered.size()) * 64);
-                    for (size_t l = 0; l < 64 && grouped.size() < kChaseLines; l++) grouped.push_back(page + l * 64);
+                    l->scattered.Add(page + LineOfPage(l->scattered.n) * 64);
+                    for (size_t k = 0; k < 64 && !l->grouped.Full(); k++) l->grouped.Add(page + k * 64);
                 }
             }
-            if (scattered.size() < kChaseLines / 2) continue;  /* too little of this view is in use */
-            Shuffle(scattered);
-            Shuffle(grouped);
-            far = ChaseNs(scattered.data(), scattered.size());
-            near = ChaseNs(grouped.data(), grouped.size());
+            if (l->scattered.n < kChaseLines / 2) continue;  /* too little of this view is in use */
+            Race(*l, ChaseNs, &far, &near);
         }
         char what[48];
         snprintf(what, sizeof(what), "game memory, view at +0x%zX", view_start);
-        EmitPair(emit, what, far, near, scattered.size(), grouped.size());
+        EmitPair(emit, what, far, near, l->scattered.n, l->grouped.n);
     }
 
     MemoryInfo text = {}, ro = {};
     u32 page_info = 0;
     if (R_FAILED(svcQueryMemory(&text, &page_info, reinterpret_cast<u64>(&_start)))) return;
-    scattered.clear();
-    grouped.clear();
-    CodeAddresses(text.addr, text.size, false, scattered, grouped);
-    Shuffle(scattered);
-    Shuffle(grouped);
-    { const double f = ChaseNs(scattered.data(), scattered.size()), n = ChaseNs(grouped.data(), grouped.size());
-      EmitPair(emit, "text, read", f, n, scattered.size(), grouped.size()); }
-    scattered.clear();
-    grouped.clear();
-    CodeAddresses(text.addr, text.size, true, scattered, grouped);
-    Shuffle(scattered);
-    Shuffle(grouped);
-    { const double f = FetchNs(scattered.data(), scattered.size()), n = FetchNs(grouped.data(), grouped.size());
-      EmitPair(emit, "text, run", f, n, scattered.size(), grouped.size()); }
+    CodeRace(emit, "text, read", text.addr, text.size, false);
+    CodeRace(emit, "text, run", text.addr, text.size, true);
     if (R_SUCCEEDED(svcQueryMemory(&ro, &page_info, text.addr + text.size)) && ro.size >= 64 * kPageSize) {
-        scattered.clear();
-        grouped.clear();
-        CodeAddresses(ro.addr, ro.size, false, scattered, grouped);
-        Shuffle(scattered);
-        Shuffle(grouped);
-        const double f = ChaseNs(scattered.data(), scattered.size()), n = ChaseNs(grouped.data(), grouped.size());
-        EmitPair(emit, "read-only data", f, n, scattered.size(), grouped.size());
+        CodeRace(emit, "read-only data", ro.addr, ro.size, false);
         // ssasr-nx (2026-11-27, loads batch L24): the data and bss after it (on blocks with ssasr_code_blocks_data).
         // The first writable region after the read-only data: the relocation part (.init_array, .data.rel.ro, .got,
         // read-only after start) can lie between them (loadsE's census race printed no line: it took that part).
@@ -1209,15 +1582,7 @@ extern "C" void RexGmLatencyTest(void (*emit)(const char*)) {
                         (rw.perm & Perm_Rw) != Perm_Rw;
              ++k)
             at = rw.addr + rw.size;
-        if ((rw.perm & Perm_Rw) == Perm_Rw && rw.size >= 64 * kPageSize) {
-            scattered.clear();
-            grouped.clear();
-            CodeAddresses(rw.addr, rw.size, false, scattered, grouped);
-            Shuffle(scattered);
-            Shuffle(grouped);
-            const double f2 = ChaseNs(scattered.data(), scattered.size()), n2 = ChaseNs(grouped.data(), grouped.size());
-            EmitPair(emit, "data and bss", f2, n2, scattered.size(), grouped.size());
-        }
+        if ((rw.perm & Perm_Rw) == Perm_Rw && rw.size >= 64 * kPageSize) CodeRace(emit, "data and bss", rw.addr, rw.size, false);
     }
     // ssasr-nx (2026-11-27, the 2 MB follow-up; loads batch L80: 72 % of the game thread's heap samples in one 2.2 MB
     // region, the guest register context and the hot host structures): the host heap's own mapping, from the region
@@ -1235,16 +1600,10 @@ extern "C" void RexGmLatencyTest(void (*emit)(const char*)) {
                 lo = std::max<u64>(heap.addr, (at - std::min<u64>(at - heap.addr, kWindow / 2)) & ~u64(kPageSize - 1));
                 size = std::min<u64>(kWindow, heap.addr + heap.size - lo);
             }
-            scattered.clear();
-            grouped.clear();
-            CodeAddresses(lo, size, false, scattered, grouped);
-            Shuffle(scattered);
-            Shuffle(grouped);
-            const double f3 = ChaseNs(scattered.data(), scattered.size()), n3 = ChaseNs(grouped.data(), grouped.size());
             char what[96];
             snprintf(what, sizeof(what), "host heap (type %u, %llu MB region, %llu MB of it)", unsigned(heap.type),
                      static_cast<unsigned long long>(heap.size >> 20), static_cast<unsigned long long>(size >> 20));
-            EmitPair(emit, what, f3, n3, scattered.size(), grouped.size());
+            CodeRace(emit, what, lo, size, false);
         }
     }
 }

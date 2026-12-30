@@ -19,12 +19,18 @@
 #include <thread>
 #include <vector>
 
+#include <rex/cvar.h>
 #include <rex/kernel/xam/keyboard_rules.h>
 #include <rex/logging.h>
 #include <rex/string.h>
 
 #if REX_PLATFORM_SWITCH
 #include <switch.h>
+
+// Port 1033 (burnout-nx): keyboard_rules.h.
+REXCVAR_DEFINE_BOOL(switch_keyboard_numpad_digits_only, true, "Kernel",
+                    "Switch: the system keyboard is a number pad only for a field that takes no letters. false: for every "
+                    "field that takes digits, a name with digits too, as before");
 
 // Port 717 (FNV-NX v1.1, its 6b932cf: the hard freeze at the name entry): the renderer pauses its presents while the
 // keyboard applet has the display (present.cpp, renut_keyboard_pause_present). Weak: a build without that renderer
@@ -43,9 +49,7 @@ namespace {
 
 // The Xbox 360 keyboard's flags that change the Switch keyboard (XDK xbox.h VKBD_*). The rest (the language sets,
 // VKBD_HIGHLIGHT_TEXT, VKBD_SELECT_OK) have no Switch counterpart: the system's keyboard follows its own language.
-constexpr uint32_t kVkbdLatinPhone = 0x00000008;
 constexpr uint32_t kVkbdLatinIpAddress = 0x00000010;
-constexpr uint32_t kVkbdLatinNumeric = 0x00000020;
 constexpr uint32_t kVkbdLatinPassword = 0x00000080;
 
 // swkbd draws a one-line field with the header and sub text only up to 32 characters; longer, it draws a box and
@@ -100,7 +104,7 @@ SwitchKeyboardResult ShowSwitchKeyboard(const std::u16string& title, const std::
   }
   // QWERTY (the system's language variant), cursor at the end, blurred game behind it.
   swkbdConfigMakePresetDefault(&kbd);
-  if (flags & (kVkbdLatinNumeric | kVkbdLatinPhone | kVkbdLatinIpAddress)) {
+  if (KeyboardNumberPad(flags, REXCVAR_GET(switch_keyboard_numpad_digits_only))) {  // port 1033
     swkbdConfigSetType(&kbd, SwkbdType_NumPad);
     if (flags & kVkbdLatinIpAddress) {
       swkbdConfigSetLeftOptionalSymbolKey(&kbd, ".");

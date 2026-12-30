@@ -481,9 +481,7 @@ namespace plume {
         case RenderHeapType::READBACK:
             return D3D12_HEAP_TYPE_READBACK;
         case RenderHeapType::GPU_UPLOAD:
-            // nfsmw-nx (gears-nx's fix): D3D12_HEAP_TYPE_GPU_UPLOAD (5) is in Windows SDK 10.0.26100's d3d12.h; this PC has
-            // 10.0.22621.
-            return static_cast<D3D12_HEAP_TYPE>(5);
+            return static_cast<D3D12_HEAP_TYPE>(5);  // D3D12_HEAP_TYPE_GPU_UPLOAD, not in Windows SDK 22621 (port 1246, nfsmw-nx)
         default:
             assert(false && "Unknown heap type.");
             return D3D12_HEAP_TYPE_DEFAULT;

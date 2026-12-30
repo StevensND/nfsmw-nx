@@ -24,10 +24,17 @@ namespace detail {
 extern uint8_t g_backend_plus1;  // the backend + 1 once resolved
 Backend LatchBackend();
 }  // namespace detail
+#if defined(PLUME_DEKO3D) && BANJO_SWITCH_NO_VULKAN
+// Port 1491 (host code round, 2026-12-27): deko3d is the only back end of a Switch build without the Vulkan driver
+// (ResolveBackend, backend.cpp), so every IsDeko3D() / IsVulkan() is known where it stands, and plume's Vulkan is not
+// linked. CreateRenderInterface still says it when renut_gpu_backend asks for another.
+constexpr Backend ActiveBackend() { return Backend::Deko3D; }
+#else
 inline Backend ActiveBackend() {
   const uint8_t b = detail::g_backend_plus1;
   return b ? static_cast<Backend>(b - 1) : detail::LatchBackend();
 }
+#endif
 inline bool IsVulkan() { return ActiveBackend() == Backend::Vulkan; }
 // banjo-nx: the deko3d back end.
 inline bool IsDeko3D() { return ActiveBackend() == Backend::Deko3D; }
@@ -104,6 +111,12 @@ std::unique_ptr<plume::RenderShader> CreateHostShader(plume::RenderDevice *devic
 #define RENUT_HOST_SHADER(stem)                                                    \
   ::renut::gpu::HostShaderBlob {                                                   \
     g_##stem##_spirv, sizeof(g_##stem##_spirv), g_##stem##_dxil, sizeof(g_##stem##_dxil) \
+  }
+#elif defined(PLUME_DEKO3D) && BANJO_SWITCH_NO_VULKAN
+// Port 1491: deko3d is the only back end (ActiveBackend above): the SPIR-V is not named, so it is not in the program.
+#define RENUT_HOST_SHADER(stem)                                                    \
+  ::renut::gpu::HostShaderBlob {                                                   \
+    nullptr, 0, nullptr, 0, g_##stem##_deko3d, sizeof(g_##stem##_deko3d)           \
   }
 #elif defined(PLUME_DEKO3D)
 // banjo-nx: and "host_shaders/<stem>.deko3d.h" (tools/deko3d_host_shader.py) for the deko3d back end.

@@ -16,6 +16,15 @@
 // targets are temporaries (rN, ps, p0), and anything that fetches, loads, kills, writes an output or the address
 // register, takes a derivative or indexes keeps its branch (the block stays as written; blocks inside it are still
 // converted). At most kMaxStatements statements per converted block, as banjo-nx's pixel shader rule.
+//
+// Port 1142 (tw2de_nx, recomp-nx's 37aaa4f72, from its mf2_nx, 2026-12-26): inside an `if (p0)` (`if (!p0)`) that keeps its
+// branch the predicate is known until something sets p0: a block on the same predicate always runs (its statements as written,
+// in a plain block: no select, no branch), one on the other never does (left out). Exact: the branch would have gone that way.
+// In mf2_nx's SSAO each of eight taps stood in its own `if (p0)` inside one branch, so they could not be issued together: 1.53
+// -> 0.98 ms on the console, by its author. Unlike the peer's: a do-while's `} while (...);` closes its block (a block on p0
+// with such a loop ended too late, and what followed it would have been taken for known), any assignment of p0 on a line
+// counts, and a text whose braces do not pair up line by line is left as it was. RENUT_RECOMP_PRED_KNOWN=0 in the translator's
+// environment turns it off (the text as before).
 #pragma once
 
 #include <atomic>
@@ -30,8 +39,18 @@ namespace banjo_pred_select {
 
 constexpr size_t kMaxStatements = 12;
 
-// Blocks converted, over every shader of the run (main.cpp prints it), and memory fetches among their statements.
-inline std::atomic<size_t> g_blocks{0}, g_fetches{0};
+// Blocks converted, over every shader of the run (main.cpp prints it), memory fetches among their statements, and blocks
+// whose predicate was known (port 1142).
+inline std::atomic<size_t> g_blocks{0}, g_fetches{0}, g_known{0};
+
+// Port 1142's switch.
+inline bool KnownAllowed() {
+    static const bool on = [] {
+        const char *off = std::getenv("RENUT_RECOMP_PRED_KNOWN");
+        return !(off && off[0] == '0');
+    }();
+    return on;
+}
 
 inline std::string_view Trim(std::string_view s) {
     const size_t b = s.find_first_not_of(" \t\r");
@@ -139,7 +158,7 @@ inline void ParseLevel(const std::vector<std::string_view> &lines, size_t &i, st
                        std::string *closeLine) {
     while (i < lines.size()) {
         const std::string_view t = Trim(lines[i]);
-        if (t == "}" && inGroup) {
+        if ((t == "}" || t.substr(0, 8) == "} while ") && inGroup) {  // (port 1142: a do-while's end too)
             if (closeLine)
                 *closeLine = std::string(lines[i]);
             ++i;
@@ -203,10 +222,54 @@ inline std::string IndentOf(const std::string &line) {
                                                                               : line.find_first_not_of('\t'));
 }
 
+// Port 1142: whether a line assigns p0 (`p0 = ...`, anywhere on it; not a comparison).
+inline bool LineSetsP0(std::string_view t) {
+    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    for (size_t k = t.find("p0"); k != std::string_view::npos; k = t.find("p0", k + 1)) {
+        if ((k && word(t[k - 1])) || (k + 2 < t.size() && word(t[k + 2])))
+            continue;
+        size_t e = k + 2;
+        while (e < t.size() && (t[e] == ' ' || t[e] == '\t'))
+            ++e;
+        if (e < t.size() && std::strchr("&|^", t[e]) && e + 1 < t.size() && t[e + 1] == '=')
+            return true;
+        if (e < t.size() && t[e] == '=' && !(e + 1 < t.size() && t[e + 1] == '='))
+            return true;
+    }
+    return false;
+}
+
+// Port 1142: whether a statement of the node (or of a block in it) sets p0.
+inline bool SetsP0(const Node &n) {
+    if (n.kind == Node::Raw)
+        return LineSetsP0(n.line);
+    if (LineSetsP0(n.closeLine))
+        return true;
+    for (const Node &c : n.children)
+        if (SetsP0(c))
+            return true;
+    return false;
+}
+
+// Port 1142: whether every block was closed and no other line opens or closes one, so the tree is the text's.
+inline bool Balanced(const std::vector<Node> &nodes) {
+    for (const Node &n : nodes) {
+        if (n.kind == Node::Raw) {
+            if (n.line.find_first_of("{}") != std::string::npos)
+                return false;
+        } else if (n.closeLine.empty() || !Balanced(n.children)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct Emitter {
     std::string out;
     size_t next = 0;
     size_t blocks = 0;
+    bool useKnown = false;  // port 1142
+    size_t known = 0;       // blocks whose predicate was known (written plain or left out)
 
     // A convertible block, with the predicate of the converted block around it ('outer'; empty at a real branch).
     void Converted(const Node &b, const std::string &outer) {
@@ -236,8 +299,11 @@ struct Emitter {
         ++blocks;
     }
 
-    void Emit(const std::vector<Node> &nodes) {
+    // 'pred' (port 1142): the predicate known to hold here (1: p0, -1: !p0, 0: neither), inside a block that kept its branch.
+    void Emit(const std::vector<Node> &nodes, int pred = 0) {
         for (const Node &n : nodes) {
+            if (pred != 0 && SetsP0(n))
+                pred = 0;  // from this node on, and in it (a loop comes back to its start), p0 may be anything
             switch (n.kind) {
             case Node::Raw:
                 out += n.line;
@@ -245,15 +311,24 @@ struct Emitter {
                 break;
             case Node::Group:
                 out += n.openLine + "\n";
-                Emit(n.children);
+                Emit(n.children, pred);
                 out += n.closeLine + "\n";
                 break;
             case Node::PredBlock:
+                if (pred != 0 && !n.keep) {
+                    ++known;
+                    if (pred == (n.negated ? -1 : 1)) {  // always runs; else never, and is left out
+                        out += n.openLine + "\n";
+                        Emit(n.children, pred);
+                        out += n.closeLine + "\n";
+                    }
+                    break;
+                }
                 if (ConvertibleStatements(n) != SIZE_MAX) {
                     Converted(n, std::string());
                 } else {
                     out += n.line + "\n" + n.openLine + "\n";
-                    Emit(n.children);
+                    Emit(n.children, useKnown ? (n.negated ? -1 : 1) : 0);
                     out += n.closeLine + "\n";
                 }
                 break;
@@ -287,7 +362,9 @@ inline size_t Flatten(std::string &hlsl) {
     size_t i = 0;
     ParseLevel(lines, i, nodes, false, nullptr);
     Emitter e;
+    e.useKnown = KnownAllowed() && Balanced(nodes);
     e.Emit(nodes);
+    g_known.fetch_add(e.known, std::memory_order_relaxed);
     if (!trailingNewline && !e.out.empty() && e.out.back() == '\n')
         e.out.pop_back();
     hlsl.replace(bodyStart, std::string::npos, e.out);

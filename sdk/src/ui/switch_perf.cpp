@@ -39,7 +39,11 @@
  * libraries, and the wrappers have to be defined before libnx.a enters the link.
  */
 
+#include <rex/cold_sort.h>  // port 1499
+#include <rex/helper_rest.h>  // port 1733
 #include <rex/sys_counters.h>  // game-code batch 4, idea 260
+#include <rex/table_at_need.h>  // port 1921
+#include <rex/perf/core_idle.h>  // port 1223
 #include <rex/perf/report_interval.h>  // port 792
 #include <algorithm>
 #include <atomic>
@@ -64,8 +68,11 @@ extern "C" unsigned RexSwitchAppCoreMask(void);
 extern "C" bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned long long* at_ticks);
 // nfsmw-nx (its SDK of 08/10, rebase 2026-12-03): a cpuid -2 thread off core 3 alone (core/threading_switch.cpp).
 extern "C" void RexSwitchKeepThreadOffCore3(uint32_t handle);
+#include "rex/ui/stream_core_rule.h"  // port 1249
+#include "rex/ui/thread_blocks_rule.h"  // port 1261
 #include "rex/ui/switch_saltynx.h"
 #include "rex/ui/switch_sysclk.h"
+extern "C" void RexSwitchSampleEveryCoreIdle(void);  // port 1223
 
 extern "C" {
 void _start(void);
@@ -85,6 +92,7 @@ Result __real_threadClose(Thread* t);
 Result __real_nvFenceWait(NvFence* f, s32 timeout_us);
 Result __real_nvGpuChannelKickoff(NvGpuChannel* c);
 Result __real_nvMapCreate(NvMap* m, void* cpu_addr, u32 size, u32 align, NvKind kind, bool is_cpu_cacheable);
+void __real_nvMapClose(NvMap* m);  // port 1280
 Result __real_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size, iova_t iova);
 Result __real_nvioctlNvhostAsGpu_MapBufferEx(u32 fd, u32 flags, u32 kind, u32 nvmap_handle, u32 page_size,
                                              u64 buffer_offset, u64 mapping_size, u64 input_offset, u64* offset);
@@ -100,7 +108,8 @@ Result __real_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affini
 // banjo-nx (as futari-nx): declared here rather than through rex/cvar.h (this file is built without fmt's include path).
 // Game-code batch 4, idea 260: rex/sys_counters.h.
 namespace rex::syscount {
-std::atomic<bool> g_switch_counting{true};
+REX_IN_PROGRAM std::atomic<bool> g_switch_counting{true};
+REX_IN_PROGRAM std::atomic<bool> g_frame_reports{true};  // port 1696
 }  // namespace rex::syscount
 
 namespace rex::cvar {
@@ -181,13 +190,15 @@ std::string ReportPath() {
   return std::string(RexSwitchLogDir()) + "rex_profile.log";
 }
 
-struct Slot {
+// Port 1690 (host code round, 2026-12-27): alignas: the sleeps' counts, which the thread writes at every sleep, lie on a line that no other
+// thread writes to.
+struct alignas(64) Slot {
   std::atomic<u32> handle{0};
   char name[32]{};
   // Only the profiler thread touches these:
   u32 seen = 0;
   u64 last_ticks = 0;
-  bool busy = true;
+  bool idle = false;  // (port 1928: this way round all first values are zero, and the 41 KB of slots are .bss, not bytes of the NRO)
   double cpu = 0.0;
   // sasrt-nx (2026-11-09; port 58, the guest threads' 16 MB host stacks: ~500 MB of heap in SASRT): the deepest the
   // sampled sp has been below the top of its stack mapping (svcQueryMemory of sp), since the slot's thread registered.
@@ -195,7 +206,9 @@ struct Slot {
   // blur-nx (2026-11-13, M-44 of Blur's docs/cpu-moonshots-50-1113.md; the census of #34 in docs/cpu-near-exact-50-1113.md):
   // the thread's svcSleepThread calls by kind, written by the thread itself (its slot found once, a thread_local), read
   // by the report: yields (0, -1, -2), short sleeps (up to 1 ms) and the ticks spent inside them, longer sleeps.
-  std::atomic<u64> yields{0}, sleeps{0}, sleep_ticks{0}, long_sleeps{0};
+  // Port 1690: the only count of them: the "libnx per second" line's sleeps are these summed over the slots. (zeros: svcSleepThread(0).)
+  alignas(64) std::atomic<u64> sleeps{0};
+  std::atomic<u64> sleep_ticks{0}, long_sleeps{0}, zeros{0}, yields{0};
   u64 last_yields = 0, last_sleeps = 0, last_sleep_ticks = 0, last_long = 0;  // the profiler thread's
   double yields_s = 0.0, sleeps_s = 0.0, sleep_ms = 0.0, long_s = 0.0;
 };
@@ -341,7 +354,7 @@ struct WindowHitch {
 };
 WindowHitch g_hitches[kMaxHitches];
 std::atomic<u32> g_num_hitches{0};
-Sample g_samples[kMaxSamples];
+rex::TableAtNeed<Sample, kMaxSamples> g_samples;  // port 1921: 3.75 MB, made when the stacks are sampled (ReportMain's start)
 size_t g_sample_count = 0;
 
 // blur-nx (2026-11-13, cycle 3, M-39's kind: Blur's docs/cpu-moonshots-50-1113.md): the counters in kCounterShards sets
@@ -416,6 +429,8 @@ inline Calls& CallsOf(unsigned id) {
 // with the title's switch_perf_count_calls = false (read by ProfilerMain after its warm-up; counted until then): a
 // shipping config that reads no reports skips a clock read and two atomics per kick, mapping, cache clean and yield.
 std::atomic<bool> g_count_calls{true};
+// Port 1280: the NvMaps alive now, and the most there were.
+std::atomic<u32> g_nvmaps_alive{0}, g_nvmaps_most{0};
 
 inline void Note(unsigned id, u64 from, u64 bytes = 0) {
   if (!g_count_calls.load(std::memory_order_relaxed)) return;
@@ -509,6 +524,10 @@ void LimitOfMapping(u64* used_mb, u64* cap_mb, u64* process_mb, u64* total_mb) {
 u64 g_base = 0, g_text_lo = 0, g_text_hi = 0;
 Thread g_thread;
 
+u64 YieldsOf(const Slot& s) {  // (0, -1 and -2 together, as the thread's line in the report has them)
+  return s.zeros.load(std::memory_order_relaxed) + s.yields.load(std::memory_order_relaxed);
+}
+
 void Register(Handle h) {
   if (!h) {
     return;
@@ -518,7 +537,7 @@ void Register(Handle h) {
     if (s.handle.compare_exchange_strong(expected, h)) {
       s.name[0] = 0;
       s.stack_deepest.store(0, std::memory_order_relaxed);  // port 58
-      s.last_yields = s.yields.load(std::memory_order_relaxed);  // blur-nx (M-44): a reused slot's counts go on
+      s.last_yields = YieldsOf(s);  // blur-nx (M-44): a reused slot's counts go on
       s.last_sleeps = s.sleeps.load(std::memory_order_relaxed);
       s.last_sleep_ticks = s.sleep_ticks.load(std::memory_order_relaxed);
       s.last_long = s.long_sleeps.load(std::memory_order_relaxed);
@@ -570,7 +589,7 @@ struct Count {
 };
 
 std::vector<Count> Histogram(std::vector<u64>& addrs) {
-  std::sort(addrs.begin(), addrs.end());
+  rex::ColdSort(addrs.begin(), addrs.end());
   std::vector<Count> out;
   for (u64 a : addrs) {
     if (out.empty() || out.back().addr != a) {
@@ -579,7 +598,7 @@ std::vector<Count> Histogram(std::vector<u64>& addrs) {
       ++out.back().n;
     }
   }
-  std::sort(out.begin(), out.end(), [](const Count& x, const Count& y) { return x.n > y.n; });
+  rex::ColdSort(out.begin(), out.end(), [](const Count& x, const Count& y) { return x.n > y.n; });
   return out;
 }
 
@@ -683,8 +702,8 @@ void AddressCensus(FILE* f, const std::vector<Sample>& samples, const std::vecto
       std::fprintf(f, "\n== addresses at the sampled loads and stores (switch_profile_addresses) ==\n");
       header = true;
     }
-    std::sort(pages.begin(), pages.end());
-    std::sort(blocks.begin(), blocks.end());
+    rex::ColdSort(pages.begin(), pages.end());
+    rex::ColdSort(blocks.begin(), blocks.end());
     const size_t npages = size_t(std::unique(pages.begin(), pages.end()) - pages.begin());
     const size_t nblocks = size_t(std::unique(blocks.begin(), blocks.end()) - blocks.begin());
     const Slot& s = g_slots[i];
@@ -703,7 +722,7 @@ void AddressCensus(FILE* f, const std::vector<Sample>& samples, const std::vecto
     for (u32 r = 0; r < 256; ++r) {
       if (regions[r]) top.push_back({regions[r], r});
     }
-    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    rex::ColdSort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     std::fprintf(f, "   guest 16 MB regions (%zu):", top.size());
     for (size_t k = 0; k < top.size() && k < 16; ++k) {
       std::fprintf(f, " %08X %.1f%%", top[k].second << 24, double(top[k].first) * 100.0 / double(mem));
@@ -713,7 +732,7 @@ void AddressCensus(FILE* f, const std::vector<Sample>& samples, const std::vecto
     for (u32 r = 0; r < 256; ++r) {
       if (sets[r]) top.push_back({sets[r], r});
     }
-    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    rex::ColdSort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     std::fprintf(f, "   L1 sets used %zu of 256; the most in one set:", top.size());
     for (size_t k = 0; k < top.size() && k < 8; ++k) {
       std::fprintf(f, " %u (set %02X)", top[k].first, top[k].second);
@@ -733,7 +752,7 @@ void AddressCensus(FILE* f, const std::vector<Sample>& samples, const std::vecto
           lines.push_back({line, 1});
         }
       }
-      std::sort(lines.begin(), lines.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+      rex::ColdSort(lines.begin(), lines.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
       std::fprintf(f, "   module lines (%zu):", lines.size());
       for (size_t k = 0; k < lines.size() && k < 16; ++k) {
         std::fprintf(f, " %u image+0x%" PRIx64 ";", lines[k].second, lines[k].first << 6);
@@ -766,7 +785,7 @@ void AddressCensus(FILE* f, const std::vector<Sample>& samples, const std::vecto
         ++it->samples;
         if ((m->ea_kind & 3) == kAccLoad) ++it->loads;
       }
-      std::sort(regs.begin(), regs.end(), [](const Region& a, const Region& b) { return a.samples > b.samples; });
+      rex::ColdSort(regs.begin(), regs.end(), [](const Region& a, const Region& b) { return a.samples > b.samples; });
       u32 uncached = 0, device = 0;
       for (const Region& r : regs) {
         if (r.attr & MemAttr_IsUncached) uncached += r.samples;
@@ -846,7 +865,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     if (s.seen != h) {  // new thread: no interval yet
       s.seen = h;
       s.last_ticks = ticks;
-      s.busy = true;
+      s.idle = false;
       s.cpu = 0.0;
       continue;
     }
@@ -854,7 +873,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     s.last_ticks = ticks;
     {  // blur-nx (2026-11-13, M-44): the thread's sleeps and yields in the interval
       const double seconds = double(elapsed_ticks) / double(armGetSystemTickFreq());
-      const u64 y = s.yields.load(std::memory_order_relaxed), n = s.sleeps.load(std::memory_order_relaxed);
+      const u64 y = YieldsOf(s), n = s.sleeps.load(std::memory_order_relaxed);
       const u64 t = s.sleep_ticks.load(std::memory_order_relaxed), l = s.long_sleeps.load(std::memory_order_relaxed);
       s.yields_s = double(y - s.last_yields) / seconds;
       s.sleeps_s = double(n - s.last_sleeps) / seconds;
@@ -871,10 +890,10 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
      * All threads are sampled, including those that use no CPU. In a hang caused by
      * a wait, the thread that matters is exactly that one: the stopped one.
      */
-    s.busy = true;
+    s.idle = false;
     order.push_back(i);
   }
-  std::sort(order.begin(), order.end(),
+  rex::ColdSort(order.begin(), order.end(),
             [](size_t a, size_t b) { return g_slots[a].cpu > g_slots[b].cpu; });
 
   FILE* f = g_write_reports ? std::fopen(ReportPath().c_str(), "a") : nullptr;  // banjo-nx (port 230)
@@ -958,29 +977,31 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   {
     static bool started = false;
     static bool has_clkrst = false;
-    static ClkrstSession sessions[3]{};
     static u64 cores_mask = 0;
     if (!started) {
       started = true;
       if (R_FAILED(svcGetInfo(&cores_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
         cores_mask = 0;
       }
-      if (R_SUCCEEDED(clkrstInitialize())) {
-        static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
-        has_clkrst = true;
-        for (unsigned i = 0; i < 3; ++i) {
-          if (R_FAILED(clkrstOpenSession(&sessions[i], modules[i], 3))) {
-            has_clkrst = false;
-          }
-        }
-      }
     }
     u32 hz[3] = {0, 0, 0};
-    if (has_clkrst) {
+    if (R_SUCCEEDED(clkrstInitialize())) {
+      static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+      has_clkrst = true;
       for (unsigned i = 0; i < 3; ++i) {
-        clkrstGetClockRate(&sessions[i], &hz[i]);
+        static ClkrstSession session{};
+        if (R_SUCCEEDED(clkrstOpenSession(&session, modules[i], 3))) {
+          clkrstGetClockRate(&session, &hz[i]);
+          clkrstCloseSession(&session);
+        }
+        else {
+          has_clkrst = false;
+          break;
+        }
       }
+      clkrstExit();
     }
+    else has_clkrst = false;
     unsigned cores = 0;
     for (unsigned i = 0; i < 64; ++i) {
       cores += unsigned((cores_mask >> i) & 1);
@@ -989,20 +1010,22 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     // 70 degrees and Erista gets there before Mariko: without this, "it is slow" cannot be told apart
     // from "it is hot". On the OLED model the board sensor reads wrong, because it sits next to the
     // charging IC.
-    static bool ts_started = false;
     static bool has_ts = false;
-    static TsSession ts_soc{}, ts_board{};
-    if (!ts_started) {
-      ts_started = true;
-      if (R_SUCCEEDED(tsInitialize())) {
-        has_ts = R_SUCCEEDED(tsOpenSession(&ts_soc, TsDeviceCode_LocationExternal)) &&
-                 R_SUCCEEDED(tsOpenSession(&ts_board, TsDeviceCode_LocationInternal));
-      }
-    }
+    static TsSession ts{};
     float degrees_soc = 0.0f, degrees_board = 0.0f;
-    if (has_ts) {
-      tsSessionGetTemperature(&ts_soc, &degrees_soc);
-      tsSessionGetTemperature(&ts_board, &degrees_board);
+    if (R_SUCCEEDED(tsInitialize())) {
+      if (R_SUCCEEDED(tsOpenSession(&ts, TsDeviceCode_LocationExternal))) {
+        tsSessionGetTemperature(&ts, &degrees_soc);
+        tsSessionClose(&ts);
+        if (R_SUCCEEDED(tsOpenSession(&ts, TsDeviceCode_LocationInternal))) {
+          tsSessionGetTemperature(&ts, &degrees_board);
+          tsSessionClose(&ts);
+          has_ts = true;
+        }
+        else has_ts = false;
+      }
+      else has_ts = false;
+      tsExit();  // the service too (tsInitialize counts its users): one was left open at each report
     }
     std::fprintf(f,
                  "     clocks: CPU %.1f MHz, GPU %.1f MHz, memory %.1f MHz%s | process cores %u "
@@ -1027,6 +1050,21 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
         last_at = at;
       }
     }
+    // Port 1223 (fh1-nx's idea): every core, read by this thread just before the report.
+    {
+      static rex::CoreIdle cores_idle[4];
+      std::string line;
+      for (int core = 0; core < 4; ++core) {
+        unsigned long long idle = 0, at = 0;
+        if (!RexSwitchCoreIdleSample(core, &idle, &at)) continue;
+        const double share = cores_idle[core].Take(idle, at);
+        if (share < 0.0) continue;
+        char part[32];
+        std::snprintf(part, sizeof(part), "%s%d: %.1f%%", line.empty() ? "" : ", ", core, share);
+        line += part;
+      }
+      if (!line.empty()) std::fprintf(f, "     cores idle: %s\n", line.c_str());
+    }
   }
   // libnx calls: per second, with the ms per second the calling threads spend inside.
   {
@@ -1039,6 +1077,15 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
         vt += shard.calls[i].ticks.load(std::memory_order_relaxed);
         vb += shard.calls[i].bytes.load(std::memory_order_relaxed);
       }
+      // Port 1690: the sleeps are counted in the threads' slots (a slot keeps its counts when its thread ends), and in the sets for a
+      // thread that has none. The time in them is printed for the short ones alone.
+      if (i >= kSleep0 && i <= kSleepLong) {
+        for (const Slot& s : g_slots) {
+          vn += (i == kSleep0 ? s.zeros : i == kSleepYield ? s.yields : i == kSleepShort ? s.sleeps : s.long_sleeps)
+                    .load(std::memory_order_relaxed);
+          if (i == kSleepShort) vt += s.sleep_ticks.load(std::memory_order_relaxed);
+        }
+      }
       n[i] = double(vn - last[i][0]) / seconds;
       ms[i] = double(vt - last[i][1]) * 1000.0 / double(tick_freq) / seconds;
       mb[i] = double(vb - last[i][2]) / 1048576.0 / seconds;
@@ -1049,12 +1096,13 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     std::fprintf(f,
                  "     libnx per second (calls and ms inside): fences queried %.0f (%.1f ms), waited %.0f "
                  "(%.1f ms) | kickoff %.0f (%.1f ms) | NvMap new %.1f cached (%.1f MB) and %.1f uncached "
-                 "(%.1f MB), %.1f ms | GPU addresses %.1f (%.1f ms), mappings %.1f (%.1f MB, %.1f ms) | "
+                 "(%.1f MB), %.1f ms, %u alive (most %u) | GPU addresses %.1f (%.1f ms), mappings %.1f (%.1f MB, %.1f ms) | "
                  "armDCacheClean %.0f (%.1f MB, %.1f ms) | window queue %.1f (%.1f ms), dequeue buffer %.1f "
                  "(%.1f ms) | svcSleepThread: 0 %.0f, yield %.0f, up to 1 ms %.0f (%.1f ms), more %.0f\n",
                  n[kFenceQuery], ms[kFenceQuery], n[kFenceWait], ms[kFenceWait], n[kKickoff],
                  ms[kKickoff], n[kNvMapCached], mb[kNvMapCached], n[kNvMapNoCache], mb[kNvMapNoCache],
-                 ms[kNvMapCached] + ms[kNvMapNoCache], n[kReserveAddress], ms[kReserveAddress],
+                 ms[kNvMapCached] + ms[kNvMapNoCache], g_nvmaps_alive.load(std::memory_order_relaxed),
+                 g_nvmaps_most.load(std::memory_order_relaxed), n[kReserveAddress], ms[kReserveAddress],
                  n[kMappingGpu], mb[kMappingGpu], ms[kMappingGpu], n[kCacheClean], mb[kCacheClean], ms[kCacheClean],
                  n[kQueueBuffer], ms[kQueueBuffer], n[kDequeueBuffer], ms[kDequeueBuffer], n[kSleep0],
                  n[kSleepYield], n[kSleepShort], ms[kSleepShort], n[kSleepLong]);
@@ -1068,12 +1116,12 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                "%.0f, %.0f mismatches | critical-section host waits %.0f | signals with nobody blocked (no wake "
                "syscall, thread_signal_skip_idle) %.0f | in the window (port 405): event releases taken by a thread "
                "that began waiting after them %.0f (thread_event_pulse_exact's case), PulseEvent %.0f, "
-               "SignalObjectAndWait on an event %.0f\n",
+               "SignalObjectAndWait on an event %.0f | notifies with nobody waiting (no call, port 1698) %.0f per second\n",
                delta(40) / seconds, delta(41) / seconds, delta(42) / seconds, delta(43) / seconds,
                delta(44) / seconds, delta(45) / seconds, delta(46) / seconds, delta(47) / seconds,
                delta(48) / seconds, delta(49) / seconds, delta(50) / seconds, delta(51) / seconds,
                delta(52) / seconds, delta(53) / seconds, delta(54) / seconds, delta(55) / seconds,
-               delta(56) / seconds, delta(60), delta(61), delta(62));
+               delta(56) / seconds, delta(60), delta(61), delta(62), delta(63) / seconds);
   if (frames > 0) {
     std::fprintf(f,
                  "     per frame: %.0f draws | scissor %.1f screens | %.1f submits | "
@@ -1095,9 +1143,9 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     counters_last[i] = counters_now[i];
   }
 
-  std::vector<Sample> samples(g_samples, g_samples + g_sample_count);
+  std::vector<Sample> samples(g_samples.Made(), g_samples.Made() + g_sample_count);  // (none made: 0 of them)
   g_sample_count = 0;
-  std::sort(samples.begin(), samples.end(),
+  rex::ColdSort(samples.begin(), samples.end(),
             [](const Sample& a, const Sample& b) { return a.slot < b.slot; });
 
   // What each thread was doing during the long frames of this interval.
@@ -1105,7 +1153,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     const u32 nt = std::min<u32>(g_num_hitches.exchange(0), kMaxHitches);
     if (nt && !samples.empty()) {
       std::vector<WindowHitch> v(g_hitches, g_hitches + nt);
-      std::sort(v.begin(), v.end(), [](const WindowHitch& a, const WindowHitch& b) { return a.start < b.start; });
+      rex::ColdSort(v.begin(), v.end(), [](const WindowHitch& a, const WindowHitch& b) { return a.start < b.start; });
       double ms_total = 0.0;
       for (const WindowHitch& w : v) {
         ms_total += double(w.end - w.start) * 1000.0 / double(tick_freq);
@@ -1114,7 +1162,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
         auto it = std::upper_bound(v.begin(), v.end(), t, [](u64 x, const WindowHitch& w) { return x < w.start; });
         return it != v.begin() && t <= (it - 1)->end;
       };
-      std::fprintf(f, "\n== during the hitches: %u frames over 45 ms (%.0f ms in total) ==\n", nt, ms_total);
+      std::fprintf(f, "\n== during the hitches: %u long frames (%.0f ms in total) ==\n", nt, ms_total);
       for (size_t i : order) {
         std::vector<u64> pcs;
         std::vector<const Sample*> all;
@@ -1142,7 +1190,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
           PrintAddr(f, h[k].addr);
           std::fputc('\n', f);
         }
-        std::sort(all.begin(), all.end(), [](const Sample* a, const Sample* b) {
+        rex::ColdSort(all.begin(), all.end(), [](const Sample* a, const Sample* b) {
           return std::memcmp(a->frames, b->frames, sizeof(a->frames)) < 0;
         });
         std::vector<std::pair<const Sample*, u32>> stack_groups;
@@ -1153,7 +1201,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
             ++stack_groups.back().second;
           }
         }
-        std::sort(stack_groups.begin(), stack_groups.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        rex::ColdSort(stack_groups.begin(), stack_groups.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
         for (size_t k = 0; k < stack_groups.size() && k < 10; ++k) {
           std::fprintf(f, "   %5.1f%%  stack", double(stack_groups[k].second) * 100.0 / double(all.size()));
           for (size_t j = 0; j < kFrames && stack_groups[k].first->frames[j]; ++j) {
@@ -1256,7 +1304,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     for (auto it = lo; it != hi; ++it) {
       by_stack.push_back(&*it);
     }
-    std::sort(by_stack.begin(), by_stack.end(), [](const Sample* a, const Sample* b) {
+    rex::ColdSort(by_stack.begin(), by_stack.end(), [](const Sample* a, const Sample* b) {
       return std::memcmp(a->frames, b->frames, sizeof(a->frames)) < 0;
     });
     struct StackCount {
@@ -1272,7 +1320,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
         ++stacks.back().n;
       }
     }
-    std::sort(stacks.begin(), stacks.end(),
+    rex::ColdSort(stacks.begin(), stacks.end(),
               [](const StackCount& a, const StackCount& b) { return a.n > b.n; });
     for (size_t k = 0; k < stacks.size() && k < (active ? 30u : 3u); ++k) {
       std::fprintf(f, "   %5.1f%%  stack", double(stacks[k].n) * 100.0 / double(n));
@@ -1304,7 +1352,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
           ++same->n;
         }
       }
-      std::sort(waits.begin(), waits.end(), [](const Wait& a, const Wait& b) { return a.n > b.n; });
+      rex::ColdSort(waits.begin(), waits.end(), [](const Wait& a, const Wait& b) { return a.n > b.n; });
       for (size_t k = 0; k < waits.size() && k < 12; ++k) {
         std::fprintf(f, "   %5.1f%%  wait", double(waits[k].n) * 100.0 / double(n));
         for (size_t j = 0; j < 5 && waits[k].frames[j]; ++j) {
@@ -1362,6 +1410,10 @@ struct TicOverlay {
       }
     }
     if (now - tic < freq) {
+      // nfsmw-nx (2026-12-29): not over a title's own count, published above: Slide sees the game's presents alone, and
+      // with LSFG on the overlay said 30 for the 60 on the screen.
+      if (!RexTitleFramesSliding && !RexTitleFramesLastSecond)
+        rex::ui::switch_saltynx::Slide(now);  // port 1243: the presents of the last second, at every pass
       return;
     }
     const double seconds = double(now - tic) / double(freq);
@@ -1587,6 +1639,8 @@ void ProfilerMain(void*) {
     const std::string value = rex::cvar::GetFlagByName("switch_profile_stacks");
     if (value == "true" || value == "1") sample_stacks = true;
   }
+  const bool no_sample_memory = sample_stacks && !g_samples.Get();  // port 1921
+  if (no_sample_memory) sample_stacks = false;
   g_stacks_active.store(sample_stacks, std::memory_order_relaxed);  // asura-nx (RexSwitchPerfStacksActive)
   {  // port 792: the reports' interval from the last read (default), or from the end of the last report (false)
     const std::string value = rex::cvar::GetFlagByName("switch_profile_exact_interval");
@@ -1621,12 +1675,16 @@ void ProfilerMain(void*) {
   }
   // banjo-nx (2026-11-01, the public build; port 230): rex_profile.log only with logging on (log_level not "off"),
   // or with stack sampling; port 193's copy of the last one only then too.
-  // NFSMW (2026-12-20, issue 18): nor at warn and above, what the players have: a report every 10 s is a write to
-  // the SD card in the middle of a race.
-  const std::string report_level = rex::cvar::GetFlagByName("log_level");
-  g_write_reports =
-      report_level == "info" || report_level == "debug" || report_level == "trace" || sample_stacks;
+  // Port 1157 (tekken6-nx, 2026-12-26): not at log_level "warn", "error" or "critical" either: a report is a write to the SD card
+  // every 10 s during play, and a player's log asks for errors only. With the stack sampling on: always.
+  const std::string log_level = rex::cvar::GetFlagByName("log_level");
+  g_write_reports = sample_stacks || !(log_level == "off" || log_level == "warn" || log_level == "error" || log_level == "critical");
   g_perf_add_on.store(g_write_reports, std::memory_order_relaxed);  // port 459
+  rex::syscount::g_frame_reports.store(g_write_reports || rex::cvar::GetFlagByName("renut_report_pacing_only") == "true",
+                                       std::memory_order_relaxed);  // port 1696
+  // Port 1690 (host code round, 2026-12-27): the wrapped calls' counts are read by the report alone too, so without one they are not made,
+  // whatever switch_perf_count_calls says.
+  if (!g_write_reports) g_count_calls.store(false, std::memory_order_relaxed);
   // Port 193 (TFU-nx's): the last launch's report kept as rex_profile.prev.log, and the build stamp first.
   if (g_write_reports) {
     const std::string prev = std::string(RexSwitchLogDir()) + "rex_profile.prev.log";
@@ -1637,7 +1695,7 @@ void ProfilerMain(void*) {
     std::fprintf(f, "%s\n", RexAppBuildStamp());
     std::fprintf(f, "image 0x%016" PRIx64 ", code up to 0x%016" PRIx64 "\n\n", g_base,
                  g_text_hi);
-    std::fprintf(f, "Stack sampling: %s (%u ms)\n", sample_stacks ? "active" : "disabled",
+    std::fprintf(f, "Stack sampling: %s (%u ms)\n", sample_stacks ? "active" : no_sample_memory ? "no memory for the samples" : "disabled",
                  unsigned(sample_interval_ns / 1000000ULL));
     const FpcrCost fpcr = MeasureFpcrCost(tick_freq);
     std::fprintf(f,
@@ -1655,6 +1713,7 @@ void ProfilerMain(void*) {
 
   // A short first report just to set the starting CPU time.
   u64 report_start = armGetSystemTick();
+  if (g_write_reports) RexSwitchSampleEveryCoreIdle();  // port 1223
   Report(1, tick_freq, counters_last, "startup");
   report_start = armGetSystemTick();
 
@@ -1668,7 +1727,7 @@ void ProfilerMain(void*) {
       rr = (rr + 1) % kMaxThreads;
       Slot& s = g_slots[idx];
       const u32 h = s.handle.load();
-      if (!h || !s.busy) {
+      if (!h || s.idle) {
         continue;
       }
       if (!sample_thread.empty() && std::strncmp(s.name, sample_thread.c_str(), sample_thread.size()) != 0) {
@@ -1693,7 +1752,7 @@ void ProfilerMain(void*) {
         }
       }
       if (R_SUCCEEDED(rc) && g_sample_count < kMaxSamples) {
-        Sample& out = g_samples[g_sample_count++];
+        Sample& out = g_samples.Made()[g_sample_count++];
         out = {};
         out.pc = ctx.pc.x;
         out.lr = ctx.lr;
@@ -1738,6 +1797,7 @@ void ProfilerMain(void*) {
       // races at the handheld clocks, stack sampling off, had a ~105 ms worst frame in 5 of 7 windows before the move and
       // 17-28 ms in every window after (different builds and drivers, not a same-build A/B). Its earlier long frames
       // every 10 s with screenshots were the test bot's own (sys-botbase's pixelPeek stalls the game ~250 ms a capture).
+      if (g_write_reports) RexSwitchSampleEveryCoreIdle();  // port 1223: still at 0x2A, so no core makes it wait
       s32 report_core = -2;
       u64 report_mask = 0;
       const int system_core = RexSwitchSystemCore();
@@ -1798,9 +1858,21 @@ void RexSwitchAppThreadCreated(u32 handle) __attribute__((weak));
 void RexSwitchAppThreadNamed(u32 handle, const char* name) __attribute__((weak));
 void RexSwitchAppThreadClosed(u32 handle) __attribute__((weak));
 
+// Port 1261: 0 = the answer handed on at once, as before (memory_switch.cpp: switch_thread_blocks_wait).
+u32 g_rex_thread_blocks_wait = 1;
+
 Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
                            size_t stack_sz, int prio, int cpuid) {
-  const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
+  // Port 1261 (MPayne3-nx, maafeu, 2026-12-26; thread_blocks_rule.h): out of the kernel's memory blocks: tried again.
+  static std::atomic<bool> in_vain{false};
+  u32 waits = 0;
+  const Result rc = rex::ui::CreateThreadWaitingForBlocks(
+      g_rex_thread_blocks_wait != 0, in_vain, &waits,
+      [&] { return u32(__real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid)); },
+      [](int64_t ns) { __real_svcSleepThread(ns); });
+  if (waits)
+    std::fprintf(stderr, "[threads] the kernel was out of memory blocks (0xCE01) for a new thread: %u waits of 100 ms, then 0x%X\n",
+                 waits, u32(rc));
   if (R_SUCCEEDED(rc) && t) {
     // nfsmw-nx (its SDK of 08/10, rebase 2026-12-03): cpuid -2 does not go through svcSetThreadCoreMask's wrap. An
     // explicit cpuid 3 is a deliberate pin (nfsmw_perfil_anillo.cpp) and is left alone.
@@ -1948,15 +2020,19 @@ static Result RexNvRetry(u32 which, Result rc, u64 size, u64 addr, u32 flags_kin
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     u32 regions = 0, with_attr = 0;
     RexCountMemoryRegions(regions, with_attr);
-    char line[384];
+    char line[416];
     snprintf(line, sizeof(line),
              "nv failure %u: %s of %" PRIu64 " KiB (%s 0x%" PRIx64 ", 0x%X) failed with 0x%X (%04u-%04u): %s after "
-             "%u calls in %u ms (the last 0x%X); process %" PRIu64 " MB unused, %u memory regions (%u with an attribute)",
+             "%u calls in %u ms (the last 0x%X); process %" PRIu64 " MB unused, %u memory regions (%u with an attribute), %u NvMaps alive",
              f.seq, which == 1 ? "nvMapCreate" : "the GPU mapping", size >> 10, which == 1 ? "at" : "nvmap handle",
              addr, flags_kind, first, 2000 + R_MODULE(first), R_DESCRIPTION(first),
              f.ok ? "made" : "STILL FAILING", calls, f.ms, rc, total > used ? (total - used) >> 20 : 0, regions,
-             with_attr);
+             with_attr, g_nvmaps_alive.load(std::memory_order_relaxed));
     RexSwitchNvRetryLogHook(line);
+    // Port 1241 (nfsmw-nx): this one is not out of memory, and asking again cannot help it.
+    if (first == MAKERESULT(Module_LibnxNvidia, LibnxNvidiaError_SharedMemoryTooSmall))
+      RexSwitchNvRetryLogHook("nv failure: 0x235C is nvservices' own transfer memory, full (too many GPU allocations): raise "
+                              "switch_nv_transfer_mb in the toml (32 was enough for Need for Speed Most Wanted)");
   }
   return rc;
 }
@@ -1972,7 +2048,27 @@ Result __wrap_nvMapCreate(NvMap* m, void* cpu_addr, u32 size, u32 align, NvKind 
                     [&] { return __real_nvMapCreate(m, cpu_addr, size, align, kind, is_cpu_cacheable); });
   }
   Note(is_cpu_cacheable ? kNvMapCached : kNvMapNoCache, from, size);
+  if (R_SUCCEEDED(rc)) {  // port 1280
+    const u32 alive = g_nvmaps_alive.fetch_add(1, std::memory_order_relaxed) + 1;
+    u32 most = g_nvmaps_most.load(std::memory_order_relaxed);
+    while (alive > most && !g_nvmaps_most.compare_exchange_weak(most, alive, std::memory_order_relaxed)) {
+    }
+  }
   return rc;
+}
+
+/*
+ * Port 1280 (nfsmw-nx's S3, 2026-12-26): how many NvMaps are alive, in the 10 s line and in a failure's line. nvservices' transfer
+ * memory (switch_nv_transfer_mb, port 1241) is full at about 4,000 with libnx's 8 MB. nvMapClose does nothing with a map that is
+ * not open; nvMapCreate's own close of a failed one stays inside libnx and was never counted.
+ */
+void __wrap_nvMapClose(NvMap* m) {
+  if (m->has_init && m->cpu_addr) {  // one of ours, not another process's (nvMapLoadRemote)
+    u32 alive = g_nvmaps_alive.load(std::memory_order_relaxed);
+    while (alive != 0 && !g_nvmaps_alive.compare_exchange_weak(alive, alive - 1, std::memory_order_relaxed)) {
+    }
+  }
+  __real_nvMapClose(m);
 }
 
 /*
@@ -2089,6 +2185,7 @@ std::atomic<unsigned> g_interval_swap{0};
 struct AsyncPresent {
   Mutex mutex = 0;
   CondVar work = 0, done = 0;
+  int done_waiters = 0;        // port 1696: in condvarWait(&done), under mutex
   Thread thread{};
   std::atomic<int> state{0};   // 0 not asked yet, 1 on (the helper runs), -1 off
   bool queue_pending = false;  // a queue call the helper has not finished (the dequeue after it included)
@@ -2102,6 +2199,15 @@ struct AsyncPresent {
   NvMultiFence held_fence{};
 };
 static AsyncPresent g_async;
+
+static inline void WaitQueued(AsyncPresent& a) {  // (a.mutex held)
+  const rex::helper_rest::Blocked blocked(a.queue_pending);  // port 1733 (without a render thread the game's drawing thread waits here)
+  while (a.queue_pending) {
+    ++a.done_waiters;
+    condvarWait(&a.done, &a.mutex);
+    --a.done_waiters;
+  }
+}
 
 static void AsyncPresentMain(void*) {
   AsyncPresent& a = g_async;
@@ -2125,7 +2231,7 @@ static void AsyncPresentMain(void*) {
     a.held_slot = next;
     a.held_fence = next_fence;
     a.queue_pending = false;
-    condvarWakeAll(&a.done);
+    if (a.done_waiters) condvarWakeAll(&a.done);  // port 1696: a call to the kernel, for nobody at nearly every frame
   }
 }
 
@@ -2153,7 +2259,7 @@ static bool AsyncPresentOn() {
 static bool AsyncPresentQueue(NWindow* nw, s32 slot, const NvMultiFence* fence) {
   AsyncPresent& a = g_async;
   mutexLock(&a.mutex);
-  while (a.queue_pending) condvarWait(&a.done, &a.mutex);
+  WaitQueued(a);
   if (a.held) {
     // A buffer dequeued ahead that no caller took: this slot did not come from it. Not expected (a caller dequeues
     // before it queues); the caller makes this call itself.
@@ -2170,26 +2276,40 @@ static bool AsyncPresentQueue(NWindow* nw, s32 slot, const NvMultiFence* fence) 
   return true;
 }
 
-// nfsmw (2026-12-20, issue 38): deko3d turns any failure of this call into 2359-0001 and drops the cause: it is written
-// here, with the window's state.
-static Result NoteDequeueFailure(const NWindow* nw, Result rc) {
-  if (R_FAILED(rc)) [[unlikely]] {
-    fprintf(stderr,
-            "[window] dequeue refused: 0x%x (%04u-%04u); %ux%u format %u usage 0x%x, slot held %d, configured 0x%lx, "
-            "requested 0x%lx, connected %d\n",
-            rc, 2000 + R_MODULE(rc), R_DESCRIPTION(rc), nw ? nw->width : 0, nw ? nw->height : 0, nw ? nw->format : 0,
-            nw ? nw->usage : 0, nw ? nw->cur_slot : -1, nw ? nw->slots_configured : 0, nw ? nw->slots_requested : 0,
-            nw ? int(nw->is_connected) : 0);
-    fflush(stderr);
-  }
+// Port 1111 (nfsmw-nx 2.0.1, its issue 38, and tekken6-nx 2.1.0, 2026-12-26): a dequeue made ahead that failed. The helper
+// asks for the next buffer while the window may still be changing hands (the console docked or undocked, an applet closing), and
+// kept a refusal for the next caller, frames later: deko3d ends the game on a failed dequeue (2359-0001), for an answer
+// that no longer held. The caller asks the window itself then, as it would have without banjo_async_present; that answer is
+// the one that counts. A buffer dequeued ahead (every normal present) is given as before. A refusal is said with the window's
+// state, the first 8 times, on stderr, whose last lines a crash report carries: deko3d's error names neither.
+static bool DequeueRetryOn() {
+  static const bool on = [] {
+    const std::string value = rex::cvar::GetFlagByName("switch_dequeue_retry");
+    return value.empty() || value == "true" || value == "1";
+  }();
+  return on;
+}
+static void NoteDequeueRefused(const NWindow* nw, Result rc, bool ahead) {
+  static std::atomic<u32> said{0};
+  if (!nw || said.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+  std::fprintf(stderr,
+               "[window] a dequeue%s was refused: 0x%X (%04u-%04u); %ux%u format %u usage 0x%X, slot held %d, configured "
+               "0x%" PRIx64 ", requested 0x%" PRIx64 ", connected %d\n",
+               ahead ? " made ahead" : "", unsigned(rc), 2000 + unsigned(R_MODULE(rc)), unsigned(R_DESCRIPTION(rc)),
+               unsigned(nw->width), unsigned(nw->height), unsigned(nw->format), unsigned(nw->usage), int(nw->cur_slot),
+               nw->slots_configured, nw->slots_requested, nw->is_connected ? 1 : 0);
+}
+static Result DequeueNow(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
+  const Result rc = __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
+  if (R_FAILED(rc)) [[unlikely]] NoteDequeueRefused(nw, rc, false);
   return rc;
 }
 
-static Result DequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
+Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
   AsyncPresent& a = g_async;
-  if (a.state.load(std::memory_order_acquire) <= 0) return __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
+  if (a.state.load(std::memory_order_acquire) <= 0) return DequeueNow(nw, out_slot, out_fence);
   mutexLock(&a.mutex);
-  while (a.queue_pending) condvarWait(&a.done, &a.mutex);
+  WaitQueued(a);
   if (a.held && a.nw == nw) {
     a.held = false;
     const Result rc = a.held_rc;
@@ -2199,29 +2319,36 @@ static Result DequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence)
       mutexUnlock(&a.mutex);
       return rc;
     }
-    // nfsmw (2026-12-20, issue 38): the dequeue made ahead failed, perhaps on a window that has been set up again
-    // since: asked again now, and the caller gets the answer of this call.
-    fprintf(stderr, "[window] the dequeue made ahead failed (0x%x): asked again\n", rc);
-    fflush(stderr);
+    mutexUnlock(&a.mutex);
+    if (R_SUCCEEDED(rc)) return rc;
+    NoteDequeueRefused(nw, rc, true);
+    return DequeueRetryOn() ? DequeueNow(nw, out_slot, out_fence) : rc;  // port 1111
   }
   mutexUnlock(&a.mutex);
-  return __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
-}
-
-Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
-  return NoteDequeueFailure(nw, DequeueBuffer(nw, out_slot, out_fence));
+  return DequeueNow(nw, out_slot, out_fence);
 }
 
 void RexSwitchPerfPresentQuiesce(NWindow* nw) {
   AsyncPresent& a = g_async;
   if (a.state.load(std::memory_order_acquire) <= 0) return;
   mutexLock(&a.mutex);
-  while (a.queue_pending) condvarWait(&a.done, &a.mutex);
+  WaitQueued(a);
   if (a.held && a.nw == nw) {
     a.held = false;
     if (R_SUCCEEDED(a.held_rc)) nwindowCancelBuffer(nw, a.held_slot, &a.held_fence);
   }
   mutexUnlock(&a.mutex);
+}
+
+// Port 1821 (renut_direct, 2026-12-27): until the helper has the window's next buffer, without taking it: the dequeue behind it returns at
+// once then (or waits as ever, if another thread was quicker). False: nothing is dequeued ahead, so nothing was waited for.
+bool RexSwitchPerfPresentAhead(void) {
+  AsyncPresent& a = g_async;
+  if (a.state.load(std::memory_order_acquire) <= 0) return false;
+  mutexLock(&a.mutex);
+  WaitQueued(a);
+  mutexUnlock(&a.mutex);
+  return true;
 }
 
 Result __wrap_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fence) {
@@ -2247,25 +2374,40 @@ Result __wrap_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 
 }
 
 // blur-nx (2026-11-13, M-44): the calling thread's slot, found once (none: not registered, e.g. the main thread).
-Slot* CurrentSlot() {
-  thread_local size_t index = SIZE_MAX;
-  if (index == SIZE_MAX) [[unlikely]] {
-    const u32 h = threadGetCurHandle();
-    index = kMaxThreads;
-    for (size_t i = 0; i < kMaxThreads; ++i) {
-      if (g_slots[i].handle.load(std::memory_order_relaxed) == h) {
-        index = i;
-        break;
-      }
-    }
-  }
-  return index < kMaxThreads ? &g_slots[index] : nullptr;
-}
+// Port 1690: its address, not its number (a multiplication and two tests less at every sleep), and the search out of the way.
+static thread_local Slot* t_slot;
+static thread_local bool t_no_slot;  // (looked for, and it has none)
 
-void AddOwn(std::atomic<u64>& counter, u64 value) {  // one writer: a load and a store
+static inline void AddOwn(std::atomic<u64>& counter, u64 value) {  // one writer: a load and a store
   counter.store(counter.load(std::memory_order_relaxed) + value, std::memory_order_relaxed);
 }
 
+static inline void Slept(Slot* slot, s64 nano, u64 from) {
+  if (nano > 0 && nano <= 1000000) [[likely]] {
+    AddOwn(slot->sleeps, 1);
+    AddOwn(slot->sleep_ticks, armGetSystemTick() - from);
+  } else {
+    AddOwn(nano > 0 ? slot->long_sleeps : nano ? slot->yields : slot->zeros, 1);
+  }
+}
+
+[[gnu::noinline, gnu::cold]] static void SleptNoSlot(s64 nano, u64 from) {
+  if (!t_no_slot) {
+    const u32 h = threadGetCurHandle();
+    for (Slot& s : g_slots) {
+      if (s.handle.load(std::memory_order_relaxed) == h) {
+        t_slot = &s;
+        return Slept(&s, nano, from);
+      }
+    }
+    t_no_slot = true;
+  }
+  Note(nano == 0 ? kSleep0 : nano < 0 ? kSleepYield : nano <= 1000000 ? kSleepShort : kSleepLong, from);
+}
+
+// Port 1690 (host code round, 2026-12-27): the helpers and the stage thread sleep some 250 times a frame. A sleep was counted twice: in
+// the sets that threads may share (two exclusive pairs) and in the thread's slot. The slot's count is enough: one plain addition to a line
+// that is the thread's own, and one more look at the clock instead of two.
 void __wrap_svcSleepThread(s64 nano) {
   if (!g_count_calls.load(std::memory_order_relaxed)) {  // blur-nx (2026-11-17, audit #29)
     __real_svcSleepThread(nano);
@@ -2273,17 +2415,8 @@ void __wrap_svcSleepThread(s64 nano) {
   }
   const u64 from = armGetSystemTick();
   __real_svcSleepThread(nano);
-  Note(nano == 0 ? kSleep0 : nano < 0 ? kSleepYield : nano <= 1000000 ? kSleepShort : kSleepLong, from);
-  if (Slot* slot = CurrentSlot()) {  // blur-nx (2026-11-13, M-44): the thread's own counters
-    if (nano <= 0) {
-      AddOwn(slot->yields, 1);
-    } else if (nano <= 1000000) {
-      AddOwn(slot->sleeps, 1);
-      AddOwn(slot->sleep_ticks, armGetSystemTick() - from);
-    } else {
-      AddOwn(slot->long_sleeps, 1);
-    }
-  }
+  if (Slot* const slot = t_slot) [[likely]] return Slept(slot, nano, from);
+  SleptNoSlot(nano, from);
 }
 
 /*
@@ -2436,6 +2569,19 @@ int RexSwitchEsperarVsyncPanel(u64 timeout_ns) {
  */
 bool RexSwitchPerfSkip(unsigned bit) {
   return (g_skip_mask.load(std::memory_order_relaxed) & bit) != 0;
+}
+
+/* Port 1540 (renut_mem_where): the handle of the thread that has run longest of those whose name begins with 'prefix'; 0: none. */
+extern "C" unsigned RexSwitchPerfBusiest(const char* prefix) {
+  const size_t length = std::strlen(prefix);
+  u32 best = 0;
+  u64 most = 0;
+  for (auto& s : g_slots) {
+    const u32 h = s.handle.load();
+    u64 ticks = 0;
+    if (h && !std::strncmp(s.name, prefix, length) && R_SUCCEEDED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, UINT64_MAX)) && ticks >= most) most = ticks, best = h;
+  }
+  return best;
 }
 
 void RexSwitchPerfSetThreadName(u32 handle, const char* name) {

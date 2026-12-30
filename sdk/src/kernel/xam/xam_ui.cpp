@@ -51,7 +51,21 @@ REXCVAR_DEFINE_BOOL(switch_pad_keyboard, true, "Kernel",
 REXCVAR_DEFINE_DOUBLE(switch_software_keyboard_test, 0.0, "Kernel",
                       "Test: this many seconds after the game first reads a controller, open the keyboard once as "
                       "the game does (XamShowKeyboardUI with an overlapped) and log the result. 0 = off");
+// Port 1011 (tw2de_nx 3e6437219, 2026-12-26): a dialog answered without being shown completed at once since port 143
+// took Xenia's 100 ms away (kernel_deferred_overlapped_delay_ms 0), from the dispatch thread on another core. A game may
+// still be busy with the call's own bookkeeping: The Witcher 2 stores -1 ("no device") into the very word
+// XamShowDeviceSelectorUI answers into right after the call, and when that store came second the save list was never
+// read (a main menu without Load, on the console now and then). A dialog takes a person's time on the 360, so an
+// answer after 50 ms is closer to it than one at once. Dialogs only: content, enumerators and the rest keep 0.
+REXCVAR_DEFINE_INT32(xam_ui_min_answer_ms, 50, "Kernel",
+                     "Milliseconds a system dialog that is answered without being shown (the device selector, a "
+                     "message box, a keyboard with headless) takes at least before its overlapped completes, so the "
+                     "caller has finished its own bookkeeping (tw2de_nx: an answer at once was overwritten by the "
+                     "caller and the saves stayed unread). 0: at once, as before. At most 1000")
+    .range(0, 1000);
+REXCVAR_DECLARE(int32_t, kernel_deferred_overlapped_delay_ms);  // system/kernel_state.cpp (port 143)
 #include <rex/kernel/xam/keyboard_rules.h>
+#include <rex/kernel/xam/overlapped_rules.h>  // port 1011
 #include <rex/kernel/xam/private.h>
 #include <rex/hook.h>
 #include <rex/types.h>
@@ -224,6 +238,15 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
   }
 }
 
+// Port 1011: see xam_ui_min_answer_ms. On the dispatch thread, with no lock held, before the answer is written.
+static void WaitBeforeHeadlessAnswer() {
+  const int32_t wait_ms = HeadlessAnswerWaitMs(REXCVAR_GET(xam_ui_min_answer_ms),
+                                               REXCVAR_GET(kernel_deferred_overlapped_delay_ms));
+  if (wait_ms > 0) {
+    rex::thread::Sleep(std::chrono::milliseconds(wait_ms));
+  }
+}
+
 X_RESULT xeXamDispatchHeadless(std::function<X_RESULT()> run_callback, uint32_t overlapped) {
   auto pre = []() {
     REXKRNL_DEBUG("xeXamDispatchHeadless: Broadcasting XN_SYS_UI = true");
@@ -242,7 +265,11 @@ X_RESULT xeXamDispatchHeadless(std::function<X_RESULT()> run_callback, uint32_t 
     post();
     return result;
   } else {
-    REX_KERNEL_STATE()->CompleteOverlappedDeferred(run_callback, overlapped, pre, post);
+    auto run = [run_callback]() -> X_RESULT {
+      WaitBeforeHeadlessAnswer();  // port 1011
+      return run_callback();
+    };
+    REX_KERNEL_STATE()->CompleteOverlappedDeferred(run, overlapped, pre, post);
     return X_ERROR_IO_PENDING;
   }
 }
@@ -753,10 +780,11 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
 
 // switch_software_keyboard_test: the game's own call, made from its input thread (XamInputGetState) once the set
 // time has passed: prompts, buffer and overlapped in guest memory, then the overlapped polled on later reads.
-void SwitchKeyboardTestTick() {
+// Port 1472: false when there is nothing more to do (no test, or it is done): XamInputGetState does not call it again then.
+bool SwitchKeyboardTestTick() {
   static const double delay = REXCVAR_GET(switch_software_keyboard_test);
   if (delay <= 0.0) {
-    return;
+    return false;
   }
   static std::atomic<int> stage{0};  // 0 waiting, 1 shown, 2 done
   static std::atomic<int64_t> start_ns{0};
@@ -766,7 +794,7 @@ void SwitchKeyboardTestTick() {
   auto* memory = REX_KERNEL_MEMORY();
   int s = stage.load();
   if (s == 2) {
-    return;
+    return false;
   }
   if (s == 0) {
     const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -775,13 +803,13 @@ void SwitchKeyboardTestTick() {
     int64_t first = 0;
     if (start_ns.compare_exchange_strong(first, now_ns) || double(now_ns - first) * 1e-9 < delay ||
         !stage.compare_exchange_strong(s, 1)) {
-      return;
+      return true;
     }
     block = memory->SystemHeapAlloc(0x200);
     if (!block) {
       REXKRNL_WARN("switch_software_keyboard_test: no guest memory");
       stage = 2;
-      return;
+      return true;
     }
     auto* base = memory->TranslateVirtual<uint8_t*>(block);
     std::memset(base, 0, 0x200);
@@ -797,12 +825,12 @@ void SwitchKeyboardTestTick() {
     const u32 r = XamShowKeyboardUI_entry(0, 0, wstr(kDefault), wstr(kTitle), wstr(kDescription), wstr(kBuffer),
                                           kBufferChars, mapped_void(base + kOverlapped, block + kOverlapped));
     REXKRNL_INFO("switch_software_keyboard_test: XamShowKeyboardUI returned {:08X}", uint32_t(r));
-    return;
+    return true;
   }
   // s == 1: done yet?
   auto* base = memory->TranslateVirtual<uint8_t*>(block);
   if (XOverlappedGetResult(base + kOverlapped) == X_ERROR_IO_PENDING || !stage.compare_exchange_strong(s, 2)) {
-    return;
+    return true;
   }
   const uint32_t extended = rex::memory::load_and_swap<uint32_t>(base + kOverlapped + 0x18);
   const std::u16string text =
@@ -812,6 +840,7 @@ void SwitchKeyboardTestTick() {
                XOverlappedGetResult(base + kOverlapped), extended, rex::string::to_utf8(text), text.size(),
                kBufferChars - 1);
   memory->SystemHeapFree(block);
+  return false;
 }
 
 // https://www.se7ensins.com/forums/threads/release-how-to-use-xshowkeyboardui-release.906568/

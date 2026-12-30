@@ -22,7 +22,7 @@ import sys
 
 G = r'(?:(?:ctx\.|l_|ll_|m_)?r\d+)'
 LABEL = re.compile(r'^(loc_[0-9A-F]{8}):\s*$')
-SKIP = re.compile(r'^(?:s\.Hit\(\d+\);|REX_LOOP_BARRIER(?:_W)?\(\);|//.*|)$')
+SKIP = re.compile(r'^(?:s\.Hit\(\d+\);|REX_LOOP_BARRIER(?:_W)?\(\);|REX_PF_TRAIL\(.*\);|//.*|)$')     # (a trail rule's visit, port 1856: it stays where it is)
 GUARD = r'(?:\{ if \(s\.Open\(\)\) return; )?'
 END = r'(?: \})?'
 STEPS = [

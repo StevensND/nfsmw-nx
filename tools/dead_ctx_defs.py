@@ -33,6 +33,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import direct_calls  # noqa: E402
 import leaf_dead_stores as lds  # noqa: E402
 
 ASSIGN = re.compile(r'^ctx\.([rf]\d+)\.(u64|s64|u32|s32|f64|u8|s8|u16|s16)\s*=\s*(.+);$')
@@ -75,7 +76,8 @@ def named_functions(gen):
 
 
 def hooked_names(names):
-    """The named functions the port's own sources mention (a hook by name replaces the generated body)."""
+    """The named functions the port's own sources mention (a hook by name replaces the generated body). Port 1038 (clos2-nx): in
+    their code; a comment replaces nothing, nor does a source that only names functions (direct_calls.names_only)."""
     found = set()
     roots = [os.path.join(lds.ROOT, 'app', 'src'), os.path.join(lds.ROOT, 'sdk', 'src'),
              os.path.join(lds.ROOT, 'sdk', 'include')]
@@ -84,10 +86,14 @@ def hooked_names(names):
             for f in fs:
                 if not f.endswith(('.cpp', '.h', '.hpp', '.inc', '.c')):
                     continue
+                if direct_calls.names_only(os.path.join(d, f)):
+                    continue
                 try:
                     text = open(os.path.join(d, f), encoding='utf-8', errors='ignore').read()
                 except OSError:
                     continue
+                if not direct_calls.THUNKS_AS_HOOKS:
+                    text = direct_calls.CodeOnly(text)
                 found |= names & set(re.findall(r'\b[A-Za-z_]\w*\b', text))
     return found
 
@@ -344,14 +350,15 @@ def chunks_of(lines):
     """Per guest instruction (in parse_function's order): (mnemonic, [(line index, stripped text)])."""
     out = []
     for k, line in enumerate(lines):
-        if lds.LABEL.match(line):
+        if line.startswith('loc_') and lds.LABEL.match(line):  # (port 1045: the expressions' own first characters first)
             continue
-        m = lds.COMMENT.match(line)
+        m = lds.COMMENT.match(line) if line.startswith('\t// ') else None
         if m:
             out.append((m.group(1), []))
             continue
-        if out and line.strip():
-            out[-1][1].append((k, line.strip()))
+        text = line.strip()
+        if out and text:
+            out[-1][1].append((k, text))
     return out
 
 

@@ -38,9 +38,12 @@ void MergeInto(X_INPUT_STATE& dst, const X_INPUT_STATE& src) {
   dst.gamepad.thumb_rx = LargerMagnitude(dst.gamepad.thumb_rx, src.gamepad.thumb_rx);
   dst.gamepad.thumb_ry = LargerMagnitude(dst.gamepad.thumb_ry, src.gamepad.thumb_ry);
 
-  if (static_cast<uint32_t>(src.packet_number) > static_cast<uint32_t>(dst.packet_number)) {
-    dst.packet_number = src.packet_number;
-  }
+  // Port 1219 (fh1-nx, KazekiKitten, 2026-12-26; its SDK 365fb9e6): the sum of the devices' packet numbers. It was the
+  // highest: a press on the pad with the lower count (a controller just connected beside the Joy-Cons) left the merged
+  // number as it was, and a game that skips a state whose number did not change never saw it. Each device's number only
+  // grows, so the sum changes whenever one of them does (one that disconnects changes it too).
+  dst.packet_number =
+      static_cast<uint32_t>(dst.packet_number) + static_cast<uint32_t>(src.packet_number);
 }
 
 bool IsNeutral(const X_INPUT_GAMEPAD& gamepad) {

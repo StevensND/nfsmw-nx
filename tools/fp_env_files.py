@@ -36,10 +36,14 @@ def has_write(path):
 
 def scan(gen):
     files = []
+    # Port 1043 (Street12-NX F7): a game's other module has its files in a folder of its own (generated/<module>). A copy of the tree for
+    # measurements, outside app/generated, keeps the plain name.
+    folder = os.path.relpath(os.path.abspath(gen), APP).replace(os.sep, '/')
+    folder = folder if folder.startswith('generated/') else 'generated'
     for name in sorted(os.listdir(gen)):
         if re.fullmatch(r'\w+_recomp\.\d+\.cpp', name) and has_write(  # port 186: any project's
             os.path.join(gen, name)):
-            files.append('generated/' + name)
+            files.append(folder + '/' + name)
     hot = os.path.join(gen, 'hot')
     if os.path.isdir(hot):
         writers = {n for n in os.listdir(hot) if n.startswith('n_') and n.endswith('.h') and

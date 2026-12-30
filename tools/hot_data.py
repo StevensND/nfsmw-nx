@@ -11,12 +11,15 @@ app/config/hot_data.txt: the variables the busy code reads and writes, in groups
   THREAD     read and written by one thread only (that thread's state)
 
 A variable that one thread writes and another uses is in no group: its neighbours would pay for every write (false sharing), so it
-stays where the linker puts it, as do those touched by atomic instructions. tools/hot_data_ld.py turns the list into a linker script;
+stays where the linker puts it, as do those touched by atomic instructions. (Port 1587: a write is one the samples have seen run. The
+settings' tables are written in busy functions too, at a first use or when a switch turns, and were left out for it: group_for.) tools/hot_data_ld.py turns the list into a linker script;
 names a build does not have are ignored there, so one list serves every port (the runtime's names are the same), and a port may add
 its own by running this on its own profile.
 
     python tools/hot_data.py --elf renut.stripped.elf --map renut.map --nm renut.nm --log rex_profile.log [--log ..] --out app/config/hot_data.txt
-      (--pkl FILE: samples as a pickle of {thread: {pc: count}} instead of logs)
+      (--pkl FILE: samples as a pickle of {thread: {pc: count}} instead of logs; tools/hot_data_carry.py makes one of an older build's profile)
+      (--keep LIST[:N], port 1561: an earlier list's variables of N samples and more (1) that this build still has and this profile does not
+       show, at the end of their groups with one sample: in a second list made that way from this one, --keep THIS:2 leaves them out)
 """
 import argparse
 import bisect
@@ -30,7 +33,7 @@ THREAD = re.compile(r'^-- thread (\d+) "([^"]*)": CPU ([\d.]+)%')
 PC = re.compile(r'^\s+[\d.]+%\s+pc image\+0x([0-9a-f]+) x(\d+)')
 SECTION = re.compile(r'^ (\.(?:data|bss|rodata)(?:\.\S+)?)(?:\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+(\S.*))?$')
 CONT = re.compile(r'^\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+(\S.*)$')
-ADRP = re.compile(r'^(x\d+), 0x([0-9a-f]+)$')
+ADRP = re.compile(r'^(x\d+), (?:0x)?([0-9a-f]+)$')  # (without 0x where the ELF has its symbols)
 ADD = re.compile(r'^(x\d+), (x\d+), #0x([0-9a-f]+)$')
 MOV = re.compile(r'^(x\d+), (x\d+)$')
 MEM = re.compile(r'\[(x\d+)(?:, #(-?\d+))?\](!)?')
@@ -80,6 +83,29 @@ def sections(path):
     return sorted(out)
 
 
+def bare(name):
+    """A section's name without .data or .bss: a variable that starts at zero in one build may not in the next."""
+    return re.sub(r'^\.(data|bss)\.', '', name)
+
+
+def keep_arg(text):
+    m = re.match(r'(.*):(\d+)$', text)
+    return (m.group(1), int(m.group(2))) if m else (text, 1)
+
+
+def listed(path):
+    """A list's (group, samples, section name)."""
+    g, out = None, []
+    for l in open(path, encoding='utf-8'):
+        l = l.strip()
+        if l.startswith('['):
+            g = l[1:-1]
+        elif l and not l.startswith('#') and g:
+            q = l.split()
+            out.append((g, int(q[2]) if len(q) > 2 else 1, q[0]))
+    return out
+
+
 def functions(path):
     out = []
     for l in open(path, encoding='utf-8', errors='replace'):
@@ -108,8 +134,34 @@ def disassemble(objdump, elf, want):
     return {a: [(p,) + code[p] for p in range(a, b, 4) if p in code] for a, b in want}
 
 
+BUSY = 6      # samples near a variable from which a write nobody was seen near is a seldom one
+OWNER = 0.9   # the part of a variable's samples, and of those near its writes, that makes it the writing thread's own
+
+
+def group_for(heat, uses, writes, where=None):
+    """'read', the thread whose variable it is, or None: it stays where the linker puts it. heat: {thread: samples near its uses};
+    uses: {thread: kinds of its uses, writes that no sample is near too}; writes: {thread: samples near its writes, 'w', 'a' or 'p'};
+    where: {thread: the functions it runs that write it}. Two threads that write in functions of their own hand something over (a queue's ends,
+    a few times a frame, which no sample need show); a first use's write is in the same function whoever runs it."""
+    kinds = set().union(*uses.values())
+    if not kinds & set('wap'):
+        return 'read'
+    if len(uses) == 1:
+        return next(iter(uses))
+    total, near = sum(heat.values()), {g: n for g, n in writes.items() if n}
+    if total >= BUSY:
+        if not near:
+            ends = [f for f in (where or {}).values() if f]
+            return None if any(not a & b for i, a in enumerate(ends) for b in ends[:i]) else 'read'
+        g = max(near, key=near.get)  # (a branch another thread never takes may lie beside code it runs)
+        if near[g] >= OWNER * sum(near.values()) and heat.get(g, 0) >= OWNER * total:
+            return g
+    return None
+
+
 def accesses(insns):
-    """(index, address, 'r' | 'w' | 'a' (atomic) | 'p' (address taken)) of a function's uses of globals, by a walk in order."""
+    """(index, address, 'r' | 'w' | 'a' (atomic) | 'p' (address passed to a call)) of a function's uses of globals, by a walk in order.
+    An address a load went through is not one that is passed: it is only still in its register (port 1587)."""
     reg, out = {}, []
     for i, (_, mn, ops) in enumerate(insns):
         if mn == 'adrp':
@@ -136,7 +188,8 @@ def accesses(insns):
         m = MEM.search(ops)
         if m and m.group(1) in reg:
             a = reg[m.group(1)][0] + int(m.group(2) or 0)
-            if re.match(r'(ldax?r|stlx?r|ldar|stxr|ldxr|stlr)', mn):
+            reg[m.group(1)] = (reg[m.group(1)][0], False)
+            if re.match(r'(ldaxr|ldxr|stxr|stlxr)', mn):  # (an acquire load is a load, a release store a store)
                 out.append((i, a, 'a'))
             elif mn.startswith('st'):
                 out.append((i, a, 'w'))
@@ -160,6 +213,7 @@ def main():
     ap.add_argument('--log', action='append', default=[])
     ap.add_argument('--pkl')
     ap.add_argument('--out')
+    ap.add_argument('--keep', action='append', default=[], help='LIST[:N]: an earlier list, its variables of N samples and more')
     ap.add_argument('--largest', type=int, default=256, help='a variable above this many bytes stays where it is')
     ap.add_argument('--near', type=int, default=12, help='instructions around a sample that count as run')
     ap.add_argument('--least', type=int, default=1, help='samples near a variable to take it')
@@ -180,6 +234,8 @@ def main():
     code = disassemble(a.objdump, a.elf, [(F[k][0], F[k][0] + F[k][1]) for k in used])
     heat = collections.defaultdict(collections.Counter)          # variable -> group -> samples near its uses
     how = collections.defaultdict(lambda: collections.defaultdict(set))
+    writes = collections.defaultdict(collections.Counter)        # variable -> group -> samples near its writes
+    where = collections.defaultdict(lambda: collections.defaultdict(set))
     for k in used:
         insns = code[F[k][0]]
         use = accesses(insns)
@@ -197,14 +253,19 @@ def main():
                     heat[v][g] += n
                 if n or kind in 'wa':              # (a write anywhere in a function this thread runs counts)
                     how[v][g].add(kind)
+                if n and kind in 'wap':
+                    writes[v][g] += n
+                if kind in 'wa':
+                    where[v][g].add(k)
     groups, left = collections.defaultdict(list), collections.Counter()
+    was = {bare(name): g for path, _ in reversed([keep_arg(k) for k in a.keep]) for g, _, name in listed(path)}
     for v, h in heat.items():
         addr, size, name = V[v]
         n = sum(h.values())
         if n < a.least:
             continue
         kinds = set().union(*how[v].values())
-        if name.startswith('.rodata'):
+        if name.startswith(('.rodata', '.data.rel.ro')):  # (.data.rel.ro has an output section of its own, read-only once loaded)
             left['constants'] += 1
             continue
         if size > a.largest:
@@ -213,16 +274,21 @@ def main():
         if name in ('.data', '.bss'):              # a file's variables in one section (assembly, -fno-data-sections)
             left['without a section of its own'] += 1
             continue
-        if 'a' in kinds and len(how[v]) > 1:
-            left['atomic, several threads'] += 1
+        g = group_for(h, how[v], writes[v], where[v])
+        if g is None:
+            left['atomic, several threads' if 'a' in kinds else 'written, several threads'] += 1
             continue
-        if 'w' in kinds or 'a' in kinds or 'p' in kinds:
-            if len(how[v]) > 1:
-                left['written, several threads'] += 1
-                continue
-            groups[next(iter(how[v]))].append((n, size, name))
-        else:
-            groups['read'].append((n, size, name))
+        if g == 'read' and set(h) == {was.get(bare(name))}:  # one thread's in an earlier list, and only that thread's now: its writes
+            g = was[bare(name)]                              # were seen then and not this time
+        groups[g].append((n, size, name))
+    seen = {bare(V[v][2]) for v in heat}
+    has = {bare(name): (size, name) for _, size, name in V if name.startswith(('.data.', '.bss.')) and not name.startswith('.data.rel.ro')}
+    for path, least in (keep_arg(k) for k in a.keep):
+        for g, n, name in listed(path):
+            if n >= least and bare(name) in has and bare(name) not in seen and has[bare(name)][0] <= a.largest:
+                seen.add(bare(name))
+                groups[g].append((1,) + has[bare(name)])
+                left['(kept from %s)' % os.path.basename(path)] += 1
     lines = {V[v][0] // 64 for v in heat}
     print('hot_data: %d variables near samples on %d cache lines; left out: %s' % (
         len(heat), len(lines), ', '.join('%s %d' % x for x in left.most_common())))

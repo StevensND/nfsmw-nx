@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <tuple>
 #include <type_traits>
@@ -77,54 +78,121 @@
   }())
 #endif
 
-#define REX_STUB(subroutine)              \
-  extern "C" REX_FUNC(subroutine) {       \
-    (void)base;                           \
-    if (REX_STUB_FIRST_CALL())            \
-      REXKRNL_WARN("{} STUB", #subroutine); \
+// Port 1460 (host code round, 2026-12-27; ideas 6600 and 6601): a stub is three instructions, the export's name and a jump to
+// one shared function (252 bytes each before, 2,390 of them: about 600 KB of the Switch's program; every stub had its own
+// once-flag, log level test, category guard, spdlog call by the name's length and unwinding). The flag stands in front of the name, so
+// that one address says both. The same line at the same first call, r3 as before; a stub a game calls every frame reads
+// its flag instead of an atomic exchange (a store) each time.
+// Port 1926: StubName, whose name leaves "__imp__" out, is in rex/ppc/export_records.h, and an export's stub has it in its record.
+namespace rex::ppc::detail {
+// True at a stub's first call (REX_STUB_WARN_EVERY_CALL: at every call).
+[[gnu::always_inline]] inline bool StubFirstCall([[maybe_unused]] std::atomic<bool>* seen) noexcept {
+#if defined(REX_STUB_WARN_EVERY_CALL)
+  return true;
+#else
+  return !seen->load(std::memory_order_relaxed) && !seen->exchange(true, std::memory_order_relaxed);
+#endif
+}
+
+// The lines, by the text behind the name or the value returned.
+[[gnu::cold, gnu::noinline]] inline void StubWarn(const std::atomic<bool>* seen, const char* text) {
+  REXKRNL_WARN("{}{} STUB{}", StubPrefixOf(seen), StubNameOf(seen), text);
+}
+[[gnu::cold, gnu::noinline]] inline void StubWarnValue(const std::atomic<bool>* seen, uint32_t value) {
+  REXKRNL_WARN("{}{} STUB - returning {:#x}", StubPrefixOf(seen), StubNameOf(seen), value);
+}
+
+[[gnu::noinline]] inline void StubCalled(std::atomic<bool>* seen) {
+  if (StubFirstCall(seen)) [[unlikely]]
+    StubWarn(seen, "");
+}
+}  // namespace rex::ppc::detail
+
+#define REX_STUB_NAME(subroutine)                                                              \
+  [[gnu::aligned(1)]] static constinit ::rex::ppc::detail::StubName<::rex::ppc::detail::StubLength(#subroutine)> \
+      rex_stub_name_##subroutine{#subroutine}
+
+// The stubs' functions; `stub` is the StubName.
+#define REX_STUB_BODY(subroutine, stub)                                  \
+  extern "C" REX_FUNC(subroutine) {                                      \
+    (void)base;                                                          \
+    ::rex::ppc::detail::StubCalled(&stub.seen);                          \
   }
 
-#define REX_STUB_LOG(subroutine, msg)               \
-  extern "C" REX_FUNC(subroutine) {                 \
-    (void)base;                                     \
-    if (REX_STUB_FIRST_CALL())                      \
-      REXKRNL_WARN("{} STUB - {}", #subroutine, msg); \
+#define REX_STUB_LOG_BODY(subroutine, stub, msg)                         \
+  extern "C" REX_FUNC(subroutine) {                                      \
+    (void)base;                                                          \
+    if (::rex::ppc::detail::StubFirstCall(&stub.seen)) [[unlikely]]      \
+      ::rex::ppc::detail::StubWarn(&stub.seen, " - " msg);               \
   }
 
-#define REX_STUB_RETURN(subroutine, value)                                                \
-  extern "C" REX_FUNC(subroutine) {                                                       \
-    (void)base;                                                                           \
-    const auto rex_stub_value_ = (value);                                                 \
-    if (REX_STUB_FIRST_CALL())                                                            \
-      REXKRNL_WARN("{} STUB - returning {:#x}", #subroutine,                              \
-                   static_cast<uint32_t>(rex_stub_value_));                               \
-    ctx.r3.u64 = rex_stub_value_;                                                         \
+#define REX_STUB_RETURN_BODY(subroutine, stub, value)                                      \
+  extern "C" REX_FUNC(subroutine) {                                                        \
+    (void)base;                                                                            \
+    const auto rex_stub_value_ = (value);                                                  \
+    if (::rex::ppc::detail::StubFirstCall(&stub.seen)) [[unlikely]]                        \
+      ::rex::ppc::detail::StubWarnValue(&stub.seen, static_cast<uint32_t>(rex_stub_value_)); \
+    ctx.r3.u64 = rex_stub_value_;                                                          \
   }
 
-// Export: hook + register in global registry for kernel ordinal lookup.
+#define REX_STUB(subroutine) \
+  REX_STUB_NAME(subroutine); \
+  REX_STUB_BODY(subroutine, rex_stub_name_##subroutine)
+
+#define REX_STUB_LOG(subroutine, msg) \
+  REX_STUB_NAME(subroutine);          \
+  REX_STUB_LOG_BODY(subroutine, rex_stub_name_##subroutine, msg)
+
+#define REX_STUB_RETURN(subroutine, value) \
+  REX_STUB_NAME(subroutine);               \
+  REX_STUB_RETURN_BODY(subroutine, rex_stub_name_##subroutine, value)
+
+// Export: hook + register for kernel ordinal lookup. Port 1926: on the Switch a record (rex/ppc/export_records.h), elsewhere a constructor.
+#if REX_EXPORT_RECORDS
+#define REX_EXPORT_RECORD(name)                                                                                          \
+  [[gnu::section("rex_exports"), gnu::used, gnu::aligned(8)]] static constinit ::rex::ppc::detail::ExportRecord<::PPCFunc, \
+      ::rex::ppc::detail::StubLength(#name)> rex_export_##name{&name, {#name}}
+#define REX_EXPORT_REGISTER(name) REX_EXPORT_RECORD(name);
+// In front of a stub's function, whose StubName is the record's.
+#define REX_EXPORT_STUB_NAME(name) \
+  extern "C" REX_FUNC(name);       \
+  REX_EXPORT_RECORD(name)
+#define REX_EXPORT_STUB_OF(name) rex_export_##name.stub
+#define REX_EXPORT_STUB_REGISTER(name)
+#else
+#define REX_EXPORT_REGISTER(name) static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+#define REX_EXPORT_STUB_NAME(name) REX_STUB_NAME(name)
+#define REX_EXPORT_STUB_OF(name) rex_stub_name_##name
+#define REX_EXPORT_STUB_REGISTER(name) REX_EXPORT_REGISTER(name)
+#endif
+
 #define REX_EXPORT(name, function) \
   REX_HOOK(name, function)         \
-  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+  REX_EXPORT_REGISTER(name)
 
-#define REX_EXPORT_STUB(name) \
-  REX_STUB(name)              \
-  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+#define REX_EXPORT_STUB(name)                       \
+  REX_EXPORT_STUB_NAME(name);                       \
+  REX_STUB_BODY(name, REX_EXPORT_STUB_OF(name))     \
+  REX_EXPORT_STUB_REGISTER(name)
 
-#define REX_EXPORT_STUB_RETURN(name, retval) \
-  REX_STUB_RETURN(name, retval)              \
-  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+#define REX_EXPORT_STUB_RETURN(name, retval)                      \
+  REX_EXPORT_STUB_NAME(name);                                     \
+  REX_STUB_RETURN_BODY(name, REX_EXPORT_STUB_OF(name), retval)    \
+  REX_EXPORT_STUB_REGISTER(name)
 
 // Port 582: a stub that returns `retval` while `on` (read at its first call: a key), else leaves r3 as REX_STUB does.
-#define REX_EXPORT_STUB_RETURN_IF(name, on, retval)                                   \
-  extern "C" REX_FUNC(name) {                                                         \
-    (void)base;                                                                       \
-    static const bool rex_stub_on_ = (on);                                            \
-    if (REX_STUB_FIRST_CALL())                                                        \
-      REXKRNL_WARN("{} STUB{}", #name, rex_stub_on_ ? " - the console's answer" : ""); \
-    if (rex_stub_on_)                                                                 \
-      ctx.r3.u64 = static_cast<uint32_t>(retval);                                     \
-  }                                                                                   \
-  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+#define REX_EXPORT_STUB_RETURN_IF(name, on, retval)                                          \
+  REX_EXPORT_STUB_NAME(name);                                                                \
+  extern "C" REX_FUNC(name) {                                                                \
+    (void)base;                                                                              \
+    static const bool rex_stub_on_ = (on);                                                   \
+    if (::rex::ppc::detail::StubFirstCall(&REX_EXPORT_STUB_OF(name).seen)) [[unlikely]]      \
+      ::rex::ppc::detail::StubWarn(&REX_EXPORT_STUB_OF(name).seen,                           \
+                                   rex_stub_on_ ? " - the console's answer" : "");           \
+    if (rex_stub_on_)                                                                        \
+      ctx.r3.u64 = static_cast<uint32_t>(retval);                                            \
+  }                                                                                          \
+  REX_EXPORT_STUB_REGISTER(name)
 
 namespace rex {
 

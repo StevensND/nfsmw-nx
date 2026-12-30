@@ -202,7 +202,7 @@ struct Thread {
   struct Coming {
     uint32_t line = 0xFFFFFFFFu;
     uint64_t ready = 0;
-    bool far = false;  // port 799: brought into the L2 by a prefetch of the L2 only
+    bool far_line = false;  // port 799: brought into the L2 by a prefetch of the L2 only
   };
   // Port 799: the TLBs, a page number + 1 each (the first: 16 sets of 2 for its 32 entries; the second: 256 sets of 4).
   uint32_t tlb1_[16][2]{}, tlb2_[256][4]{};
@@ -275,7 +275,7 @@ struct Thread {
     uint64_t queue = 0;  // port 799: the other lines on their way
     if (kQueueCycles && !in_l2)
       for (uint32_t k = 0; k < kFills; ++k) queue += fill_[k] > at ? kQueueCycles : 0;
-    *b = in_l2 ? (c.line == line && c.ready > at ? c.ready : at) + kL2Cycles + (c.line == line && c.far ? kFarExtra : 0)
+    *b = in_l2 ? (c.line == line && c.ready > at ? c.ready : at) + kL2Cycles + (c.line == line && c.far_line ? kFarExtra : 0)
                : at + kMemoryCycles + queue;  // or still on its way to the L2
     coming_[line & 511] = {line, *b, false};
     return *b;

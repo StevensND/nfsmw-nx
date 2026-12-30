@@ -1,0 +1,19 @@
+// Port 2060 (CMAA2, 2026-12-28): Conservative Morphological Anti-Aliasing 2 (Filip Strugar, Intel;
+// github.com/GameTechDev/CMAA2). Copyright (c) 2018, Intel Corporation. Licensed under the Apache License, Version 2.0:
+// http://www.apache.org/licenses/LICENSE-2.0 ; distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
+// CHANGED from Intel's CMAA2.hlsl (four compute passes with lists over a buffer): written anew as drawing for the Tegra X1; see render/cmaa2.cpp.
+#ifndef CMAA2_AT
+#define CMAA2_AT 5  // (a compute pass has its bindings from 0 on)
+#endif
+layout(std140, binding = CMAA2_AT) uniform Cmaa2Constants
+{
+    vec4 pic;    // a block of four pixels in the picture's uv; a pixel in it
+    vec4 edg;    // 1 / the size of the picture of edges, in blocks; the step an edge needs; the part of the steps beside it that is taken off
+    vec4 end;    // the last column and row of blocks where the picture ends within one (else past all)
+    uvec4 most;  // how many blocks (or corners) and lines the buffer has room for; where the lines begin, in words, and the middles of Zs
+    uvec4 rest;  // the edges that are in the picture in such a column, such a row; the cells across and down
+};
+#ifndef CMAA2_CORNERS
+#define CMAA2_CORNERS 6u  // of a rectangle: two triangles
+#endif
+#define CMAA2_CORNER_WORDS 3u  // of a pixel with a corner: its place, the edges around it (then red and green as 16-bit floats), blue

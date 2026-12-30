@@ -69,12 +69,19 @@ public:
     uint64_t begin, end;
   };
   void HandOff(std::vector<Range> &out);
+  // Port 1885: how much that would be.
+  uint64_t HandOffBytes() const {
+    uint64_t bytes = 0;
+    for (size_t i = 0; host_cached_ && i <= current_ && i < chunks_.size(); ++i)
+      bytes += chunks_[i].written - chunks_[i].published;
+    return bytes;
+  }
   // The slot's fence has been waited: nothing uses the ring's memory.
   void Reset();
   // banjo-nx (2026-10-23, batch 6): the Reset() calls of every ring so far: an allocation made while this is unchanged
   // still holds what was written into it (render/draw.cpp keeps fetch copies and converted streams across kicks).
   static uint64_t Resets() { return s_resets_; }
-  UploadAllocation Allocate(uint64_t size, uint64_t alignment = 256);
+  UploadAllocation Allocate(uint64_t size, uint64_t alignment = 256) { return AllocateWithRoom(size, size, alignment); }  // (port 1429)
   // banjo-nx (2026-10-19, render-thread proposal 10): 'size' bytes, with 'room' bytes (>= size) left in the chunk from
   // the allocation's start (a uniform buffer bound at a fixed size over a smaller allocation stays inside the chunk);
   // only 'size' is taken, so only that is published.
@@ -83,6 +90,15 @@ public:
   const plume::RenderBuffer *CurrentBuffer() const {
     return current_ < chunks_.size() ? chunks_[current_].buffer.get() : nullptr;
   }
+  // Port 1101 (gracemeria-nx, 2026-12-26): whether the next Allocate of 'size' stays in the current chunk.
+  bool FitsCurrent(uint64_t size, uint64_t alignment = 256) const {
+    alignment = alignment < 16 ? 16 : alignment;
+    return current_ < chunks_.size() &&
+           ((offset_ + alignment - 1) & ~(alignment - 1)) + size <= chunks_[current_].size;
+  }
+  // Port 1101: a chunk this frame has written, from its start and with no room taken: for a draw all of whose data is in it
+  // already (size is 0; cpu is the chunk's first byte, not to be written). Empty for any other buffer.
+  UploadAllocation BindUsedChunk(const plume::RenderBuffer *buffer) const;
   UploadAllocation Upload(const void *data, uint64_t size, uint64_t alignment = 256);
   uint64_t Bytes() const;
   // Port 506 (dmc_upload_ring_reclaim): called when a chunk could not be made, before the smaller sizes are tried; without
@@ -92,7 +108,9 @@ public:
   void SetFailInject(uint32_t every) { fail_inject_ = every; }
 
 private:
-  struct Chunk {
+  // Port 1619 (host code round 2, 2026-12-27): a chunk's 64 bytes in one cache line, and what an allocation reads of the ring (the
+  // list, the chunk's number, the offset) in one: an allocation met four lines, now two.
+  struct alignas(64) Chunk {
     std::unique_ptr<plume::RenderBuffer> buffer;
     uint8_t *mapped = nullptr;
     uint64_t size = 0;
@@ -102,12 +120,13 @@ private:
   };
 
   bool AddChunk(uint64_t min_size);
+  bool NextChunk(uint64_t room);
 
   plume::RenderDevice *device_ = nullptr;
   const char *name_ = "upload";
   bool constant_sets_ = false;
   bool host_cached_ = false;
-  std::vector<Chunk> chunks_;
+  alignas(64) std::vector<Chunk> chunks_;
   size_t current_ = 0;
   uint64_t offset_ = 0;
   // The most chunks a frame used since the last trim, and the resets since.
@@ -118,5 +137,9 @@ private:
   uint32_t fail_inject_ = 0;  // port 506's test
   uint64_t chunks_tried_ = 0;
 };
+
+// Port 1269 (MPayne3-nx, maafeu, 2026-12-26; renut_cpu_filled_blocks): 'desc' marked as an upload buffer that the CPU fills
+// (RenderBufferDesc::cpuFilled): the rings' chunks and the vertex copies'.
+plume::RenderBufferDesc CpuFilled(plume::RenderBufferDesc desc);
 
 } // namespace renut::gpu

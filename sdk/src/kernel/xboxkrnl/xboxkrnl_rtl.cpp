@@ -16,12 +16,16 @@
 #include <atomic>
 #include <cstdio>
 #include <atomic>  // port 459
+#include <chrono>  // port 1170
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <thread>  // port 1170
 
 #include <rex/chrono/chrono_steady_cast.h>
 #include <rex/cvar.h>
+#include <rex/hot_data.h>  // port 1461
+#include <rex/latched_switch.h>  // port 1178
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/kernel/xboxkrnl/rtl.h>
 #include <rex/kernel/xboxkrnl/threading.h>
@@ -30,6 +34,9 @@
 #include <rex/system/xobject.h>
 #include <rex/types.h>
 #include <rex/string.h>
+#include <rex/system/barging_lock.h>  // port 1170
+#include <rex/system/critsec_sites.h>  // port 1185
+#include <rex/system/wait_trace.h>  // port 1185: ThreadCpuNs
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/system/util/string_utils.h>
@@ -39,6 +46,7 @@
 #include <rex/thread.h>
 #include <rex/sys_counters.h>
 #include <rex/thread/atomic.h>
+#include "event_words.h"  // port 1674
 
 REXCVAR_DECLARE(bool, kernel_stale_stash_check);  // port 534: system/xobject.cpp (global)
 
@@ -93,6 +101,9 @@ void RtlFillMemoryUlong_entry(mapped_void destination, u32 length, u32 pattern) 
   for (uint32_t n = 0; n < count; n++, p++) {
     *p = swapped_pattern;
   }
+  // Port 992 (nfsmw-nx's finding): a host write of guest memory marks its store cards, as the CRT hooks' memset does.
+  std::atomic_thread_fence(std::memory_order_release);
+  rex::memory::MarkStoreCardsHost(destination.as<uint8_t*>(), size_t(count) * 4);
 }
 
 u32 RtlUpperChar_entry(u32 in) {
@@ -372,6 +383,14 @@ REXCVAR_DEFINE_INT32(kernel_critsec_spin, 0, "Kernel",
                      "RtlEnterCriticalSection on a critical section initialised without a spin count: tries to take "
                      "the lock this many times (with a CPU yield between tries, ~1-2 us for 64) before falling back to "
                      "the full host waiter. 0 = the original behaviour (no spin)");
+// Port 1001 (Street12-NX, JohnJames29, 2026-12-26; its own default is 64 with kernel_critsec_direct_futex).
+REXCVAR_DEFINE_INT32(kernel_critsec_max_spin, 0, "Kernel",
+                     "Street12-NX: the most tries RtlEnterCriticalSection makes on a section the game gave a spin count (up to "
+                     "65,280, a CPU yield between them) before the thread waits: on fewer cores than the 360's the owner may "
+                     "not run meanwhile. 0 = the game's own count, as before (timing only; where a section is held briefly a "
+                     "cap costs a wait and a wake, so a console A/B first)")
+    .range(0, 65280)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Port 534 (wwe2k14-nx, its 7a289a92; kernel_stale_stash_check): the header's wait list words are where
 // XObject::StashHandle keeps the handle of the host event a contended section waits on. Initialisation left them as
@@ -380,15 +399,19 @@ REXCVAR_DEFINE_INT32(kernel_critsec_spin, 0, "Kernel",
 // ever (WWE 2K14 with its DLC, in Wwise). The 360 kernel's initialisation resets the wait list, as KeInitializeEvent's
 // zeroing does here; the next contended wait makes the section's event again.
 static void ResetCriticalSectionWaitList(X_RTL_CRITICAL_SECTION* cs) {
-  static const bool on = REXCVAR_GET(kernel_stale_stash_check);
+  static std::atomic<int8_t> on_slot{0};  // port 1178
+  const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(kernel_stale_stash_check)); });
   if (!on || !cs)
     return;
   cs->header.wait_list_flink = 0;
   cs->header.wait_list_blink = 0;
 }
 
+static void ResetBargingSection(uint32_t cs_va);  // port 1170, below
+
 void xeRtlInitializeCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cs_ptr) {
   ResetCriticalSectionWaitList(cs);  // port 534
+  ResetBargingSection(cs_ptr);       // port 1170
   cs->header.type = 1;      // EventSynchronizationObject (auto reset)
   cs->header.absolute = 0;  // spin count div 256
   cs->header.signal_state = 0;
@@ -412,6 +435,7 @@ X_STATUS xeRtlInitializeCriticalSectionAndSpinCount(X_RTL_CRITICAL_SECTION* cs, 
   }
 
   ResetCriticalSectionWaitList(cs);  // port 534
+  ResetBargingSection(cs_ptr);       // port 1170
   cs->header.type = 1;  // EventSynchronizationObject (auto reset)
   cs->header.absolute = spin_count_div_256;
   cs->header.signal_state = 0;
@@ -437,42 +461,213 @@ REXCVAR_DEFINE_BOOL(kernel_critsec_pcr_owner, true, "Kernel",
                     "thread from the processor control region the guest context points at (r13) instead of "
                     "looking the host thread up; false = the lookup");
 
+// Port 1170 (mf2_nx, MasaGratoR, 2026-12-26): named sections without the kernel's hand-over, and a note in the log that
+// names the sections that need it (rex/system/barging_lock.h says what the 360's section promises and what of it the
+// named ones keep). Off for a section nobody names: the order in which waiting threads get the lock is the 360's then.
+REXCVAR_DEFINE_STRING(kernel_critsec_barging, "", "Kernel",
+                      "Port 1170 (mf2_nx): critical sections taken without the kernel's hand-over, by guest address in "
+                      "hex, comma-separated (up to 16), or * for all. A release frees the lock and wakes a waiter "
+                      "instead of giving the lock to a thread that is not running yet (a lock convoy: every thread "
+                      "queues behind it); a thread that waited 1 ms gets the lock at the next release, in turn. The "
+                      "log names candidates (kernel_critsec_convoy_note). Empty: none, the 360's order of waiters")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(kernel_critsec_convoy_note, true, "Kernel",
+                    "Port 1170: the log names a critical section whose lock belonged to threads that were not running "
+                    "yet for 0.5 s of 10 s or more (a lock convoy, see kernel_critsec_barging); once a section, at most "
+                    "8 lines. Two clock reads on the blocking path only. false: no notes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
 // The two settings, read once at the game's first critical section call (long after the configuration was loaded):
 // a cvar read is an out-of-line call, which is what this path is rid of.
 struct GuestCriticalSectionConfig {
   bool pcr_owner;
   uint32_t spin;
-  bool direct_futex;
+  bool barging;      // port 1170: kernel_critsec_barging names at least one section
 };
+// Port 1170: the named sections' locks. The PC has no address wait of its own here: a short sleep between two looks
+// stands in for it (the lock's sleeps are all timed re-checks), which is enough to check a game's picture and logic.
+struct CriticalSectionOs {
+  static bool WaitIfEqual(std::atomic<uint32_t>* word, uint32_t value, int64_t ns) {
+#if defined(__SWITCH__)
+    return RexSwitchWaitIfEqual(reinterpret_cast<volatile uint32_t*>(word), value, ns);
+#else
+    if (word->load(std::memory_order_relaxed) == value)
+      std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(ns, 50'000)));
+    return true;
+#endif
+  }
+  static void Wake(std::atomic<uint32_t>* word, int32_t count) {
+#if defined(__SWITCH__)
+    RexSwitchWakeAddress(reinterpret_cast<volatile uint32_t*>(word), count);
+#else
+    (void)word;
+    (void)count;
+#endif
+  }
+  static int64_t NowNs() { return int64_t(::rex::system::waitreg::NowNs()); }
+  static void Relax() {
+#if defined(__aarch64__)
+    for (int i = 0; i < 16; ++i) asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+  }
+};
+using BargingSection = ::rex::system::BargingLock<CriticalSectionOs>;
+::rex::system::BargingTable<CriticalSectionOs> g_barging_sections;
+// The list is read once, before the word below says it was: a thread that reads the word relaxed may look a section up
+// right after, so the table is made under a lock and the word published with release (the lookup is behind an acquire
+// load of its own, taken only when the word says a section is named).
+std::atomic<bool> g_barging_ready{false};
+bool LatchBargingSections() {
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (!g_barging_ready.load(std::memory_order_relaxed)) {
+    const std::string list = REXCVAR_GET(kernel_critsec_barging);
+    if (const uint32_t bad = g_barging_sections.Configure(list))
+      REXKRNL_WARN("kernel_critsec_barging: {} of the addresses in \"{}\" not read (hex, at most 16)", bad, list);
+    if (g_barging_sections.Any())
+      REXKRNL_INFO("kernel_critsec_barging: {} without the kernel's hand-over",
+                   g_barging_sections.All() ? std::string("every critical section")
+                                            : std::to_string(g_barging_sections.Listed()) + " critical section(s)");
+    g_barging_ready.store(true, std::memory_order_release);
+  }
+  return g_barging_sections.Any();
+}
+// Only with GuestCriticalSection().barging. Null: this section keeps the kernel's hand-over.
+[[gnu::noinline]] BargingSection* FindBargingSection(uint32_t cs_va) {
+  (void)g_barging_ready.load(std::memory_order_acquire);
+  return g_barging_sections.Find(cs_va);
+}
+
+bool SectionSitesOn();  // port 1185
+bool SectionWatched();   // port 678: prototype_watch_critsec names one
+bool CritSecNotesKey();  // port 678: kernel_critsec_wait_notes
+
 // Port 459 (2026-11-30; a sweep of the tree for hot-path costs): the three settings packed in one constant-initialised
-// word (bit 0: read; bit 1: pcr_owner; bit 2: direct_futex; bits 32-63: spin), read relaxed: the function-local static
-// struct it replaces cost a load-acquire of its guard (two in RtlEnterCriticalSection's path) at every call, the SDK
+// word (bit 0: read; bit 1: pcr_owner; bit 2: direct_futex; bits 16-31: max_spin, port 1001; bits 32-63: spin), read
+// relaxed: the function-local static struct it replaces cost a load-acquire of its guard (two in RtlEnterCriticalSection's path) at every call, the SDK
 // being built with thread-safe statics. One word is one consistent read of all three; a late latch stores the same.
+// Port 1170: bit 3: a section is named in kernel_critsec_barging; bit 4: kernel_critsec_convoy_note.
+// Port 1461 (host code round, 2026-12-27; ideas 6603 to 6609): bit 6: kernel_critsec_wait_notes (its own latched byte before);
+// bit 5, "plain": the word was read, the owner comes from the PCR, no section is named or watched and none spins by default.
+// One bit answers what an enter asked in three words and a leave in two, and everything else is behind it, in functions of
+// its own: the free section's enter and leave need no stack frame.
+constexpr uint64_t kCsRead = 1, kCsPcrOwner = 2, kCsDirectFutex = 4, kCsBarging = 8, kCsConvoyNote = 16, kCsPlain = 32,
+                   kCsWaitNotes = 64;
 std::atomic<uint64_t> g_critical_section_config{0};
 [[gnu::cold, gnu::noinline]] uint64_t LatchCriticalSectionConfig() {
-  const uint64_t word = 1u | (REXCVAR_GET(kernel_critsec_pcr_owner) ? 2u : 0u) |
-                        (REXCVAR_GET(kernel_critsec_direct_futex) ? 4u : 0u) |
-                        (uint64_t(static_cast<uint32_t>(std::max(REXCVAR_GET(kernel_critsec_spin), 0))) << 32);
+  uint64_t word = kCsRead | (REXCVAR_GET(kernel_critsec_pcr_owner) ? kCsPcrOwner : 0) |
+                  (REXCVAR_GET(kernel_critsec_direct_futex) ? kCsDirectFutex : 0) |
+                  (LatchBargingSections() || SectionSitesOn() ? kCsBarging : 0) |  // port 1170 (port 1185: leaves ask there)
+                  (REXCVAR_GET(kernel_critsec_convoy_note) ? kCsConvoyNote : 0) | (CritSecNotesKey() ? kCsWaitNotes : 0) |
+                  (uint64_t(std::clamp(REXCVAR_GET(kernel_critsec_max_spin), 0, 65280)) << 16) |  // port 1001
+                  (uint64_t(static_cast<uint32_t>(std::max(REXCVAR_GET(kernel_critsec_spin), 0))) << 32);
+  if ((word & (kCsPcrOwner | kCsBarging)) == kCsPcrOwner && (word >> 32) == 0 && !SectionWatched() &&
+      !rex::thread::LegacyBarrierOn())  // (port 1676)
+    word |= kCsPlain;
   g_critical_section_config.store(word, std::memory_order_relaxed);
   return word;
 }
-[[gnu::always_inline]] inline GuestCriticalSectionConfig GuestCriticalSection() {
-  uint64_t word = g_critical_section_config.load(std::memory_order_relaxed);
-  if (!word) [[unlikely]]
-    word = LatchCriticalSectionConfig();
-  return GuestCriticalSectionConfig{(word & 2u) != 0, uint32_t(word >> 32), (word & 4u) != 0};
+[[gnu::always_inline]] inline uint64_t CriticalSectionWord() {
+  const uint64_t word = LoadPlain(g_critical_section_config);
+  return word ? word : LatchCriticalSectionConfig();
 }
-inline void WakeCriticalSectionWaiter(X_RTL_CRITICAL_SECTION* cs) {
+// (The raw exports' question; a word not read yet says no.)
+[[gnu::always_inline]] inline bool PlainCriticalSections() {
+  return (LoadPlain(g_critical_section_config) & kCsPlain) != 0;
+}
+[[gnu::always_inline]] inline GuestCriticalSectionConfig GuestCriticalSection() {
+  const uint64_t word = CriticalSectionWord();
+  return GuestCriticalSectionConfig{(word & kCsPcrOwner) != 0, uint32_t(word >> 32), (word & kCsBarging) != 0};
+}
+// Port 1001: whether the section's header is a kernel object now (XObject::StashHandle's signature), read each time anew.
+[[maybe_unused]] inline bool CriticalSectionIsObject(X_RTL_CRITICAL_SECTION* cs) {
+  constexpr uint32_t kSignatureInMemory = rex::byte_swap(static_cast<uint32_t>(kXObjSignature));  // as StashHandle writes it
+  return __atomic_load_n(reinterpret_cast<volatile uint32_t*>(&cs->header.wait_list_flink), __ATOMIC_ACQUIRE) ==
+         kSignatureInMemory;
+}
+
+// Port 1170: the convoy meter (blocking path only). The key is the section's host address, low half: one section, one key.
+::rex::system::HandOverMeter g_hand_overs;
+inline uint32_t HandOverKey(const X_RTL_CRITICAL_SECTION* cs) { return uint32_t(reinterpret_cast<uintptr_t>(cs)); }
+[[gnu::cold, gnu::noinline]] void NoteConvoy(const X_RTL_CRITICAL_SECTION* cs,
+                                             const ::rex::system::HandOverMeter::Report& r) {
+  static std::atomic<uint32_t> lines{0};
+  if (lines.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+  REXKRNL_INFO("Critical section {:08X}: in {} hand-overs within 10 s its lock belonged for {:.0f} ms (worst {:.1f}) to "
+               "threads that were not running yet: a lock convoy; try kernel_critsec_barging = \"{:08X}\"",
+               ::rex::system::kernel_state()->memory()->HostToGuestVirtual(cs), r.count, double(r.lost_ns) / 1e6,
+               double(r.worst_ns) / 1e6, ::rex::system::kernel_state()->memory()->HostToGuestVirtual(cs));
+}
+// Port 1913 (host code round, 2026-12-28; idea 9520): the numbers stand in the word of the section's event, on the line that both threads of a
+// hand-over write anyway. The table, a line more that went from core to core and back at each, has the sections without such a word.
+[[gnu::cold, gnu::noinline]] void HandedInTable(const X_RTL_CRITICAL_SECTION* cs) {
+  g_hand_overs.Handed(HandOverKey(cs), CriticalSectionOs::NowNs());
+}
+[[gnu::cold, gnu::noinline]] void TakenInTable(const X_RTL_CRITICAL_SECTION* cs) {
+  ::rex::system::HandOverMeter::Report report;
+  if (g_hand_overs.Taken(HandOverKey(cs), CriticalSectionOs::NowNs(), report)) NoteConvoy(cs, report);
+}
+// `event`: EventOfSection, as it was before the wait.
+[[gnu::always_inline]] inline void NoteHandOverTaken(const X_RTL_CRITICAL_SECTION* cs, rex::thread::EventWord* event) {
+  if (!event) [[unlikely]]
+    return TakenInTable(cs);
+  rex::thread::HandOverReport report;
+  if (event->hand_over().Taken(CriticalSectionOs::NowNs(), report)) [[unlikely]]
+    NoteConvoy(cs, report);
+}
+
 #if defined(__SWITCH__)
-  auto* signal_word = reinterpret_cast<volatile uint32_t*>(&cs->header.signal_state);
-  if (GuestCriticalSection().direct_futex &&
-      (reinterpret_cast<uintptr_t>(signal_word) & 3u) == 0u &&
-      cs->header.wait_list_flink != kXObjSignature) {
+// (kernel_critsec_direct_futex; port 1461: a function of its own, as the sleep is below.)
+[[gnu::noinline]] void WakeOnSignalWord(X_RTL_CRITICAL_SECTION* cs, volatile uint32_t* signal_word) {
+  if (cs->header.wait_list_flink != kXObjSignature) {
     __atomic_store_n(signal_word, 1u, __ATOMIC_RELEASE);
     RexSwitchWakeAddress(signal_word, 1);
     return;
   }
+  // Port 1001 (sleeping-dogs-nx, BanhMi93P, 2026-12-26): the header became a kernel object (some call waited on the section
+  // as one) while a thread may still sleep on the word: it is woken too, to look and to wait on the object.
+  xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs), 1, 0);
+  RexSwitchWakeAddress(signal_word, -1);
+}
+#endif
+// Port 1674: the word of the event that the contended section's header became at its first wait, once it stands in handle_words.h
+// (after a few hand-overs); null: the way by the object.
+[[gnu::always_inline]] inline rex::thread::EventWord* EventOfSection(const X_RTL_CRITICAL_SECTION* cs) {
+  uint32_t type;
+  const auto* const entry = rex::system::util::g_handle_words.OfHeader(
+      reinterpret_cast<const uint32_t*>(&cs->header), uint32_t(reinterpret_cast<uintptr_t>(cs)), uint32_t(kXObjSignature), &type);
+  return entry && type <= 1 ? LoadPlain(entry->event) : nullptr;
+}
+// Port 1674 (host code round 2, 2026-12-27; idea 7751): xeKeWaitForSingleObject(cs, 8, 0, 0, nullptr) on that word.
+[[gnu::always_inline]] inline bool WaitOnSectionWord(rex::thread::EventWord* word) {
+  X_STATUS status;
+  if (!word || !rex::kernel::WordWaitsOn() || !EventCallsOpen()) [[unlikely]]
+    return false;
+  rex::kernel::RunGuestBlockHookFast();  // (a held draw run published first, as there)
+  return XObject::WaitOnWord(*word, nullptr, &status);
+}
+// Port 1461: out of line, so that a leave nobody waits for is the count's exclusive pair and a return.
+[[gnu::noinline]] void WakeCriticalSectionWaiter(X_RTL_CRITICAL_SECTION* cs) {
+  const uint64_t word = CriticalSectionWord();
+  rex::thread::EventWord* const event = EventOfSection(cs);
+  if (word & kCsConvoyNote) {  // port 1170
+    if (event) [[likely]]
+      event->hand_over().Handed(CriticalSectionOs::NowNs());
+    else
+      HandedInTable(cs);
+  }
+  // Port 1674 (idea 7750): the section's event by its header alone (event_words.h): one atomic change and the wake.
+  int32_t wake;
+  if (event && !(word & kCsDirectFutex) && rex::kernel::WordWaitsOn() && EventCallsOpen() && event->SetWaited(&wake)) [[likely]] {
+    if (wake) WakeWaiters(*event, wake);
+    return;
+  }
+#if defined(__SWITCH__)
+  auto* signal_word = reinterpret_cast<volatile uint32_t*>(&cs->header.signal_state);
+  if ((word & kCsDirectFutex) && (reinterpret_cast<uintptr_t>(signal_word) & 3u) == 0u) return WakeOnSignalWord(cs, signal_word);
 #endif
   xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs), 1, 0);
 }
@@ -495,42 +690,65 @@ inline uint32_t CriticalSectionOwner(PPCContext& ctx, uint8_t* base) {
 }
 }  // namespace
 
+// Port 1170: a named section's address initialised (again): free, no waiters, as the guest's words say.
+static void ResetBargingSection(uint32_t cs_va) {
+  if (!GuestCriticalSection().barging) return;
+  if (BargingSection* lock = FindBargingSection(cs_va)) lock->Reset();
+}
+
 // Port 678 (prototype-nx, 2026-11-28): the sections threads block on right now, for the stall watchdog (wait_registry.h's
 // DescribeCritSecWaits). A slot per blocked thread; written only on the blocking path.
 namespace {
-struct CritSecWaitSlot {
-  std::atomic<uint32_t> cs_va{0};
+// Port 1461 (idea 6604): the waiter as its KTHREAD's address; the dump makes the words "name (KTHREAD 0x...)" from it, as it does
+// for the section's owner. They were printed into the slot at every blocked enter (0.08 ms a frame of snprintf), for a dump
+// that reads them when a game hangs. 0: a host thread. (An address in the game's memory and a handle looked up in the object
+// table: nothing here points at a thread that may be gone by the time of the dump.)
+// Port 1674 (idea 7752): a line for each thread (the game's main and drawing threads' slots lay on one, which went to and fro at
+// every blocked enter), and the section by its host address: the dump asks for the guest's.
+struct alignas(64) CritSecWaitSlot {
+  std::atomic<const X_RTL_CRITICAL_SECTION*> cs{nullptr};
+  std::atomic<uint32_t> kthread{0};
   std::atomic<uint64_t> since_ns{0};
-  char waiter[48] = {};
 };
 constexpr size_t kCritSecSlots = 64;
 CritSecWaitSlot g_critsec_slots[kCritSecSlots];
 std::atomic<uint32_t> g_critsec_next{0};
-thread_local int t_critsec_slot = -1;
+// (Port 1911: the thread's slot is its OwnLine's critsec_slot.)
 
 // Port 678 (prototype-nx): key kernel_critsec_wait_notes (true: as prototype-nx; false: a blocked enter writes no slot).
 REXCVAR_DEFINE_BOOL(kernel_critsec_wait_notes, true, "Kernel",
                     "Port 678 (prototype-nx, 2026-11-28): a thread that blocks entering a guest critical section leaves a "
                     "note (its name, the section, when) for the stall watchdog's dump, which then names the blocked "
-                    "sections and their owners. Written on the blocking path only, one snprintf. false: no notes")
+                    "sections and their owners. Written on the blocking path only, three words. false: no notes")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-bool CritSecNotesOn() {
-  static const bool on = REXCVAR_GET(kernel_critsec_wait_notes);
-  return on;
-}
+bool CritSecNotesKey() { return REXCVAR_GET(kernel_critsec_wait_notes); }
 
-void CritSecWaitBegin(const X_RTL_CRITICAL_SECTION* cs) {
-  if (!CritSecNotesOn()) return;
-  if (t_critsec_slot < 0) t_critsec_slot = int(g_critsec_next.fetch_add(1) % kCritSecSlots);
-  CritSecWaitSlot& slot = g_critsec_slots[t_critsec_slot];
-  if (XThread* t = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr) {  // a host thread has no guest thread
-    snprintf(slot.waiter, sizeof(slot.waiter), "%s (KTHREAD 0x%08x)", t->name().c_str(), t->guest_object());
-  }
+// The slot written, for the end of the wait (null: no notes). kthread: the thread that waits, as the section will name it.
+inline CritSecWaitSlot* CritSecWaitBegin(const X_RTL_CRITICAL_SECTION* cs, uint32_t kthread, uint64_t word) {
+  if (!(word & kCsWaitNotes)) return nullptr;
+  int32_t& mine = rex::thread::Own().critsec_slot;
+  if (mine < 0) [[unlikely]]
+    mine = int(g_critsec_next.fetch_add(1) % kCritSecSlots);
+  CritSecWaitSlot& slot = g_critsec_slots[mine];
+  slot.kthread.store(kthread, std::memory_order_relaxed);
   slot.since_ns.store(::rex::system::waitreg::NowNs(), std::memory_order_relaxed);
-  slot.cs_va.store(::rex::system::kernel_state()->memory()->HostToGuestVirtual(cs), std::memory_order_release);
+  slot.cs.store(cs, std::memory_order_release);
+  return &slot;
 }
-void CritSecWaitEnd() {
-  if (CritSecNotesOn() && t_critsec_slot >= 0) g_critsec_slots[t_critsec_slot].cs_va.store(0, std::memory_order_release);
+inline void CritSecWaitEnd(CritSecWaitSlot* slot) {
+  if (slot) slot->cs.store(nullptr, std::memory_order_release);
+}
+// For the dump: the name of the thread whose KTHREAD this is, by the handle its header carries.
+std::string KThreadName(::rex::system::KernelState* ks, const uint8_t* base, uint32_t kthread) {
+  // Independent audit: no XObject::GetNativeObject here. It takes the global critical region (the dump runs when
+  // threads are stuck, possibly inside it) and creates a host object for a header that has none. The handle a
+  // KTHREAD's header carries once its object was made (wait_list_flink = the signature, wait_list_blink = the
+  // handle) is looked up in the object table, which creates nothing.
+  const auto* header = reinterpret_cast<const X_DISPATCH_HEADER*>(base + kthread);
+  if (kthread < 0xFFFFFF00u && uint32_t(header->wait_list_flink) == uint32_t(kXObjSignature)) {
+    if (auto t = ks->object_table()->LookupObject<XThread>(uint32_t(header->wait_list_blink))) return t->name();
+  }
+  return "unnamed KTHREAD";
 }
 }  // namespace
 
@@ -557,14 +775,56 @@ std::atomic<uint32_t> g_watched_section{0xFFFFFFFFu};
   return va;
 }
 [[gnu::always_inline]] inline uint32_t WatchedSection() {
-  const uint32_t va = g_watched_section.load(std::memory_order_relaxed);
+  const uint32_t va = LoadPlain(g_watched_section);
   return va != 0xFFFFFFFFu ? va : LatchWatchedSection();
 }
+bool SectionWatched() { return WatchedSection() != 0; }  // (port 1461: the one bit's part)
 void NoteWatchedEnterOf(uint32_t owner) {
   WatchedEnter& e = g_watched_enters[g_watched_next.fetch_add(1) % 8];
   ::rex::system::waitreg::WaitGuestCallers(e.callers);
   e.at_ns.store(::rex::system::waitreg::NowNs(), std::memory_order_relaxed);
   e.owner.store(owner, std::memory_order_release);
+}
+// Port 1185 (mf2_nx, MasaGratoR, 2026-12-26): the watched section's holds and waits by thread and call site every 10 s
+// (rex/system/critsec_sites.h): what tells a lock convoy (kernel_critsec_barging) from a section held too long.
+REXCVAR_DEFINE_BOOL(renut_watch_critsec_sites, false, "Kernel",
+                    "Diagnostic (mf2_nx): the critical section of prototype_watch_critsec in the log every 10 s: by thread "
+                    "and call site how often it was taken, how long held (and how much of that its owner ran) and waited for")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+::rex::system::SectionSites g_section_sites;                 // only touched by the section's owner
+std::vector<::rex::system::SectionSite> g_section_report;  // the owner's while g_section_report_state is 0, then the logger's
+std::atomic<int> g_section_report_state{0};                 // 0 none, 1 made, 2 being logged
+bool SectionSitesOn() { return REXCVAR_GET(renut_watch_critsec_sites) && WatchedSection() != 0; }
+[[gnu::cold, gnu::noinline]] void LogSectionReport() {  // before the section is asked for
+  int made = 1;
+  if (!g_section_report_state.compare_exchange_strong(made, 2, std::memory_order_acquire)) return;
+  REXKRNL_INFO("[critsec] {:08X}, 10 s: {} sites", WatchedSection(), g_section_report.size());
+  for (size_t i = 0; i < g_section_report.size() && i < 32; ++i) {
+    const ::rex::system::SectionSite& s = g_section_report[i];
+    REXKRNL_INFO("[critsec]   thread {:08X} at {:08X}: taken {} times, held {:.1f} ms (worst {:.2f}; its owner ran {:.1f} of them); "
+                 "waited {} times, {:.1f} ms (worst {:.2f})",
+                 s.thread, s.lr, s.taken, double(s.held_ns) / 1e6, double(s.held_max_ns) / 1e6, double(s.held_cpu_ns) / 1e6,
+                 s.waits, double(s.wait_ns) / 1e6, double(s.wait_max_ns) / 1e6);
+  }
+  g_section_report.clear();
+  g_section_report_state.store(0, std::memory_order_release);
+}
+[[gnu::cold, gnu::noinline]] void NoteSectionEntered(uint32_t cs_va, uint32_t owner, uint32_t lr, uint64_t asked_ns) {
+  const auto* cs = reinterpret_cast<const X_RTL_CRITICAL_SECTION*>(
+      ::rex::system::kernel_state()->memory()->virtual_membase() + cs_va);
+  if (cs->recursion_count != 1) return;  // the owner again
+  const uint64_t now = ::rex::system::waitreg::NowNs();
+  const uint64_t wait = asked_ns && now > asked_ns ? now - asked_ns : 0;  // (under 2 us: it was free)
+  g_section_sites.Entered(owner, lr, wait >= 2000 ? wait : 0, now, ::rex::system::waitreg::ThreadCpuNs());
+}
+[[gnu::cold, gnu::noinline]] void NoteSectionLeft() {  // still the owner's
+  if (g_section_report_state.load(std::memory_order_acquire) == 0) {
+    if (g_section_sites.Left(::rex::system::waitreg::NowNs(), ::rex::system::waitreg::ThreadCpuNs(), g_section_report))
+      g_section_report_state.store(1, std::memory_order_release);
+  } else {
+    std::vector<::rex::system::SectionSite> lost;  // (the report before is not logged yet: nobody asked for the section)
+    g_section_sites.Left(::rex::system::waitreg::NowNs(), ::rex::system::waitreg::ThreadCpuNs(), lost);
+  }
 }
 }  // namespace
 
@@ -575,29 +835,20 @@ std::string DescribeCritSecWaitsImpl() {
   uint8_t* base = ks->memory()->virtual_membase();
   const uint64_t now = ::rex::system::waitreg::NowNs();
   for (const CritSecWaitSlot& slot : g_critsec_slots) {
-    const uint32_t va = slot.cs_va.load(std::memory_order_acquire);
-    if (!va) continue;
-    const auto* cs = reinterpret_cast<const X_RTL_CRITICAL_SECTION*>(base + va);
+    const X_RTL_CRITICAL_SECTION* const cs = slot.cs.load(std::memory_order_acquire);
+    if (!cs) continue;
+    const uint32_t va = ks->memory()->HostToGuestVirtual(cs);
     const uint32_t owner = uint32_t(cs->owning_thread);
-    std::string owner_name = "none";
-    if (owner) {
-      // Independent audit: no XObject::GetNativeObject here. It takes the global critical region (the dump runs when
-      // threads are stuck, possibly inside it) and creates a host object for a header that has none. The handle a
-      // KTHREAD's header carries once its object was made (wait_list_flink = the signature, wait_list_blink = the
-      // handle) is looked up in the object table, which creates nothing.
-      owner_name = "unnamed KTHREAD";
-      const auto* header = reinterpret_cast<const X_DISPATCH_HEADER*>(base + owner);
-      if (owner < 0xFFFFFF00u && uint32_t(header->wait_list_flink) == uint32_t(kXObjSignature)) {
-        if (auto t = ks->object_table()->LookupObject<XThread>(uint32_t(header->wait_list_blink)))
-          owner_name = t->name();
-      }
-    }
+    const std::string owner_name = owner ? KThreadName(ks, base, owner) : "none";
+    char waiter[48] = {};  // (port 1461: made here)
+    if (const uint32_t kthread = slot.kthread.load(std::memory_order_relaxed))
+      snprintf(waiter, sizeof(waiter), "%s (KTHREAD 0x%08x)", KThreadName(ks, base, kthread).c_str(), kthread);
     const uint64_t since = slot.since_ns.load(std::memory_order_relaxed);
     char line[384];
     snprintf(line, sizeof(line),
              "[stall]     critical section 0x%08x: %s blocked %.1f s; owner now %s (KTHREAD 0x%08x), recursion %d, "
              "lock count (raw word) 0x%08x\n",
-             va, slot.waiter, now > since ? double(now - since) / 1e9 : 0.0, owner_name.c_str(), owner,
+             va, waiter, now > since ? double(now - since) / 1e9 : 0.0, owner_name.c_str(), owner,
              int32_t(cs->recursion_count), uint32_t(cs->lock_count));
     out += line;
   }
@@ -619,22 +870,80 @@ std::string DescribeCritSecWaitsImpl() {
   return out;
 }
 
+// Port 1461 (ideas 6603, 6605 to 6608): the enter in three functions, each the last thing the one before it does: the free (or the
+// owner's own) section in the export itself, the tries of a section with a spin count, the wait. They hand the owner on as the
+// section's bytes hold it (big-endian), as it was read from the PCR, so that nothing is turned round on the way.
+constexpr uint32_t kOneAsStored = rex::byte_swap(uint32_t{1});
+static_assert(std::endian::native == std::endian::little);
+[[gnu::always_inline]] inline uint32_t OwnerAsStored(const X_RTL_CRITICAL_SECTION* cs) { return cs->owning_thread.value; }
+[[gnu::always_inline]] inline void TakeSection(X_RTL_CRITICAL_SECTION* cs, uint32_t owner) {
+  cs->owning_thread.value = owner;
+  cs->recursion_count = 1;
+}
+
+#if defined(__SWITCH__)
+// kernel_critsec_direct_futex: the sleep on the section's own word.
+[[gnu::noinline]] static void SleepOnSignalWord(X_RTL_CRITICAL_SECTION* cs, volatile uint32_t* signal_word) {
+  // Any non-zero word counts as signalled (a guest-initialised header in guest byte order reads 0x01000000), so
+  // the loop never spins on a value it does not expect.
+  // Port 1001 (sleeping-dogs-nx, BanhMi93P, 2026-12-26): the header may become a kernel object while this thread sleeps on
+  // the word. The releases then go to the object, and the sleep had no end: the thread was stranded. It looks at the
+  // header at each turn, and every 100 ms unwoken, and waits on the object from then on, 100 ms at a time (a release
+  // written to the word just as the header changed is still in the word). The object started with the word's state: a
+  // release it gave is taken out of the word, or the next waiter would find it there again.
+  for (;;) {
+    if (CriticalSectionIsObject(cs)) {
+      uint64_t for_100_ms = uint64_t(-1'000'000);  // relative, in 100 ns
+      if (xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, &for_100_ms) == X_STATUS_SUCCESS) {
+        __atomic_store_n(signal_word, 0u, __ATOMIC_RELAXED);
+        break;
+      }
+    }
+    uint32_t seen = __atomic_load_n(signal_word, __ATOMIC_RELAXED);
+    if (seen != 0u) {
+      if (__atomic_compare_exchange_n(signal_word, &seen, 0u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        break;
+      }
+      continue;
+    }
+    if (!CriticalSectionIsObject(cs)) RexSwitchWaitIfEqual(signal_word, 0u, 100'000'000);
+  }
+}
+#endif
+
+// This thread is counted in lock_count and the section is another's: the wait for its release, which gives it the lock.
+[[gnu::noinline]] static void WaitForCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t owner) {
+  // Create a full waiter.
+  REX_SYS_COUNT(rex::syscount::kCritSecWait, 1);
+  const uint64_t word = CriticalSectionWord();
+  // port 678 (prototype-nx): for the stall watchdog, on both Switch paths and the others
+  CritSecWaitSlot* const note = CritSecWaitBegin(cs, rex::byte_swap(owner), word);
+  rex::thread::EventWord* const event = EventOfSection(cs);
+#if defined(__SWITCH__)
+  auto* signal_word = reinterpret_cast<volatile uint32_t*>(&cs->header.signal_state);
+  if ((word & kCsDirectFutex) && (reinterpret_cast<uintptr_t>(signal_word) & 3u) == 0u &&
+      cs->header.wait_list_flink != kXObjSignature)
+    SleepOnSignalWord(cs, signal_word);
+  else
+#endif
+  if (!WaitOnSectionWord(event)) [[unlikely]]  // port 1674
+    xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, nullptr);
+  CritSecWaitEnd(note);
+  if (word & kCsConvoyNote) NoteHandOverTaken(cs, event);  // port 1170
+
+  assert_true(cs->owning_thread == 0);
+  TakeSection(cs, owner);
+}
+
 // default_spin: the tries for a section initialised without a spin count (kernel_critsec_spin).
-static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread, uint32_t default_spin) {
-  REX_SYS_CENSUS(rex::syscount::kCensusCritSecEnter, 1);
+[[gnu::noinline]] static void SpinForCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t owner, uint32_t default_spin) {
   uint32_t spin_count = cs->header.absolute * 256;
   if (spin_count == 0) {
     // Plain InitializeCriticalSection has no spin count: a contended acquire went straight to the full
     // waiter (object lookup, host condition variable, a context switch each way).
     spin_count = default_spin;
-  }
-
-  if (cs->owning_thread == cur_thread) {
-    // We already own the lock.
-    REX_SYS_CENSUS(rex::syscount::kCensusCritSecRecursive, 1);
-    rex::thread::atomic_inc(&cs->lock_count);
-    cs->recursion_count++;
-    return;
+  } else if (const uint32_t most = uint32_t(CriticalSectionWord() >> 16) & 0xFFFFu; most && spin_count > most) {  // port 1001
+    spin_count = most;
   }
 
   // Spin loop (test, then test-and-set, with a CPU yield between tries so the owner's release is not slowed).
@@ -642,8 +951,7 @@ static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thre
     if (*reinterpret_cast<volatile int32_t*>(&cs->lock_count) == -1 &&
         rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
       // Acquired.
-      cs->owning_thread = cur_thread;
-      cs->recursion_count = 1;
+      TakeSection(cs, owner);
       return;
     }
 #if defined(__aarch64__)
@@ -651,57 +959,135 @@ static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thre
 #endif
   }
 
-  if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
-    // Create a full waiter.
-    REX_SYS_COUNT(rex::syscount::kCritSecWait, 1);
-    CritSecWaitBegin(cs);  // port 678 (prototype-nx): for the stall watchdog, on both Switch paths and the others
-#if defined(__SWITCH__)
-    auto* signal_word = reinterpret_cast<volatile uint32_t*>(&cs->header.signal_state);
-    if (GuestCriticalSection().direct_futex &&
-        (reinterpret_cast<uintptr_t>(signal_word) & 3u) == 0u &&
-        cs->header.wait_list_flink != kXObjSignature) {
-      // Any non-zero word counts as signalled (a guest-initialised header in guest byte order reads 0x01000000), so
-      // the loop never spins on a value it does not expect.
-      for (;;) {
-        uint32_t seen = __atomic_load_n(signal_word, __ATOMIC_RELAXED);
-        if (seen != 0u) {
-          if (__atomic_compare_exchange_n(signal_word, &seen, 0u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            break;
-          }
-          continue;
-        }
-        RexSwitchWaitIfEqual(signal_word, 0u, -1);
-      }
-    } else {
-      xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, nullptr);
-    }
-#else
-    xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, nullptr);
-#endif
-    CritSecWaitEnd();
-  }
+  if (rex::thread::atomic_inc(&cs->lock_count) != 0) return WaitForCriticalSection(cs, owner);
+  TakeSection(cs, owner);
+}
 
+// kPlain: the caller has asked PlainCriticalSections (port 1676: which says that no legacy barrier is wanted either).
+template <bool kPlain>
+[[gnu::always_inline]] inline int32_t CountIn(X_RTL_CRITICAL_SECTION* cs) {
+  return kPlain ? rex::thread::atomic_inc_plain(&cs->lock_count) : rex::thread::atomic_inc(&cs->lock_count);
+}
+template <bool kPlain>
+[[gnu::always_inline]] static inline void EnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t owner,
+                                                              uint32_t default_spin) {
+  REX_SYS_CENSUS(rex::syscount::kCensusCritSecEnter, 1);
+  if (OwnerAsStored(cs) == owner) {
+    // We already own the lock.
+    REX_SYS_CENSUS(rex::syscount::kCensusCritSecRecursive, 1);
+    CountIn<kPlain>(cs);
+    cs->recursion_count++;
+    return;
+  }
+  if ((cs->header.absolute | default_spin) != 0) return SpinForCriticalSection(cs, owner, default_spin);
+  if (CountIn<kPlain>(cs) != 0) [[unlikely]]
+    return WaitForCriticalSection(cs, owner);
   assert_true(cs->owning_thread == 0);
+  TakeSection(cs, owner);
+}
+
+// cur_thread: in the host's byte order. (Every caller but the plain export.)
+[[gnu::noinline]] static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread, uint32_t default_spin) {
+  EnterCriticalSection<false>(cs, rex::byte_swap(cur_thread), default_spin);
+}
+
+// Port 1170 (mf2_nx, MasaGratoR): Enter, TryEnter and Leave of a section named in kernel_critsec_barging: the lock is
+// barging_lock.h's, the guest's words say the same as before about its owner and recursion; lock_count is -1 free, 0 held
+// (+1 a recursion), without the waiters. Every way into and out of a section asks FindBargingSection first (the raw
+// exports, the _entry forms, the host's xeRtl*CriticalSectionAt), so a section has one kind of lock.
+static void EnterBarging(X_RTL_CRITICAL_SECTION* cs, BargingSection& lock, uint32_t cur_thread) {
+  REX_SYS_CENSUS(rex::syscount::kCensusCritSecEnter, 1);
+  if (cs->owning_thread == cur_thread) {
+    REX_SYS_CENSUS(rex::syscount::kCensusCritSecRecursive, 1);
+    rex::thread::atomic_inc(&cs->lock_count);
+    cs->recursion_count++;
+    return;
+  }
+  if (!lock.TryEnter()) {
+    REX_SYS_COUNT(rex::syscount::kCritSecWait, 1);
+    CritSecWaitSlot* const note = CritSecWaitBegin(cs, cur_thread, CriticalSectionWord());  // port 678: the stall watchdog's note
+    lock.EnterContended();
+    CritSecWaitEnd(note);
+  }
   cs->owning_thread = cur_thread;
   cs->recursion_count = 1;
+  cs->lock_count = 0;
+}
+
+static uint32_t TryEnterBarging(X_RTL_CRITICAL_SECTION* cs, BargingSection& lock, uint32_t thread) {
+  REX_SYS_CENSUS(rex::syscount::kCensusTryEnter, 1);
+  if (cs->owning_thread == thread) {
+    rex::thread::atomic_inc(&cs->lock_count);
+    ++cs->recursion_count;
+    return 1;
+  }
+  if (!lock.TryEnter()) return 0;
+  cs->owning_thread = thread;
+  cs->recursion_count = 1;
+  cs->lock_count = 0;
+  return 1;
+}
+
+// The owner's last leave (recursion_count is 0 already): true when the section is a named one and was let go here.
+static bool LeaveBarging(X_RTL_CRITICAL_SECTION* cs, uint32_t cs_va) {
+  if (!GuestCriticalSection().barging) [[likely]]
+    return false;
+  if (cs_va == WatchedSection() && SectionSitesOn()) NoteSectionLeft();  // port 1185
+  BargingSection* lock = FindBargingSection(cs_va);
+  if (!lock) return false;
+  cs->owning_thread = 0;
+  cs->lock_count = -1;
+  lock->Leave();
+  return true;
+}
+
+// Port 1461 (idea 6607): the leave of all three callers. The last leave of a section nobody waits for: no frame, and the count
+// down to zero is a zero stored. (The rest of a leave where a section is named, or the settings were not read yet.)
+[[gnu::noinline]] static void LeaveCriticalSectionNamed(X_RTL_CRITICAL_SECTION* cs, uint32_t cs_va) {
+  if (LeaveBarging(cs, cs_va)) return;  // port 1170
+  cs->owning_thread = 0;
+  if (rex::thread::atomic_dec(&cs->lock_count) != -1) WakeCriticalSectionWaiter(cs);
+}
+[[gnu::always_inline]] static inline void LeaveCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cs_va) {
+  // Drop recursion count - if it isn't zero we still have the lock.
+  if (cs->recursion_count.value != int32_t(kOneAsStored)) [[unlikely]] {
+    --cs->recursion_count;
+    rex::thread::atomic_dec(&cs->lock_count);
+    return;
+  }
+  cs->recursion_count.value = 0;
+  // Not owned - unlock!
+  if (!PlainCriticalSections()) [[unlikely]]
+    return LeaveCriticalSectionNamed(cs, cs_va);
+  cs->owning_thread = 0;
+  // There were waiters - wake one of them.
+  if (rex::thread::atomic_dec_plain(&cs->lock_count) != -1) [[unlikely]]
+    return WakeCriticalSectionWaiter(cs);
 }
 
 void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
+  if (GuestCriticalSection().barging) [[unlikely]] {  // port 1170
+    if (BargingSection* lock = FindBargingSection(cs.guest_address())) {
+      EnterBarging(cs, *lock, XThread::GetCurrentThread()->guest_object());
+      return;
+    }
+  }
   xeEnterCriticalSection(cs, XThread::GetCurrentThread()->guest_object(),
                          static_cast<uint32_t>(std::max(REXCVAR_GET(kernel_critsec_spin), 0)));
 }
 
-static uint32_t xeTryEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t thread) {
+// (Port 1461: owner as the section's bytes hold it.)
+template <bool kPlain>
+[[gnu::always_inline]] static inline uint32_t TryEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t owner) {
   REX_SYS_CENSUS(rex::syscount::kCensusTryEnter, 1);
 
-  if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
+  if (kPlain ? rex::thread::atomic_cas_plain(-1, 0, &cs->lock_count) : rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
     // Able to steal the lock right away.
-    cs->owning_thread = thread;
-    cs->recursion_count = 1;
+    TakeSection(cs, owner);
     return 1;
-  } else if (cs->owning_thread == thread) {
+  } else if (OwnerAsStored(cs) == owner) {
     // Already own the lock.
-    rex::thread::atomic_inc(&cs->lock_count);
+    CountIn<kPlain>(cs);
     ++cs->recursion_count;
     return 1;
   }
@@ -709,8 +1095,15 @@ static uint32_t xeTryEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t t
   // Failed to acquire lock.
   return 0;
 }
+static uint32_t xeTryEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t thread) {
+  return TryEnterCriticalSection<false>(cs, rex::byte_swap(thread));
+}
 
 u32 RtlTryEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
+  if (GuestCriticalSection().barging) [[unlikely]] {  // port 1170
+    if (BargingSection* lock = FindBargingSection(cs.guest_address()))
+      return TryEnterBarging(cs, *lock, XThread::GetCurrentThread()->guest_object());
+  }
   return xeTryEnterCriticalSection(cs, XThread::GetCurrentThread()->guest_object());
 }
 
@@ -753,60 +1146,81 @@ uint32_t WatchedCriticalSection() {
 }  // namespace
 #endif
 
+// Port 1461: the owner as the PCR's bytes hold it (CriticalSectionOwner's thread, with kernel_critsec_pcr_owner).
+[[gnu::always_inline]] static inline uint32_t PcrOwnerAsStored(PPCContext& ctx, uint8_t* base) {
+#if defined(__SWITCH__)
+  return rex::memory::GuestPtr<const X_KPCR*>(base, ctx.r13.u32)->prcb_data.current_thread.value.value;
+#else
+  return rex::byte_swap(CriticalSectionOwner(ctx, base));  // (the PC's self-check)
+#endif
+}
+
 // The raw exports' bodies: the argument as HostToGuestFunction would translate it, the owner from the context.
-void RtlEnterCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
+// Port 1461 (idea 6605): these are the enters with a section named or watched, a default spin count or the owner looked up.
+[[gnu::noinline]] static void EnterCriticalSectionNamed(PPCContext& ctx, uint8_t* base) {
+  const uint32_t owner = CriticalSectionOwner(ctx, base);
+  const uint32_t cs_va = ctx.r3.u32;
+  const uint32_t watched = WatchedSection();
+  uint64_t asked_ns = 0;
+  if (watched && cs_va == watched && SectionSitesOn()) [[unlikely]] {  // port 1185
+    LogSectionReport();
+    asked_ns = ::rex::system::waitreg::NowNs();
+  }
+  BargingSection* barging =  // port 1170
+      GuestCriticalSection().barging ? FindBargingSection(cs_va) : nullptr;
+  if (barging) [[unlikely]]
+    EnterBarging(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, cs_va), *barging, owner);
+  else
+    xeEnterCriticalSection(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, cs_va), owner,
+                           GuestCriticalSection().spin);
+  if (watched && cs_va == watched) [[unlikely]] {
+    NoteWatchedEnterOf(owner);  // prototype-nx (2026-11-28)
+    if (asked_ns) NoteSectionEntered(cs_va, owner, uint32_t(ctx.lr), asked_ns);  // port 1185
+  }
+}
+
+static void RtlEnterCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
 #if defined(_WIN32)
   if (const uint32_t w = WatchedCriticalSection(); w && ctx.r3.u32 == w) [[unlikely]]
     NoteWatchedEntry(ctx);
 #endif
-  const uint32_t owner = CriticalSectionOwner(ctx, base);
-  const uint32_t cs_va = ctx.r3.u32;
-  xeEnterCriticalSection(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, cs_va), owner,
-                         GuestCriticalSection().spin);
-  if (const uint32_t w = WatchedSection(); w && cs_va == w) [[unlikely]]
-    NoteWatchedEnterOf(owner);  // prototype-nx (2026-11-28)
+  if (!PlainCriticalSections()) [[unlikely]]
+    return EnterCriticalSectionNamed(ctx, base);
+  EnterCriticalSection<true>(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32), PcrOwnerAsStored(ctx, base), 0);
 }
 
-void RtlTryEnterCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
-  const uint32_t taken = xeTryEnterCriticalSection(
-      rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32), CriticalSectionOwner(ctx, base));
+[[gnu::noinline]] static void TryEnterCriticalSectionNamed(PPCContext& ctx, uint8_t* base) {
+  BargingSection* barging =  // port 1170
+      GuestCriticalSection().barging ? FindBargingSection(ctx.r3.u32) : nullptr;
+  auto* cs = rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32);
+  const uint32_t taken = barging ? TryEnterBarging(cs, *barging, CriticalSectionOwner(ctx, base))
+                                 : xeTryEnterCriticalSection(cs, CriticalSectionOwner(ctx, base));
+  asm volatile("" ::: "memory");
+  if (taken && GuestCriticalSection().barging && ctx.r3.u32 == WatchedSection() && SectionSitesOn()) [[unlikely]]
+    NoteSectionEntered(ctx.r3.u32, CriticalSectionOwner(ctx, base), uint32_t(ctx.lr), 0);  // port 1185
+  ctx.r3.u64 = taken;
+}
+
+static void RtlTryEnterCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
+  if (!PlainCriticalSections()) [[unlikely]]
+    return TryEnterCriticalSectionNamed(ctx, base);
+  const uint32_t taken =
+      TryEnterCriticalSection<true>(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32), PcrOwnerAsStored(ctx, base));
   asm volatile("" ::: "memory");
   ctx.r3.u64 = taken;
 }
 
 void RtlLeaveCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
   assert_true(cs->owning_thread == XThread::GetCurrentThread()->guest_object());
-
-  // Drop recursion count - if it isn't zero we still have the lock.
   assert_true(cs->recursion_count > 0);
-  if (--cs->recursion_count != 0) {
-    assert_true(cs->recursion_count >= 0);
-
-    rex::thread::atomic_dec(&cs->lock_count);
-    return;
-  }
-
-  // Not owned - unlock!
-  cs->owning_thread = 0;
-  if (rex::thread::atomic_dec(&cs->lock_count) != -1) {
-    // There were waiters - wake one of them.
-    WakeCriticalSectionWaiter(cs.host_address());
-  }
+  LeaveCriticalSection(cs.host_address(), cs.guest_address());
 }
 
 // sasrt-nx (2026-11-12, batch C/D, item C1; port 93): the game's leaves through a raw export, as its enters (no
 // HostToGuestFunction thunk translating the pointer on every leave); the same body as RtlLeaveCriticalSection_entry
 // (its asserts are compiled out in the release builds).
-void RtlLeaveCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
-  auto* cs = rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32);
-  if (--cs->recursion_count != 0) {
-    rex::thread::atomic_dec(&cs->lock_count);
-    return;
-  }
-  cs->owning_thread = 0;
-  if (rex::thread::atomic_dec(&cs->lock_count) != -1) {
-    WakeCriticalSectionWaiter(cs);
-  }
+static void RtlLeaveCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
+  LeaveCriticalSection(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32), ctx.r3.u32);
 }
 
 // ssasr-nx (2026-11-27, the race-start crash): a guest critical section entered and left by host code on the calling
@@ -817,21 +1231,19 @@ bool xeRtlEnterCriticalSectionAt(uint32_t cs_va) {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   auto* cs = rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, cs_va);
   if (cs->header.type != 1) return false;
+  if (GuestCriticalSection().barging) [[unlikely]] {  // port 1170
+    if (BargingSection* lock = FindBargingSection(cs_va)) {
+      EnterBarging(cs, *lock, XThread::GetCurrentThread()->guest_object());
+      return true;
+    }
+  }
   xeEnterCriticalSection(cs, XThread::GetCurrentThread()->guest_object(), GuestCriticalSection().spin);
   return true;
 }
 
 void xeRtlLeaveCriticalSectionAt(uint32_t cs_va) {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
-  auto* cs = rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, cs_va);
-  if (--cs->recursion_count != 0) {
-    rex::thread::atomic_dec(&cs->lock_count);
-    return;
-  }
-  cs->owning_thread = 0;
-  if (rex::thread::atomic_dec(&cs->lock_count) != -1) {
-    xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs), 1, 0);
-  }
+  LeaveCriticalSection(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, cs_va), cs_va);
 }
 
 struct X_TIME_FIELDS {

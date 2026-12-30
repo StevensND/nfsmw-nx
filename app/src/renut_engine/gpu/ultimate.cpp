@@ -1,8 +1,9 @@
 // renut-ultimate: the switches of the fixes ported into this base from the other ports (see ultimate.h).
 #include "renut_engine/gpu/ultimate.h"
+#include "renut_engine/gpu/ab_word.h"  // port 2027
 #include "renut_engine/gpu/sasrt_gpu_round.h"  // sasrt-nx's GPU rounds (port 49): PlainFetchesOn reads item 2
 
-#include <mutex>
+#include <atomic>
 #include <rex/cvar.h>
 
 // rr6-nx (2026-11-05, 44466322; proved on the console: 3,179,991 -> 3,413,348 samples passed in a frame against the
@@ -187,6 +188,13 @@ REXCVAR_DEFINE_BOOL(ilomilo_renut_gs_no_clip, true, "Banjo/Enhancements",
                     "draws (plume_deko3d noUserClip) and ignores it, but Ryujinx clips with what the last stage writes "
                     "and cut ilomilo's depth-of-field rectangles into wedges (the tiles' clear colours in the picture). "
                     "Same pixels on the console, fewer outputs a vertex. Off: the usual geometry shaders for every draw")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1148 (gracemeria-nx, 2026-12-26): see shaders/host/point_sprite_gs.hlsl.
+REXCVAR_DEFINE_BOOL(renut_point_lean_gs, true, "Renut",
+                    "deko3d renderer (from gracemeria-nx): point sprites whose pixel shader reads only the fog and the point "
+                    "coordinate go through a geometry shader that writes only those (Ace Combat 6's city impostors: 28 draws, "
+                    "5.8 ms of a combat frame with every interpolator written for each corner). Same pixels. false: the usual "
+                    "geometry shader for every point sprite. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // ilomilo-nx (2026-11-25; renut-ultimate port 289): PA_CL_CLIP_CNTL's clip_disable honoured (render/draw.cpp
 // MakeKey, render/pipeline.cpp), and depth clamping for rectangle lists. Both tried for ilomilo's wedges in Ryujinx
@@ -393,6 +401,31 @@ REXCVAR_DEFINE_BOOL(rr6_records_lockfree, true, "Banjo/Enhancements",
                     "behind them. The same answers. Off: the locked set and map")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(renut_deko3d_sunk_clears, true, "Renut/Enhancements",
+                    "Port 1289, deko3d renderer: a clear of a multisampled target is sent when the target is next used and not "
+                    "before, and never when another clear covers it first (a tiled frame's last resolves clear every strip, then "
+                    "the next pass clears the whole target again). The same pixels. Katamari at 4x, console: 1 ms less GPU a frame. In-run "
+                    "A/B 664")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_deko3d_sunk_stencil, true, "Renut/Enhancements",
+                    "Port 1530, with renut_deko3d_sunk_clears: the stencil half of a depth target's clear waits for a draw that tests the "
+                    "stencil, and is never sent when the next clear comes first (most passes never look at it); the depth half goes as "
+                    "before. The same pixels. The console's own bench: 0.21 of the 0.28 ms such a clear takes at 1280x720, 4x. In-run "
+                    "A/B 630")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_covered_clears, true, "Renut/Enhancements",
+                    "Port 1545, with renut_deko3d_sunk_clears: a clear of a colour target without multisampling waits for the target's next "
+                    "use too, and is never sent when that is a draw proven to write every pixel of it (a pass that clears its target "
+                    "and then copies a whole picture into it). The same pixels. In-run A/B 670")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1546 (render/swap_target_rule.h). Off: it takes the display's next image a pass earlier than the present does, and shows a picture
+// no present shader wrote (the same texels), so it is a choice until the console has shown both to be right.
+REXCVAR_DEFINE_BOOL(renut_draw_into_swap_image, false, "Renut/Enhancements",
+                    "Port 1546, deko3d: the pass whose picture is presented is drawn straight into the display's image, and the present copies "
+                    "nothing: only where the frame is shown one to one, without a gamma ramp, frame generation or an overlay, and has "
+                    "been drawn in the same place for some frames. The same pixels. Its image is taken from the display before that "
+                    "pass, not at the present. In-run A/B 671. false: as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // renut-ultimate (2026-11-08): sasrt_deko3d_depth_resolve's decompress only when something reads the target.
 REXCVAR_DEFINE_BOOL(ultimate_deko3d_depth_resolve_lazy, true, "Banjo/Enhancements",
                     "renut-ultimate: with sasrt_deko3d_depth_resolve, a compressed depth target leaving the bind point (or "
@@ -481,14 +514,21 @@ REXCVAR_DEFINE_BOOL(dmc_renut_target_wide_alpha, false, "Banjo/Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace banjo::renut_gpu {
+// Port 1441: the answers of ultimate.h's RENUT_ULT_SWITCH switches, and what their first ask does.
+constinit uint8_t g_ult_switches[kUltSwitchCount] = {};
+[[gnu::cold, gnu::noinline]] static bool UltLate(UltSwitch s, bool on) {
+  uint8_t none = 0;  // two threads at their first ask: the first to write decides, for both
+  std::atomic_ref<uint8_t> answer(g_ult_switches[s]);
+  answer.compare_exchange_strong(none, on ? 2 : 1, std::memory_order_relaxed);
+  return answer.load(std::memory_order_relaxed) == 2;
+}
 int Deko3DUserClipEnable() { return REXCVAR_GET(banjo_deko3d_user_clip_enable); }
 bool ConstNanFlushOnRead() {
   static const bool on = REXCVAR_GET(banjo_renut_const_nan_flush);
   return on;
 }
-bool StripMarkersOn() {
-  static const bool on = REXCVAR_GET(rr6_strip_markers);
-  return on;
+bool StripMarkersOn_late_() {
+  return UltLate(kUlt_StripMarkersOn, REXCVAR_GET(rr6_strip_markers));
 }
 bool FetchOverPointerOn() {
   static const bool on = REXCVAR_GET(rr6_fetch_over_pointer);
@@ -502,9 +542,8 @@ bool TextureScaleSizeCheckOnRead() {
   static const bool on = REXCVAR_GET(sasrt_texture_scale_size_check);
   return on;
 }
-bool ResolveClearsBothOn() {
-  static const bool on = REXCVAR_GET(banjo_renut_resolve_clears_both);
-  return on;
+bool ResolveClearsBothOn_late_() {
+  return UltLate(kUlt_ResolveClearsBothOn, REXCVAR_GET(banjo_renut_resolve_clears_both));
 }
 bool Fetch3DOn2DOnRead() {
   static const bool on = REXCVAR_GET(banjo_renut_fetch3d_on_2d);
@@ -514,21 +553,34 @@ bool CullBothOn() {
   static const bool on = REXCVAR_GET(banjo_renut_cull_both);
   return on;
 }
-bool DepthBiasOn() {
-  static const bool on = REXCVAR_GET(rr6_depth_bias);
-  return on;
+bool DepthBiasOn_late_() {
+  return UltLate(kUlt_DepthBiasOn, REXCVAR_GET(rr6_depth_bias));
 }
 bool Deko3DDepthResolveLazyOn() {
   static const bool on = REXCVAR_GET(ultimate_deko3d_depth_resolve_lazy);
+  return on;
+}
+bool Deko3DSunkClearsOn_late_() {  // port 1289
+  return UltLate(kUlt_Deko3DSunkClearsOn, REXCVAR_GET(renut_deko3d_sunk_clears));
+}
+bool Deko3DSunkStencilOn() {  // port 1530
+  static const bool on = REXCVAR_GET(renut_deko3d_sunk_stencil);
+  return on;
+}
+bool Deko3DCoveredClearsOn() {  // port 1545
+  static const bool on = REXCVAR_GET(renut_covered_clears) && REXCVAR_GET(renut_deko3d_sunk_clears);
+  return on;
+}
+bool DrawIntoSwapImageOn() {  // port 1546
+  static const bool on = REXCVAR_GET(renut_draw_into_swap_image);
   return on;
 }
 bool Deko3DDepthResolveOn() {
   static const bool on = REXCVAR_GET(sasrt_deko3d_depth_resolve);
   return on;
 }
-bool Deko3DCopyWaitOn() {
-  static const bool on = REXCVAR_GET(sasrt_deko3d_copy_wait);
-  return on;
+bool Deko3DCopyWaitOn_late_() {
+  return UltLate(kUlt_Deko3DCopyWaitOn, REXCVAR_GET(sasrt_deko3d_copy_wait));
 }
 bool Deko3DClearNewOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_deko3d_clear_new);
@@ -542,33 +594,27 @@ bool VsKillAndOn() {
   static const bool on = REXCVAR_GET(banjo_deko3d_vs_kill_and);
   return on;
 }
-bool ExportOnlyDrawsOn() {
-  static const bool on = REXCVAR_GET(banjo_renut_export_only_draws);
-  return on;
+bool ExportOnlyDrawsOn_late_() {
+  return UltLate(kUlt_ExportOnlyDrawsOn, REXCVAR_GET(banjo_renut_export_only_draws));
 }
 bool VertexFiniteOn() {
   static const bool on = REXCVAR_GET(banjo_renut_vertex_finite);
   return on;
 }
-extern int g_ab_off_plain;  // banjo_renut_tuning.h's (the in-run A/B's word)
 // pgr4-nx (2026-12-07, the census for phase 7: Ryujinx's menus convert ~80 % of their dynamic vertex bytes through one
 // layout whose every element swaps its 16-bit halves): ConvertVertices' one pass for a stream whose elements all swap
 // their halves (render/vertex_format.cpp). In-run A/B target 487.
-bool VertexHalvesOnePassOn() {
-  static const bool on = REXCVAR_GET(renut_vertex_halves_one_pass);
-  return on && g_ab_off_plain != 487;  // A/B 487
+bool VertexHalvesOnePassKeyOn_late_() {
+  return UltLate(kUlt_VertexHalvesOnePassKeyOn, REXCVAR_GET(renut_vertex_halves_one_pass));
 }
-bool EdramClearOverlapOn() {
-  static const bool on = REXCVAR_GET(vivapinata_edram_clear_overlap);
-  return on;
+bool EdramClearOverlapOn_late_() {
+  return UltLate(kUlt_EdramClearOverlapOn, REXCVAR_GET(vivapinata_edram_clear_overlap));
 }
-bool DepthCoversColourOn() {
-  static const bool on = REXCVAR_GET(rr6_depth_covers_colour);
-  return on;
+bool DepthCoversColourOn_late_() {
+  return UltLate(kUlt_DepthCoversColourOn, REXCVAR_GET(rr6_depth_covers_colour));
 }
-bool MissingInputW1On() {
-  static const bool on = REXCVAR_GET(keflings_renut_missing_input_w1);
-  return on;
+bool MissingInputW1On_late_() {
+  return UltLate(kUlt_MissingInputW1On, REXCVAR_GET(keflings_renut_missing_input_w1));
 }
 bool Deko3DZeroStreamSlotOn() {
   static const bool on = REXCVAR_GET(ncaa14_deko3d_zero_stream_slot);
@@ -590,17 +636,19 @@ bool IlomiloClipDisableOn_slow_() {  // pgr4-nx (2026-12-09, the inlining pass):
   static const bool on = REXCVAR_GET(ilomilo_renut_clip_disable);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsIlomiloClipDisable, on);
 }
-bool IlomiloRectDepthClampOn() {
-  static const bool on = REXCVAR_GET(ilomilo_renut_rect_depth_clamp);
-  return on;
+bool IlomiloRectDepthClampOn_late_() {
+  return UltLate(kUlt_IlomiloRectDepthClampOn, REXCVAR_GET(ilomilo_renut_rect_depth_clamp));
 }
 bool IlomiloGsNoClipOn() {
   static const bool on = REXCVAR_GET(ilomilo_renut_gs_no_clip);
   return on;
 }
-bool TextureSignsOn() {
-  static const bool on = REXCVAR_GET(sasrt_renut_texture_signs);
+bool PointLeanGsOn() {  // port 1148
+  static const bool on = REXCVAR_GET(renut_point_lean_gs);
   return on;
+}
+bool TextureSignsOn_late_() {
+  return UltLate(kUlt_TextureSignsOn, REXCVAR_GET(sasrt_renut_texture_signs));
 }
 bool TextureExpAdjustOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_texture_exp_adjust);
@@ -618,34 +666,24 @@ bool TargetGammaBiasOnRead() {
   static const bool on = REXCVAR_GET(halo3_renut_target_gamma_bias);
   return on;
 }
-bool TargetBiasRgbOn() {  // blur-nx (2026-11-17)
-  static const bool on = REXCVAR_GET(halo3_renut_target_gamma_bias) && REXCVAR_GET(blur_renut_target_bias_rgb);
-  return on;
+bool TargetBiasRgbOn_late_() {  // blur-nx (2026-11-17)
+  return UltLate(kUlt_TargetBiasRgbOn, REXCVAR_GET(halo3_renut_target_gamma_bias) && REXCVAR_GET(blur_renut_target_bias_rgb));
 }
-bool Fixed16FloatOn() {
-  static const bool on = REXCVAR_GET(sasrt_renut_fixed16_float);
-  return on;
+bool Fixed16FloatOn_late_() {
+  return UltLate(kUlt_Fixed16FloatOn, REXCVAR_GET(sasrt_renut_fixed16_float));
 }
-bool Fixed16SnormOn() {
-  static const bool on = REXCVAR_GET(mua2_fixed16_snorm);
-  return on && Fixed16FloatOn();
+bool Fixed16SnormOn_late_() {
+  return UltLate(kUlt_Fixed16SnormOn, REXCVAR_GET(mua2_fixed16_snorm) && Fixed16FloatOn());
 }
 bool Fixed16Fp32On() {
   static const bool on = REXCVAR_GET(mua2_fixed16_fp32);
   return on && Fixed16FloatOn();
 }
-bool Fixed16ClampOn() {
-  static const bool on = REXCVAR_GET(sasrt_renut_fixed16_clamp);
-  return on && Fixed16FloatOn();
+bool Fixed16ClampOn_late_() {
+  return UltLate(kUlt_Fixed16ClampOn, REXCVAR_GET(sasrt_renut_fixed16_clamp) && Fixed16FloatOn());
 }
-bool g_depth_restore_on = false;
-bool g_ultimate_latched = false;
-void LatchUltimate() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    g_depth_restore_on = REXCVAR_GET(sasrt_renut_depth_restore);
-    g_ultimate_latched = true;
-  });
+bool DepthRestoreOn_late_() {
+  return UltLate(kUlt_DepthRestoreOn, REXCVAR_GET(sasrt_renut_depth_restore));
 }
 bool ReverseDepthRemapOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_reverse_depth_remap);
@@ -655,29 +693,24 @@ int SplitFrameMb() {
   static const int mb = REXCVAR_GET(banjo_renut_split_frame_mb);
   return mb;
 }
-bool TextureKeepOnSignsOn() {
-  static const bool on = REXCVAR_GET(sasrt_renut_texture_keep_on_signs);
-  return on && TextureSignsOn();
+bool TextureKeepOnSignsOn_late_() {
+  return UltLate(kUlt_TextureKeepOnSignsOn, REXCVAR_GET(sasrt_renut_texture_keep_on_signs) && TextureSignsOn());
 }
 bool ConstantF4PendingOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_constant_f4_pending);
   return on;
 }
-bool ResolveReadbackOn() {
-  static const bool on = REXCVAR_GET(sasrt_renut_resolve_readback);
-  return on;
+bool ResolveReadbackOn_late_() {
+  return UltLate(kUlt_ResolveReadbackOn, REXCVAR_GET(sasrt_renut_resolve_readback));
 }
-bool ExportsHeldOn() {
-  static const bool on = REXCVAR_GET(sasrt_renut_exports_held);
-  return on;
+bool ExportsHeldOn_late_() {
+  return UltLate(kUlt_ExportsHeldOn, REXCVAR_GET(sasrt_renut_exports_held));
 }
-bool TextureFetchOnlyOn() {
-  static const bool on = REXCVAR_GET(sasrt_renut_texture_fetch_only);
-  return on;
+bool TextureFetchOnlyOn_late_() {
+  return UltLate(kUlt_TextureFetchOnlyOn, REXCVAR_GET(sasrt_renut_texture_fetch_only));
 }
-bool TextureMemoFetchOnlyOn() {
-  static const bool on = REXCVAR_GET(sasrt_renut_texture_memo_fetch_only) && TextureFetchOnlyOn();
-  return on;
+bool TextureMemoFetchOnlyOn_late_() {
+  return UltLate(kUlt_TextureMemoFetchOnlyOn, REXCVAR_GET(sasrt_renut_texture_memo_fetch_only) && TextureFetchOnlyOn());
 }
 bool TextureMemoFetchOnlyVerifyOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_texture_memo_fetch_only_verify) && TextureMemoFetchOnlyOn();
@@ -694,9 +727,8 @@ bool HeldExportsGuardOn() {
 bool PlainFetchesOn() {
   return sasrt::gpu_round::On(sasrt::gpu_round::kPlainFetches);  // sasrt_gpu_plain_fetches, the GPU round's item 2
 }
-bool RecordsLockFreeOn() {
-  static const bool on = REXCVAR_GET(rr6_records_lockfree);
-  return on;
+bool RecordsLockFreeOn_late_() {
+  return UltLate(kUlt_RecordsLockFreeOn, REXCVAR_GET(rr6_records_lockfree));
 }
 bool Format10BitExactOn() {
   static const bool on = REXCVAR_GET(renut_format_10bit_exact);
@@ -714,13 +746,11 @@ bool DepthFloatNoStencilOn() {
   static const bool on = REXCVAR_GET(renut_depth_float_no_stencil);
   return on;
 }
-bool Float32PointFilterOn() {
-  static const bool on = REXCVAR_GET(renut_float32_point_filter);
-  return on;
+bool Float32PointFilterOn_late_() {
+  return UltLate(kUlt_Float32PointFilterOn, REXCVAR_GET(renut_float32_point_filter));
 }
-bool DiagFormatsOn() {
-  static const bool on = REXCVAR_GET(renut_diag_formats);
-  return on;
+bool DiagFormatsOn_late_() {
+  return UltLate(kUlt_DiagFormatsOn, REXCVAR_GET(renut_diag_formats));
 }
 bool ZeroLevelRecheckOn() {
   static const bool on = REXCVAR_GET(dishonored_renut_zero_level_recheck);
@@ -740,7 +770,7 @@ bool DmcWideAlphaOnRead() {  // dmc_devil-nx: only with the bias on the colour t
 }
 
 // pgr4-nx (2026-12-05): ultimate.h's inline switches, latched once.
-UltLatched g_ult;
+constinit UltLatched g_ult;
 // Port 960 (renut-ultimate, 2026-12-19; Table Tennis's console finding): the Switch exception handler commits guest
 // physical memory on its first touch inside the guest window too (sdk/src/core/commit_first_touch_rule.h): before it,
 // such a touch was fatal on the console (Table Tennis 4 s in, a stray read through the heap's 0xCD fill). The
@@ -761,6 +791,5 @@ void LatchUltimateSwitches() {
   g_ult.fetch3d_on_2d = Fetch3DOn2DOnRead();
   g_ult.target_gamma_bias = TargetGammaBiasOnRead();
   g_ult.dmc_wide_alpha = DmcWideAlphaOnRead();
-  g_ult.ready = true;
 }
 }  // namespace banjo::renut_gpu

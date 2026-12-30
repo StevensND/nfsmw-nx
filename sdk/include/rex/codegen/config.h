@@ -282,6 +282,9 @@ struct RecompilerConfig {
   /// everywhere (banjo-nx: VMX128 constants in v64-v77), or as implicit arguments a caller sets for a callee
   /// (banjo-nx: v92). A save/restore helper whose range covers one of them is called, not elided.
   uint32_t nonVolatileKeepR = 0;     ///< bit i: ri
+  /// Port 1047 (Street12-NX F9, sims3-nx F5, 2026-12-26; on, exact): a share_registers function that saves its registers itself (it
+  /// starts with a call of a __save* helper) calls its save and restore helpers. share_registers_own_saves = false: elided, as before.
+  bool shareRegistersOwnSaves = true;
   uint32_t nonVolatileKeepF = 0;     ///< bit i: fi
   uint64_t nonVolatileKeepV[2] = {};  ///< bit i of [i / 64]: vi
   bool nonVolatileKept(char kind, size_t index) const {

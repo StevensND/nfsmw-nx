@@ -141,7 +141,7 @@ struct ResolvedType {
 
 }
 
-ErrorCode inspect(const std::span<const std::uint32_t> words, Inventory& out) {
+[[gnu::cold]] ErrorCode inspect(const std::span<const std::uint32_t> words, Inventory& out) {
     out = Inventory{};
 
     if (words.size() < header_words) {

@@ -16,10 +16,13 @@
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/exception_handler.h>
+#include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/platform.h>
+#include <rex/system/display_registers.h>  // port 2070 (tested)
 #include <rex/system/mmio_handler.h>
+#include <rex/system/xvideo.h>
 #include <rex/types.h>
 
 #if REX_PLATFORM_WIN32
@@ -37,9 +40,34 @@ REXCVAR_DEFINE_BOOL(pokersmash_av_host_stack_scan, false, "Kernel",
                     "report's one line, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 2070 (tf2rotf-nx, mzy1996, 2026-12-28; rex/system/display_registers.h): the generated code asks CheckLoad for a
+// register and takes its word whatever it answers. With Renut there is no emulated GPU, so nothing answered at 0x7FC80000 and
+// the game read whatever the host's register held: Direct3D's interrupt handler did its vertical blank on a chance bit
+// (port 295's fallback calls it). A range somebody registered comes first, as before.
+REXCVAR_DEFINE_BOOL(gpu_registers_without_gpu, true, "Kernel",
+                    "Without a GPU emulation (Renut), the GPU registers the game's own code reads (0x7FC80000: the "
+                    "interrupt status, the display's line and size) answer as the emulated GPU's do. false: they read 0")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 using namespace rex::arch;
 
 namespace rex::runtime {
+
+namespace {
+rex::system::display_registers::File g_display_registers;
+
+[[gnu::cold, gnu::noinline]] uint32_t ReadWithoutGpu(uint32_t address) {
+  static const bool on = REXCVAR_GET(gpu_registers_without_gpu);
+  if (!on || !rex::system::display_registers::Inside(address)) {
+    return 0;
+  }
+  return g_display_registers.Read(address, [] {
+    system::X_VIDEO_MODE mode;
+    kernel::xboxkrnl::VdQueryVideoMode(&mode);
+    return rex::system::display_registers::Mode{uint32_t(mode.display_width), uint32_t(mode.display_height)};
+  });
+}
+}  // namespace
 
 #if REX_PLATFORM_WIN32
 namespace {
@@ -172,6 +200,7 @@ bool MMIOHandler::CheckLoad(uint32_t virtual_address, uint32_t* out_value) {
       return true;
     }
   }
+  *out_value = ReadWithoutGpu(virtual_address);  // port 2070: never left unset
   return false;
 }
 
@@ -181,6 +210,9 @@ bool MMIOHandler::CheckStore(uint32_t virtual_address, uint32_t value) {
       range.write(nullptr, range.callback_context, virtual_address, value);
       return true;
     }
+  }
+  if (rex::system::display_registers::Inside(virtual_address)) {
+    g_display_registers.Write(virtual_address, value);  // port 2070
   }
   return false;
 }

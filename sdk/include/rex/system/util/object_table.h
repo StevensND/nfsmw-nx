@@ -46,6 +46,9 @@ class ObjectTable {
   // not use.
   X_STATUS RestoreHandle(X_HANDLE handle, XObject* object);
 
+  // Port 1675: LookupObject for each of `handles` (out[i]: retained, or null), the table's lock taken once.
+  void LookupObjects(const X_HANDLE* handles, size_t count, XObject** out);
+
   template <typename T>
   object_ref<T> LookupObject(X_HANDLE handle) {
     auto object = LookupObject(handle, false);
@@ -80,6 +83,9 @@ class ObjectTable {
     return done;
   }
 
+  // Port 1670: the object's semaphore word is ready: every handle it has leads straight to it from now on (handle_words.h).
+  void PublishWord(XObject* object);
+
   X_STATUS AddNameMapping(const std::string_view name, X_HANDLE handle);
   void RemoveNameMapping(const std::string_view name);
   X_STATUS GetObjectByName(const std::string_view name, X_HANDLE* out_handle);
@@ -108,6 +114,8 @@ class ObjectTable {
 
   ObjectTableEntry* LookupTable(X_HANDLE handle);
   XObject* LookupObject(X_HANDLE handle, bool already_locked);
+  XObject* LookupObjectByKeys(X_HANDLE handle, bool already_locked);  // port 1464
+  XObject* RetainedAt(X_HANDLE handle);
   void GetObjectsByType(XObject::Type type, std::vector<object_ref<XObject>>* results);
 
   X_HANDLE TranslateHandle(X_HANDLE handle);
@@ -115,6 +123,9 @@ class ObjectTable {
     return (handle - XObject::kHandleBase) >> 2;
   }
   X_STATUS FindFreeSlot(uint32_t* out_slot);
+  // Port 1670: under the global critical region.
+  void SetHandleWord(uint32_t slot, XObject* object);
+  void ClearHandleWord(uint32_t slot);
   // Port 589 (ds2-nx 4a53af4): RemoveHandle's work under the global critical region; the object to release (or null)
   // goes to *out_release, for the caller to release once it has left the region (kernel_handle_release_unlocked).
   X_STATUS RemoveHandleLocked(X_HANDLE handle, XObject** out_release);
@@ -142,11 +153,14 @@ class ObjectTable {
   // Port 588 (ds2-nx 4a53af4): FindFreeSlot's hint (rex/system/util/object_slot_scan.h): no free slot before it in the
   // scan's order; 0 = not known. Written under the global critical region, like last_free_entry_.
   uint32_t scan_from_ = 0;
+  bool owns_handle_words_ = false;  // port 1670: this is the table g_handle_words is about
   std::unordered_map<string::string_key_case, X_HANDLE> name_table_;
 };
 
-// Generic lookup
+// Generic lookup (in line since port 1464: it was a function that called the other one)
 template <>
-object_ref<XObject> ObjectTable::LookupObject<XObject>(X_HANDLE handle);
+inline object_ref<XObject> ObjectTable::LookupObject<XObject>(X_HANDLE handle) {
+  return object_ref<XObject>(LookupObject(handle, false));
+}
 
 }  // namespace rex::system::util

@@ -91,6 +91,9 @@ struct StateUiEntry {
 // In window_switch.cpp; UI thread only. The factors convert from the touch panel
 // (1280x720) to ImGui logical coordinates.
 void ReadUiEntry(UiEntry& output, float touch_to_logical_x, float touch_to_logical_y);
+// Port 1696 (host code round, 2026-12-27): the buttons alone, for the frames in which nothing of the menus is up (62 a second in play): neither
+// the sticks nor the touch panel's shared memory, nor a size to convert a finger's place with. 0 without a gamepad.
+uint64_t ReadUiButtons();
 
 inline void ConfigureNavigation(ImGuiIO& io) {
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;

@@ -10,12 +10,14 @@
 #include <cstdint>
 #include <limits>
 
+#include <rex/hot_data.h>  // port 1462: the read as one instruction less (LoadPlain)
+
 namespace rex {
 
 // 0: not read yet; 1: true; -1: false.
 template <typename F>
 [[gnu::always_inline]] inline bool LatchedFlag(std::atomic<int8_t>& slot, F&& compute) {
-  int8_t v = slot.load(std::memory_order_relaxed);
+  int8_t v = LoadPlain(slot);
   if (v == 0) [[unlikely]] {
     v = compute() ? 1 : -1;
     slot.store(v, std::memory_order_relaxed);
@@ -26,7 +28,7 @@ template <typename F>
 // An int32_t (or anything that fits one), INT64_MIN: not read yet.
 template <typename F>
 [[gnu::always_inline]] inline int32_t LatchedInt(std::atomic<int64_t>& slot, F&& compute) {
-  int64_t v = slot.load(std::memory_order_relaxed);
+  int64_t v = LoadPlain(slot);
   if (v == std::numeric_limits<int64_t>::min()) [[unlikely]] {
     v = int64_t(int32_t(compute()));
     slot.store(v, std::memory_order_relaxed);

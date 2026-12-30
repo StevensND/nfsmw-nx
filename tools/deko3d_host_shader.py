@@ -7,6 +7,8 @@
 DXC (SPIR-V, -DBANJO_DEKO3D, D3D clip space: no -fvk-invert-y), SPIRV-Cross (Vulkan GLSL 4.60), tools/deko3d_glsl.py,
 uam (the default variant's DKSH). The header holds g_<stem>_deko3d: a plume::Deko3DShaderBlob (16 bytes: "BDK3", stage,
 GLSL size, DKSH size), the GLSL, the DKSH. The build tools come from tools/deko3d_build_tools.sh.
+Port 1920: the blob is stored as a zstd frame behind 16 bytes of its own ("BDKZ", the blob's size, the frame's, 1: made with
+the dictionary shaders/host/host_shader_dictionary.h); a build without zstd stores it plain, and the program reads both.
 """
 import argparse
 import os
@@ -18,6 +20,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import deko3d_glsl  # noqa: E402
+import pack_bytes  # noqa: E402
 
 STAGES = {'vs': ('vert', 0), 'gs': ('geom', 3), 'ps': ('frag', 4), 'cs': ('comp', 5)}
 
@@ -65,6 +68,113 @@ def clip_inputs(text):
     return re.sub(r'(?<![\w.])gl_ClipDistance\[([^\[\]]+)\]\[([^\[\]]+)\]', r'gl_in[\1].gl_ClipDistance[\2]', text)
 
 
+def with_includes(glsl, folder):
+    """Port 1341 (FSR 3.1, 2026-12-27): a line //#include "name" of a hand-written GLSL takes the file's text (beside it;
+    uam has no includes). The text itself may have none."""
+    def text(m):
+        with open(os.path.join(folder, m.group(1)), encoding='utf-8') as f:
+            return f.read().replace('\r\n', '\n').rstrip('\n')
+    out = re.sub(r'^//#include "([\w.]+)"$', text, glsl, flags=re.M)
+    if re.search(r'^\s*(//)?\s*#include\b', out, flags=re.M):
+        sys.exit('deko3d_host_shader: an #include left')
+    return out
+
+
+# Port 1495 (host code round, 2026-12-27): what plume_deko3d.cpp (createShader, parseUsage) looks for in a shader's text.
+READ_FROM_TEXT = ('gl_VertexID', 'gl_FragCoord', 'gl_ClipDistance', 'vec4 dk_vin(uint s)', 'SPIRV_CROSS_CONSTANT_ID_914',
+                  'dk_alpha_pass(', '\n// banjo-', '\nlayout(location = ')
+
+
+def small_text(glsl):
+    """The same shader without indentation, empty lines and remarks (port 1495): the text is in the program and in memory for
+    the variants uam makes on the console, and a quarter of it was SPIRV-Cross's indentation. Kept: "// banjo-" lines (read
+    by plume) and remarks with a licence. The tokens and their order are the same, so uam's output is too; should a word that
+    plume looks for appear another number of times, the text stays as it was."""
+    out = []
+    lines = glsl.split('\n')
+    i = 0
+    while i < len(lines):
+        first = i
+        while i < len(lines) and lines[i].lstrip().startswith('//') and not lines[i].startswith('// banjo-'):
+            i += 1
+        if i > first:
+            if re.search(r'copyright|licen[cs]e', ' '.join(lines[first:i]), re.I):
+                out += [line.strip() for line in lines[first:i]]
+            continue
+        line = lines[i].strip()
+        i += 1
+        if line and not line.startswith('// banjo-') and '/*' not in line and '*/' not in line:
+            line = re.sub(r'\s*//.*', '', line)
+        if line:
+            out.append(line)
+    text = '\n'.join(out) + '\n'
+    return text if all(text.count(word) == glsl.count(word) for word in READ_FROM_TEXT) else glsl
+
+
+def lost_end(dksh):
+    """Port 1759 (2026-12-27): what is wrong with a DKSH's flow, or ''. uam lost the last block of a shader with a return after a
+    loop in main() (Mesa's fault, mended in app/thirdparty/uam): no EXIT, and the jumps to it went to the shader's start, so the
+    GPU ran for ever and the console had to be switched off. Looked at: is there an EXIT, does every jump land inside the code,
+    and does none go to the shader's first instruction (a loop's start has at least its own PBK before it)."""
+    _, _, control, code_size, programs, _ = struct.unpack_from('<6I', dksh, 0)
+    kind, entry, _, consts, consts_size = struct.unpack_from('<5I', dksh, programs)
+    start = control + entry + (0 if kind == 5 else 0x50)  # (a graphics stage's 0x50 bytes of header; 5: compute)
+    end = control + (consts if consts_size else code_size)
+    words = struct.unpack_from('<%dQ' % ((end - start) // 8), dksh, start)
+    ends, wrong = False, []
+    for i, w in enumerate(words):
+        if i % 4 == 0:
+            continue  # (three instructions behind each word of scheduling)
+        op = w >> 52
+        ends = ends or op == 0xE30
+        if op in (0xE24, 0xE27, 0xE29, 0xE2A, 0xE2B):  # BRA, PRET, SSY, PBK, PCNT
+            to = 8 * i + 8 + ((w >> 20 & 0xFFFFFF) ^ 0x800000) - 0x800000
+            if to <= 8 or to >= 8 * len(words):
+                wrong.append('a jump at 0x%x goes to 0x%x' % (8 * i, to))
+    return '; '.join(([] if ends else ['no EXIT']) + wrong)
+
+
+DICTIONARY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          'app/src/renut_engine/gpu/shaders/host/host_shader_dictionary.h')
+PLAIN, PACKED = 0x334B4442, 0x5A4B4442  # "BDK3", "BDKZ"
+
+
+def dictionary():
+    """Port 1920: what the host shaders have in common (tools/pack_bytes.py --train); None: no zstd here, or no such file."""
+    if not os.path.isfile(DICTIONARY):
+        return None
+    frame, size = pack_bytes.packed_array(DICTIONARY, 'g_host_shader_dictionary')
+    d = pack_bytes.unpack(frame)
+    return d if d is not None and len(d) == size else None
+
+
+def packed_blob(blob):
+    """Port 1920: a blob as the program holds it. Its text is for the variants uam makes on the console and its code for one copy into GPU
+    memory: read once a start, or never. (The blob itself where there is no zstd.)"""
+    d = dictionary()
+    frame = pack_bytes.pack(blob, d)
+    if frame is None:
+        print('deko3d_host_shader: no zstd here (Python 3.14, the zstandard module or the program): the shader is stored plain')
+        return blob
+    if pack_bytes.unpack(frame, d) != blob:
+        sys.exit('deko3d_host_shader: the shader does not come back from its packed form')
+    out = struct.pack('<IIII', PACKED, len(blob), len(frame), 1 if d else 0) + frame
+    return out if len(out) < len(blob) else blob
+
+
+def plain_blob(path):
+    """The blob ("BDK3") of a header this tool made, of either form."""
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    blob = bytes(int(x, 16) for x in re.findall(r'0x([0-9A-F]{2}),', text))
+    magic, size, packed, with_dictionary = struct.unpack_from('<IIII', blob)
+    if magic == PACKED:
+        blob = pack_bytes.unpack(blob[16:16 + packed], dictionary() if with_dictionary else None)
+        if blob is None or len(blob) != size:
+            sys.exit(f'deko3d_host_shader: {path} does not unpack')
+    return blob
+
+
 def main():
     ap = argparse.ArgumentParser()
     # Port 837 (pes13-nx): --dxc takes a command (`wine dxc.exe` off Windows), not only a path.
@@ -85,7 +195,7 @@ def main():
         vk = os.path.join(tmp, a.stem + '.vk.glsl')
         dksh = os.path.join(tmp, a.stem + '.dksh')
         if a.glsl:
-            glsl = open(a.glsl, encoding='utf-8').read()
+            glsl = with_includes(open(a.glsl, encoding='utf-8').read(), os.path.dirname(os.path.abspath(a.glsl)))
             if '// banjo-dk ' not in glsl:
                 sys.exit(f'deko3d_host_shader: {a.glsl} has no banjo-dk line')
         else:
@@ -107,6 +217,7 @@ def main():
                 sys.exit(f'deko3d_host_shader: {a.src}: {e}')
             if a.bound:
                 glsl = bind_push_textures(glsl, a.src)
+        glsl = small_text(glsl)  # port 1495
         glsl_path = os.path.join(tmp, a.stem + '.glsl')
         with open(glsl_path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(glsl)
@@ -117,10 +228,13 @@ def main():
         if warnings:
             sys.exit(f'deko3d_host_shader: uam warns for {a.src} (fix the shader):\n' + '\n'.join(warnings))
         code = open(dksh, 'rb').read()
+        fault = lost_end(code)  # port 1759
+        if fault:
+            sys.exit(f'deko3d_host_shader: {a.src}: the compiled shader would never end ({fault}): the GPU would hang')
     text = glsl.encode('utf-8')
-    blob = struct.pack('<IIII', 0x334B4442, stage, len(text), len(code)) + text + code
+    blob = packed_blob(struct.pack('<IIII', PLAIN, stage, len(text), len(code)) + text + code)
     lines = [f'// Generated by tools/deko3d_host_shader.py from {os.path.basename(a.src)} ({a.profile}): '
-             f'{len(text)} bytes of GLSL, {len(code)} bytes of DKSH.',
+             f'{len(text)} bytes of GLSL, {len(code)} bytes of DKSH, stored in {len(blob)}.',
              '#pragma once', '#include <cstdint>', f'static const uint8_t g_{a.stem}_deko3d[] = {{']
     for i in range(0, len(blob), 24):
         lines.append('    ' + ', '.join(f'0x{b:02X}' for b in blob[i:i + 24]) + ',')

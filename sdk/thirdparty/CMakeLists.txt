@@ -186,6 +186,10 @@ set(SPDLOG_BUILD_BENCH OFF CACHE BOOL "" FORCE)
 set(SPDLOG_INSTALL ON CACHE BOOL "" FORCE)
 add_subdirectory(spdlog)
 target_compile_options(spdlog PRIVATE -w)
+if(REXGLUE_PLATFORM_SWITCH)
+    # Port 1496 (host code round, 2026-12-27): only the pattern flags the SDK's own patterns hold (pattern_formatter-inl.h).
+    target_compile_definitions(spdlog PRIVATE RENUT_SPDLOG_USED_FLAGS_ONLY)
+endif()
 
 #=============================================================================
 # utfcpp - UTF-8 string library (header-only)
@@ -250,6 +254,10 @@ target_compile_options(imgui PRIVATE -w)
 if(REXGLUE_PLATFORM_SWITCH)
     # Its default "open in shell" uses fork/execvp/waitpid, which Horizon lacks.
     target_compile_definitions(imgui PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
+    # Port 1496 (host code round, 2026-12-27): no window of ours opens ImGui's metrics, item picker, debug log or demo.
+    # Nor ImGui's own font (9.5 KB): an atlas takes it when it holds none, and the one context here (imgui_drawer.cpp,
+    # AddFontsToAtlas) gives its atlas a font first, always.
+    target_compile_definitions(imgui PRIVATE IMGUI_DISABLE_DEBUG_TOOLS IMGUI_DISABLE_DEMO_WINDOWS IMGUI_DISABLE_DEFAULT_FONT)
 endif()
 
 #=============================================================================

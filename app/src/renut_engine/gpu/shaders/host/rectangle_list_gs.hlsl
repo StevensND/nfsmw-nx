@@ -26,6 +26,9 @@ struct Vertex
     float4 binormal : BINORMAL0;
     float4 fog : FOG0;  // kameo-nx (2026-11-04): see point_sprite_gs.hlsl
     float4 position2 : POSITION2;  // renut-ultimate: see point_sprite_gs.hlsl
+#if RENUT_INTERPOLATOR_POSITION1  // port 1108: XenosRecomp's POSITION1, after POSITION2
+    float4 position1 : POSITION1;
+#endif
 #if RENUT_INTERPOLATOR_TANGENT1  // port 576 (pgr4-nx): XenosRecomp's TANGENT1 interpolator, after POSITION2: up one more
     float4 tangent1 : TANGENT1;
 #endif
@@ -55,6 +58,9 @@ struct OutVertex
     float4 binormal : BINORMAL0;
     float4 fog : FOG0;
     float4 position2 : POSITION2;
+#if RENUT_INTERPOLATOR_POSITION1  // port 1108: XenosRecomp's POSITION1, after POSITION2
+    float4 position1 : POSITION1;
+#endif
 #if RENUT_INTERPOLATOR_TANGENT1  // port 576
     float4 tangent1 : TANGENT1;
 #endif
@@ -76,6 +82,9 @@ OutVertex Out(Vertex v)
     o.binormal = v.binormal;
     o.fog = v.fog;
     o.position2 = v.position2;
+#if RENUT_INTERPOLATOR_POSITION1  // port 1108: XenosRecomp's POSITION1, after POSITION2
+    o.position1 = v.position1;
+#endif
 #if RENUT_INTERPOLATOR_TANGENT1  // port 576
     o.tangent1 = v.tangent1;
 #endif
@@ -116,6 +125,9 @@ Vertex Opposite(Vertex a, Vertex b, Vertex c)
     d.binormal = a.binormal + b.binormal - c.binormal;
     d.fog = a.fog + b.fog - c.fog;
     d.position2 = a.position2 + b.position2 - c.position2;
+#if RENUT_INTERPOLATOR_POSITION1  // port 1108: XenosRecomp's POSITION1, after POSITION2
+    d.position1 = a.position1 + b.position1 - c.position1;
+#endif
 #if RENUT_INTERPOLATOR_TANGENT1  // port 576
     d.tangent1 = a.tangent1 + b.tangent1 - c.tangent1;
 #endif

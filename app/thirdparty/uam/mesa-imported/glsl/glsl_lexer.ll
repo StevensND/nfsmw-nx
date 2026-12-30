@@ -49,6 +49,49 @@ static int classify_identifier(struct _mesa_glsl_parse_state *, const char *,
 
 #define YY_USER_INIT yylineno = 0; yycolumn = 0; yylloc->source = 0;
 
+/* Port 1929 (renut-ultimate, host code round, 2026-12-28): the macros below held all of their work at each of the 190 words; now each word
+ * hands its versions, its token and its type to one of these two. (A version is a multiple of ten: four of them in one number.) */
+#define WORD_VERSIONS(reserved_glsl, reserved_glsl_es, allowed_glsl, allowed_glsl_es) \
+   (((reserved_glsl) / 10u) << 24 | ((reserved_glsl_es) / 10u) << 16 |	\
+    ((allowed_glsl) / 10u) << 8 | ((allowed_glsl_es) / 10u))
+
+static __attribute__((noinline)) int
+reserved_word(struct _mesa_glsl_parse_state *state, YYLTYPE *lloc, const char *text)
+{
+   _mesa_glsl_error(lloc, state, "illegal use of reserved word `%s'", text);
+   return ERROR_TOK;
+}
+
+static inline int
+word_token(YYSTYPE *lval, int token, const glsl_type *gtype)
+{
+   if (gtype)
+      lval->type = gtype;
+   return token;
+}
+
+static __attribute__((noinline)) int
+keyword_or_type(struct _mesa_glsl_parse_state *state, YYSTYPE *lval, YYLTYPE *lloc, const char *text, int len,
+                unsigned versions, bool alt, int token, const glsl_type *gtype)
+{
+   if (alt || state->is_version((versions >> 8 & 255) * 10, (versions & 255) * 10))
+      return word_token(lval, token, gtype);
+   if (state->is_version((versions >> 24) * 10, (versions >> 16 & 255) * 10))
+      return reserved_word(state, lloc, text);
+   return classify_identifier(state, text, len, lval);
+}
+
+static __attribute__((noinline)) int
+deprecated_es_word(struct _mesa_glsl_parse_state *state, YYSTYPE *lval, YYLTYPE *lloc, const char *text, int len,
+                   bool alt, int token, const glsl_type *gtype)
+{
+   if (state->is_version(0, 300))
+      return reserved_word(state, lloc, text);
+   if (alt)
+      return word_token(lval, token, gtype);
+   return classify_identifier(state, text, len, lval);
+}
+
 /* A macro for handling reserved words and keywords across language versions.
  *
  * Certain words start out as identifiers, become reserved words in
@@ -76,17 +119,11 @@ static int classify_identifier(struct _mesa_glsl_parse_state *, const char *,
                          allowed_glsl, allowed_glsl_es,			\
                          alt_expr, token)				\
    do {									\
-      if (yyextra->is_version(allowed_glsl, allowed_glsl_es)		\
-          || (alt_expr)) {						\
-	 return token;							\
-      } else if (yyextra->is_version(reserved_glsl,			\
-                                     reserved_glsl_es)) {		\
-	 _mesa_glsl_error(yylloc, yyextra,				\
-			  "illegal use of reserved word `%s'", yytext);	\
-	 return ERROR_TOK;						\
-      } else {								\
-	 return classify_identifier(yyextra, yytext, yyleng, yylval);	\
-      }									\
+      static_assert((reserved_glsl) % 10 == 0 && (reserved_glsl_es) % 10 == 0 && \
+                    (allowed_glsl) % 10 == 0 && (allowed_glsl_es) % 10 == 0, "WORD_VERSIONS"); \
+      return keyword_or_type(yyextra, yylval, yylloc, yytext, yyleng,	\
+                             WORD_VERSIONS(reserved_glsl, reserved_glsl_es, allowed_glsl, allowed_glsl_es), \
+                             (alt_expr), token, NULL);			\
    } while (0)
 
 /**
@@ -96,18 +133,11 @@ static int classify_identifier(struct _mesa_glsl_parse_state *, const char *,
 		      allowed_glsl, allowed_glsl_es,			\
 		      alt_expr, gtype)					\
    do {									\
-      if (yyextra->is_version(allowed_glsl, allowed_glsl_es)		\
-          || (alt_expr)) {						\
-	 yylval->type = gtype; 						\
-	 return BASIC_TYPE_TOK;						\
-      } else if (yyextra->is_version(reserved_glsl,			\
-                                     reserved_glsl_es)) {		\
-	 _mesa_glsl_error(yylloc, yyextra,				\
-			  "illegal use of reserved word `%s'", yytext);	\
-	 return ERROR_TOK;						\
-      } else {								\
-	 return classify_identifier(yyextra, yytext, yyleng, yylval);	\
-      }									\
+      static_assert((reserved_glsl) % 10 == 0 && (reserved_glsl_es) % 10 == 0 && \
+                    (allowed_glsl) % 10 == 0 && (allowed_glsl_es) % 10 == 0, "WORD_VERSIONS"); \
+      return keyword_or_type(yyextra, yylval, yylloc, yytext, yyleng,	\
+                             WORD_VERSIONS(reserved_glsl, reserved_glsl_es, allowed_glsl, allowed_glsl_es), \
+                             (alt_expr), BASIC_TYPE_TOK, gtype);	\
    } while (0)
 
 #define TYPE(reserved_glsl, reserved_glsl_es,				\
@@ -122,32 +152,13 @@ static int classify_identifier(struct _mesa_glsl_parse_state *, const char *,
  * its origin, but were changed into reserved words in GLSL 3.00 ES.
  */
 #define DEPRECATED_ES_KEYWORD(token)					\
-   do {									\
-      if (yyextra->is_version(0, 300)) {				\
-	 _mesa_glsl_error(yylloc, yyextra,				\
-			  "illegal use of reserved word `%s'", yytext);	\
-	 return ERROR_TOK;						\
-      } else {								\
-         return token;							\
-      }									\
-   } while (0)
+   return deprecated_es_word(yyextra, yylval, yylloc, yytext, yyleng, true, token, NULL)
 
 /**
  * Like DEPRECATED_ES_KEYWORD, but for types
  */
 #define DEPRECATED_ES_TYPE_WITH_ALT(alt_expr, gtype)			\
-   do {									\
-      if (yyextra->is_version(0, 300)) {				\
-         _mesa_glsl_error(yylloc, yyextra,				\
-                          "illegal use of reserved word `%s'", yytext);	\
-         return ERROR_TOK;						\
-      } else if (alt_expr) {						\
-         yylval->type = gtype;						\
-         return BASIC_TYPE_TOK;						\
-      } else {								\
-         return classify_identifier(yyextra, yytext, yyleng, yylval);	\
-      }									\
-   } while (0)
+   return deprecated_es_word(yyextra, yylval, yylloc, yytext, yyleng, (alt_expr), BASIC_TYPE_TOK, gtype)
 
 #define DEPRECATED_ES_TYPE(gtype)					\
    DEPRECATED_ES_TYPE_WITH_ALT(true, gtype)

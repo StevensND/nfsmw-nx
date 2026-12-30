@@ -89,10 +89,20 @@ enum lower_packing_builtins_op {
    LOWER_PACK_USE_BFE                   = 0x0800,
 };
 
+/* Port 1942 (host code round, 2026-12-28): what a loop around do_common_optimization() knows from round to round. A pass that found
+ * nothing to do is not run again until something has changed the program: it would find nothing again. Whoever changes the program
+ * between two rounds with the same memory must count `changes` up. Without a memory every pass is run, as in Mesa.
+ */
+struct optimization_memory {
+   unsigned changes = 1;
+   unsigned nothing[32] = {};   /* by pass: `changes` when it last found nothing to do */
+};
+
 bool do_common_optimization(exec_list *ir, bool linked,
 			    bool uniform_locations_assigned,
                             const struct gl_shader_compiler_options *options,
-                            bool native_integers);
+                            bool native_integers,
+                            struct optimization_memory *memory = NULL);
 
 bool ir_constant_fold(ir_rvalue **rvalue);
 
@@ -111,7 +121,7 @@ void do_dead_builtin_varyings(struct gl_context *ctx,
                               unsigned num_tfeedback_decls,
                               class tfeedback_decl *tfeedback_decls);
 bool do_dead_code(exec_list *instructions, bool uniform_locations_assigned);
-bool do_dead_code_local(exec_list *instructions);
+bool do_dead_code_local(exec_list *instructions, bool *changed = NULL);   /* *changed: port 1942 */
 bool do_dead_code_unlinked(exec_list *instructions);
 bool do_dead_functions(exec_list *instructions);
 bool opt_flip_matrices(exec_list *instructions);
@@ -160,6 +170,7 @@ bool lower_vector_insert(exec_list *instructions, bool lower_nonconstant_index);
 bool lower_vector_derefs(gl_linked_shader *shader);
 void lower_named_interface_blocks(void *mem_ctx, gl_linked_shader *shader);
 bool optimize_redundant_jumps(exec_list *instructions);
+bool loop_runs_once(class ir_loop *ir);  /* uam patch 20 (port 1203, fh1-nx) */
 bool optimize_split_arrays(exec_list *instructions, bool linked);
 bool lower_offset_arrays(exec_list *instructions);
 void optimize_dead_builtin_variables(exec_list *instructions,
@@ -171,7 +182,7 @@ bool lower_cs_derived(gl_linked_shader *shader);
 bool lower_blend_equation_advanced(gl_linked_shader *shader, bool coherent);
 
 bool lower_subroutine(exec_list *instructions, struct _mesa_glsl_parse_state *state);
-void propagate_invariance(exec_list *instructions);
+bool propagate_invariance(exec_list *instructions);   /* true: it changed something (port 1942) */
 
 namespace ir_builder { class ir_factory; };
 

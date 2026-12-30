@@ -38,6 +38,23 @@ REXCVAR_DEFINE_INT32(blur_small_alloc_mb, 32, "Blur/Enhancements",
                      "free lists per thread instead of the system allocator's lock (0: off, the system allocator for all)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 1486 (2026-12-27): the blocks a thread's lists hold (up to 128 of each of the ten sizes) go back to the global lists when it ends.
+// The first form had a destructor for that, which never ran: this toolchain drops the destructor of a namespace's thread_local without a word (no
+// __cxa_thread_atexit in the object). The end comes from the system's own table of thread slots (pthread_key_create, libnx's
+// threadExit), one of its twelve; without a free one: as before.
+REXCVAR_DEFINE_BOOL(blur_small_alloc_thread_end, true, "Blur/Enhancements",
+                    "Switch: a thread that ends gives the free blocks it kept from blur_small_alloc_mb's arena back. false: they "
+                    "are lost to the arena, as before (a game that makes and ends many threads uses it up)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 1214 (fh1-nx, KazekiKitten, 2026-12-26): the arena out of the loader's copy of the code (sdk/src/ui/switch_code_blocks.cpp,
+// RexCodeBlocksTakeOldCopy), which nothing uses since the code runs from another copy: 32 MB of heap back for the game.
+REXCVAR_DEFINE_BOOL(renut_code_blocks_reuse, true, "Renut",
+                    "Switch: blur_small_alloc_mb's arena in the memory of the code's first copy, unused since "
+                    "banjo_code_blocks moved the code, instead of the heap. Where there is none (an emulator, the move "
+                    "off or refused) or it is smaller than the arena: the heap. false: the heap, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 // blur-nx (2026-11-23, the boot crash of 17:32:19: deko3d's dkMemBlockCreate aborted the process when nvservices refused
 // a block, as the title screen loaded; the 11-13 21:16 crash the same, in a race load): the SDK's wrappers of nvMapCreate
 // and the GPU mapping (sdk/src/ui/switch_perf.cpp, RexNvRetry) make a failed call again for up to this long, with waits
@@ -99,12 +116,15 @@ REXCVAR_DEFINE_INT32(blur_nv_stress_image, 0, "Blur/Debug",
 // malloc's recursive lock, so every caller of sbrk is serialized with malloc. plume's regionMoveHeapEnd already lowers
 // fake_heap_end and reads sbrk(0) under the same lock (recursive: fine).
 #include <malloc.h>
+#include <pthread.h>
 #include <switch.h>
 #include <sys/reent.h>
 
 #include <cerrno>
 #include <thread>  // blur-nx (2026-11-23): blur_nv_stress_s
 #include <vector>
+
+#include "blur_small_lists.h"
 
 extern "C" {
 extern char *fake_heap_start, *fake_heap_end;
@@ -148,141 +168,82 @@ extern "C" __attribute__((used)) void* _sbrk_r(struct _reent* r, ptrdiff_t incr)
 
 namespace {
 
-constexpr uint32_t kClasses = 10;
-constexpr uint32_t kSize[kClasses] = {16, 32, 48, 64, 96, 128, 192, 256, 384, 512};
-constexpr size_t kMaxSmall = 512;
-constexpr uint32_t kBatch = 128;      // blocks moved between a thread and the global lists at a time
-                                      // (ssasr-nx 2026-11-27, batch 5 H84: 32 before; a quarter of the global lock's takes)
-constexpr uint32_t kKeep = 128;       // above this many free blocks of a class a thread hands half back
-constexpr size_t kPiece = 64 * 1024;  // the arena is carved in pieces of this size, one class each
+using namespace blur::small_alloc;  // blur_small_lists.h
+
 constexpr size_t kMaxArena = size_t(1024) << 20;
 
-inline uint32_t ClassOf(size_t n) {  // n in 1..512
-  if (n <= 64) return uint32_t((n - 1) >> 4);  // 16, 32, 48, 64
-  if (n <= 128) return n <= 96 ? 4u : 5u;
-  if (n <= 256) return n <= 192 ? 6u : 7u;
-  return n <= 384 ? 8u : 9u;
+// Port 1483 (host code round, 2026-12-27): what `new` and `delete` do as a rule is a dozen and a half instructions, no call and no frame: the
+// thread's list and its count side by side (one load of both, one store of both), the thread's own memory found by reading the two words
+// its library function reads, and everything that is not the rule (an empty or a full list, a large size, no arena yet) behind a jump.
+
+// The arena [begin, begin + bytes): set once by Enable. A place counts as outside while either word is not there yet: begin is no
+// address before it is set, and bytes nothing. (A thread with a block of the arena got it from one that saw both.)
+constexpr uintptr_t kNoArena = uintptr_t(1) << 63;
+struct Arena {
+  uintptr_t begin = kNoArena;
+  uintptr_t bytes = 0;
+};
+alignas(16) constinit Arena g_arena;
+uint8_t g_piece_class[kMaxArena / kPiece];  // Refill
+constinit Global g_global;                  // ready at the first new (static constructors included), never destroyed
+
+[[gnu::always_inline]] inline uintptr_t Read(const uintptr_t& v) { return *const_cast<const volatile uintptr_t*>(&v); }  // (one aligned load)
+
+}  // namespace
+
+// The threads' lists. The name is for the assembly below, which adds this variable's place to the thread's own memory.
+[[gnu::used, gnu::visibility("hidden")]] constinit thread_local ThreadLists t_small_lists __asm__("rex_small_alloc_lists");
+
+namespace {
+
+// &t_small_lists without the call: the compiler asks __aarch64_read_tp (-mtp=soft) at each use, sometimes three times a function, and saves
+// the return address for it. libnx's answer is the word at 0x1F8 of the thread's region (its ThreadVars::tls_tp); tools/tests/small_lists_test.py
+// reads the library's function to see that it still is.
+[[gnu::always_inline]] inline ThreadLists* MyLists() {
+  const char* region;
+  __asm__("mrs %0, tpidrro_el0" : "=r"(region));
+  char* p = *reinterpret_cast<char* const*>(region + 0x1F8);
+  __asm__(
+      "add %0, %0, #:tprel_hi12:rex_small_alloc_lists, lsl #12\n\t"
+      "add %0, %0, #:tprel_lo12_nc:rex_small_alloc_lists"
+      : "+r"(p));
+  return reinterpret_cast<ThreadLists*>(p);
 }
 
-struct Node {
-  Node* next;
+// Port 1486: the slot whose destructor is EndOfThread, or -1 (the key is off, or there was no slot): written before the arena is there.
+constinit int64_t g_end_slot = -1;
+struct Arrive {  // the thread has blocks now: its end is to be told
+  ThreadLists* lists;
+  void operator()() const {
+    if (g_end_slot >= 0) pthread_setspecific(pthread_key_t(g_end_slot), lists);
+  }
 };
 
-// The arena [g_begin, g_end): set once by Enable (g_end first, then g_begin with release).
-std::atomic<uint8_t*> g_begin{nullptr};
-std::atomic<uint8_t*> g_end{nullptr};
-// Each piece's class, written under the global lock when the piece is carved, before any of its blocks is handed out
-// (a thread that deletes a block got it through the program's own synchronisation with the one that allocated it).
-uint8_t g_piece_class[kMaxArena / kPiece];
-
-struct Global {
-  std::mutex mutex;
-  Node* free[kClasses] = {};
-  uint8_t* carve = nullptr;          // the next uncarved piece
-  uint8_t* cursor[kClasses] = {};    // the current piece of each class: its next block and its end
-  uint8_t* limit[kClasses] = {};
-  uint64_t exhausted = 0;
-};
-Global& G() {
-  static Global g;  // a function-local static: ready at the first new (static constructors included), never destroyed
-  return g;
-}
-
-struct Cache {
-  Node* free[kClasses] = {};
-  uint32_t count[kClasses] = {};
-  ~Cache();
-};
-thread_local Cache t_cache;
-
-// Up to kBatch blocks of class c into the thread's list; the caller holds the global lock.
-void Refill(Global& g, Cache& tc, uint32_t c) {
-  uint32_t got = 0;
-  while (got < kBatch && g.free[c]) {
-    Node* n = g.free[c];
-    g.free[c] = n->next;
-    n->next = tc.free[c];
-    tc.free[c] = n;
-    ++got;
+// A block of n - 1 = m < kMaxSmall bytes, the list filled if it is empty; null: no arena, or it is used up.
+[[gnu::noinline]] void* SmallNew(size_t m) {
+  if (__atomic_load_n(&g_arena.begin, __ATOMIC_ACQUIRE) == kNoArena) return nullptr;
+  const uint32_t c = ClassOf(m);
+  ThreadLists* const t = MyLists();
+  if (Node* const blk = t->of[c].free) {  // (the nothrow forms come here first)
+    t->of[c].free = blk->next;
+    --t->of[c].count;
+    return blk;
   }
-  const uint32_t size = kSize[c];
-  uint8_t* const begin = g_begin.load(std::memory_order_relaxed);
-  uint8_t* const end = g_end.load(std::memory_order_relaxed);
-  while (got < kBatch) {
-    if (!g.cursor[c] || g.cursor[c] + size > g.limit[c]) {
-      if (!g.carve || g.carve + kPiece > end) {
-        ++g.exhausted;
-        break;
-      }
-      g_piece_class[size_t(g.carve - begin) / kPiece] = uint8_t(c);
-      g.cursor[c] = g.carve;
-      g.limit[c] = g.carve + kPiece;
-      g.carve += kPiece;
-    }
-    Node* n = reinterpret_cast<Node*>(g.cursor[c]);
-    g.cursor[c] += size;
-    n->next = tc.free[c];
-    tc.free[c] = n;
-    ++got;
-  }
-  tc.count[c] += got;
+  return TakeSlow(g_global, g_piece_class, *t, c, Arrive{t});
 }
 
-// The thread's blocks of class c down to 'keep', back to the global list.
-void Release(Cache& tc, uint32_t c, uint32_t keep) {
-  Global& g = G();
-  std::lock_guard lock(g.mutex);
-  while (tc.count[c] > keep) {
-    Node* n = tc.free[c];
-    tc.free[c] = n->next;
-    --tc.count[c];
-    n->next = g.free[c];
-    g.free[c] = n;
-  }
+[[gnu::noinline]] void HandBack(uint32_t c) noexcept {
+  ThreadLists* const t = MyLists();
+  PutSlow(g_global, *t, c, Arrive{t});
 }
 
-Cache::~Cache() {
-  for (uint32_t c = 0; c < kClasses; ++c)
-    if (count[c]) Release(*this, c, 0);
-}
-
-[[gnu::always_inline]] inline void* SmallNew(size_t n) {
-  if (n - 1 < kMaxSmall && g_begin.load(std::memory_order_acquire)) [[likely]] {
-    const uint32_t c = ClassOf(n);
-    Cache& tc = t_cache;
-    if (!tc.free[c]) [[unlikely]] {
-      Global& g = G();
-      std::lock_guard lock(g.mutex);
-      Refill(g, tc, c);
-    }
-    if (Node* blk = tc.free[c]) [[likely]] {
-      tc.free[c] = blk->next;
-      --tc.count[c];
-      return blk;
-    }
-  }
-  return nullptr;
-}
-
-[[gnu::always_inline]] inline bool SmallDelete(void* p) {
-  uint8_t* const b = g_begin.load(std::memory_order_relaxed);
-  uint8_t* const q = static_cast<uint8_t*>(p);
-  if (!b || q < b || q >= g_end.load(std::memory_order_relaxed)) return false;
-  const uint32_t c = g_piece_class[size_t(q - b) / kPiece];
-  Cache& tc = t_cache;
-  Node* n = static_cast<Node*>(p);
-  n->next = tc.free[c];
-  tc.free[c] = n;
-  if (++tc.count[c] > kKeep) [[unlikely]] Release(tc, c, kKeep / 2);
-  return true;
-}
-
-void* SystemNew(size_t n) {
+// malloc had nothing: the program's new-handler, as long as there is one.
+[[gnu::noinline, gnu::cold]] void* SystemNewFailed(size_t n) {
   for (;;) {
-    if (void* p = std::malloc(n ? n : 1)) return p;
     std::new_handler h = std::get_new_handler();
     if (!h) throw std::bad_alloc();
     h();
+    if (void* p = std::malloc(n)) return p;
   }
 }
 
@@ -380,6 +341,10 @@ void NvStressMain(int seconds, int live, bool image) {
 
 }  // namespace
 
+#if defined(__SWITCH__)
+extern "C" void* RexCodeBlocksTakeOldCopy(std::size_t bytes, std::size_t align);  // port 1214
+#endif
+
 namespace blur::small_alloc {
 
 void Enable() {
@@ -395,10 +360,15 @@ void Enable() {
     new std::thread([seconds, live, image] { NvStressMain(seconds, live, image); });
   }
   const int mb = REXCVAR_GET(blur_small_alloc_mb);
-  if (mb <= 0 || g_begin.load(std::memory_order_acquire)) return;
+  if (mb <= 0 || Read(g_arena.begin) != kNoArena) return;
   const size_t bytes = std::min(size_t(mb) << 20, kMaxArena);
   void* arena = nullptr;
-  if (posix_memalign(&arena, kPiece, bytes) != 0) {
+  bool reused = false;  // port 1214
+#if defined(__SWITCH__)
+  if (REXCVAR_GET(renut_code_blocks_reuse)) arena = RexCodeBlocksTakeOldCopy(bytes, kPiece);
+  reused = arena != nullptr;
+#endif
+  if (!arena && posix_memalign(&arena, kPiece, bytes) != 0) {
     arena = nullptr;
   }
   if (!arena) {
@@ -406,17 +376,22 @@ void Enable() {
     return;
   }
   {
-    Global& g = G();
-    std::lock_guard lock(g.mutex);
-    g.carve = static_cast<uint8_t*>(arena);
+    std::lock_guard lock(g_global.mutex);
+    g_global.begin = g_global.carve = static_cast<uint8_t*>(arena);
+    g_global.end = static_cast<uint8_t*>(arena) + bytes;
   }
-  g_end.store(static_cast<uint8_t*>(arena) + bytes, std::memory_order_release);
-  g_begin.store(static_cast<uint8_t*>(arena), std::memory_order_release);
-  REXLOG_INFO("[alloc] #220: small C++ allocations (up to {} bytes) from a {} MB arena, free lists per thread",
-              kMaxSmall, bytes >> 20);
+  if (pthread_key_t key; REXCVAR_GET(blur_small_alloc_thread_end) &&  // port 1486
+                         pthread_key_create(&key, [](void* lists) { EndOfThread(g_global, *static_cast<ThreadLists*>(lists)); }) == 0)
+    g_end_slot = int64_t(key);
+  __atomic_store_n(&g_arena.bytes, uintptr_t(bytes), __ATOMIC_RELEASE);
+  __atomic_store_n(&g_arena.begin, reinterpret_cast<uintptr_t>(arena), __ATOMIC_RELEASE);
+  REXLOG_INFO("[alloc] #220: small C++ allocations (up to {} bytes) from a {} MB arena {}, free lists per thread{}",
+              kMaxSmall, bytes >> 20,
+              reused ? "in the code's first copy (renut_code_blocks_reuse)" : "of the heap",
+              g_end_slot >= 0 ? ", given back at its end" : "");
 }
 
-uint64_t Exhausted() { return G().exhausted; }
+uint64_t Exhausted() { return g_global.exhausted; }
 
 }  // namespace blur::small_alloc
 
@@ -475,44 +450,72 @@ std::string Report(double seconds) {
 }
 }  // namespace ssasr_alloc_census
 
-void* operator new(std::size_t n) {
-  if (void* p = SmallNew(n)) return p;
+namespace {
+
+// The system allocator's: a large size, or no arena. (Jumped to, never called, so the return address is that of new's caller.)
+[[gnu::noinline]] void* SystemNew(std::size_t n) {
   if (ssasr_alloc_census::g_on.load(std::memory_order_relaxed)) [[unlikely]]
     ssasr_alloc_census::Note(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), n);
-  return SystemNew(n);
+  n = n ? n : 1;
+  if (void* p = std::malloc(n)) [[likely]] return p;
+  return SystemNewFailed(n);
 }
-void* operator new[](std::size_t n) {
-  if (void* p = SmallNew(n)) return p;
-  if (ssasr_alloc_census::g_on.load(std::memory_order_relaxed)) [[unlikely]]
-    ssasr_alloc_census::Note(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), n);
-  return SystemNew(n);
+
+// The thread's list was empty.
+[[gnu::noinline]] void* NewAnew(std::size_t n) {
+  if (void* p = SmallNew(n - 1)) return p;
+  [[gnu::musttail]] return SystemNew(n);
 }
+
+}  // namespace
+
+// One body for the forms that do the same: the array forms, and delete with a size or a nothrow tag.
+// (noinline: this unit's own strings and registrations call them like everybody's)
+[[gnu::noinline]] void* operator new(std::size_t n) {
+  const size_t m = n - 1;
+  if (m >= kMaxSmall) [[unlikely]] [[gnu::musttail]] return SystemNew(n);
+  List* l = MyLists()->of + ClassOf(m);
+  __asm__("" : "+r"(l));  // (one place for both words: a pair is loaded, a pair stored)
+  Node* const blk = l->free;
+  const uint64_t count = l->count;
+  if (!blk) [[unlikely]] [[gnu::musttail]] return NewAnew(n);
+  Node* const next = blk->next;
+  l->free = next, l->count = count - 1;
+  // Port 1588: the block after this one, whose first word the next new reads and whose lines its caller then writes: it was freed a frame ago
+  // or more, on another thread as a rule. (Null at the chain's end: a prefetch of no address does nothing.)
+  __builtin_prefetch(next, 1);
+  return blk;
+}
+void* operator new[](std::size_t n) __attribute__((alias("_Znwm")));
+
 void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
-  if (void* p = SmallNew(n)) return p;
+  if (n - 1 < kMaxSmall)
+    if (void* p = SmallNew(n - 1)) return p;
   return std::malloc(n ? n : 1);
 }
-void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
-  if (void* p = SmallNew(n)) return p;
-  return std::malloc(n ? n : 1);
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept __attribute__((alias("_ZnwmRKSt9nothrow_t")));
+
+[[gnu::noinline]] void operator delete(void* p) noexcept {
+  const uintptr_t at = reinterpret_cast<uintptr_t>(p) - Read(g_arena.begin);
+  if (at >= Read(g_arena.bytes)) [[unlikely]] {
+    if (p) std::free(p);
+    return;
+  }
+  const uint32_t c = g_piece_class[at / kPiece];
+  List* l = MyLists()->of + c;
+  __asm__("" : "+r"(l));
+  Node* const n = static_cast<Node*>(p);
+  Node* const next = l->free;
+  const uint64_t count = l->count + 1;
+  n->next = next;
+  l->free = n, l->count = count;
+  if (count > kKeep) [[unlikely]] [[gnu::musttail]] return HandBack(c);
 }
-void operator delete(void* p) noexcept {
-  if (p && !SmallDelete(p)) std::free(p);
-}
-void operator delete[](void* p) noexcept {
-  if (p && !SmallDelete(p)) std::free(p);
-}
-void operator delete(void* p, std::size_t) noexcept {
-  if (p && !SmallDelete(p)) std::free(p);
-}
-void operator delete[](void* p, std::size_t) noexcept {
-  if (p && !SmallDelete(p)) std::free(p);
-}
-void operator delete(void* p, const std::nothrow_t&) noexcept {
-  if (p && !SmallDelete(p)) std::free(p);
-}
-void operator delete[](void* p, const std::nothrow_t&) noexcept {
-  if (p && !SmallDelete(p)) std::free(p);
-}
+void operator delete[](void* p) noexcept __attribute__((alias("_ZdlPv")));
+void operator delete(void* p, std::size_t) noexcept __attribute__((alias("_ZdlPv")));
+void operator delete[](void* p, std::size_t) noexcept __attribute__((alias("_ZdlPv")));
+void operator delete(void* p, const std::nothrow_t&) noexcept __attribute__((alias("_ZdlPv")));
+void operator delete[](void* p, const std::nothrow_t&) noexcept __attribute__((alias("_ZdlPv")));
 
 #else
 

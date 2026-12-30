@@ -18,10 +18,12 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <new>  // port 1639
 #include <unordered_map>
 #include <vector>
 
 #include <rex/cvar.h>
+#include <rex/latched_switch.h>  // port 1178
 #include <rex/hook.h>
 
 #include "renut_engine/gpu/banjo_renut_select.h"
@@ -30,10 +32,14 @@
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"
+#include "renut_engine/gpu/d3d/d3d_native_setters.h"  // port 1409: RENUT_QUICK_HOOK
+#include "renut_engine/gpu/d3d/code_ahead.h"  // port 1720
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/guest/guest_records.h"
+#include "renut_engine/gpu/guest/resources.h"  // port 1183: OwnDeclarationNow
 #include "renut_engine/gpu/log.h"
+#include "renut_engine/gpu/backend/cold_start.h"  // port 1889
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/render/surfaces.h"
@@ -87,7 +93,18 @@ u32 VerticesScratchSize() {
 std::mutex g_vertices_scratch_mutex;  // devices call from their own threads
 std::unordered_map<u32, u32> g_vertices_scratch;
 
-u32 VerticesScratch(u32 device) {
+// Port 1419: the device last given its scratch here, and that scratch, in one word (read and written whole). A device's
+// scratch never changes, so whoever reads it reads the truth: the thread's own answers (a call for the thread's block on the
+// Switch) are only for a second device.
+std::atomic<uint64_t> g_vertices_scratch_last{0};
+[[gnu::noinline]] u32 VerticesScratchOther(u32 device);
+[[gnu::always_inline]] inline u32 VerticesScratch(u32 device) {
+  const uint64_t last = g_vertices_scratch_last.load(std::memory_order_relaxed);
+  if (u32(last >> 32) == device && last) [[likely]]
+    return u32(last);
+  return VerticesScratchOther(device);
+}
+u32 VerticesScratchOther(u32 device) {
   // blur-nx (2026-11-17, the 24-hour run): a device's scratch never changes once made (the map is never erased), so
   // the thread's last answers are kept and a Begin*Vertices draw takes the lock only for a device new to its thread.
   thread_local u32 t_device[4], t_scratch[4];
@@ -100,10 +117,16 @@ u32 VerticesScratch(u32 device) {
     scratch = records::AllocPhysicalBlock(VerticesScratchSize());
   t_device[slot] = device;
   t_scratch[slot] = scratch;
+  if (scratch)
+    g_vertices_scratch_last.store((uint64_t(device) << 32) | scratch, std::memory_order_relaxed);
   return scratch;
 }
 
-bool Active() {
+// Port 1765: 'device' is in a step without its picture (backend/render_thread.h UnseenDevice): what it would draw is left out, what it
+// records into a command buffer is not.
+bool Active(u32 device) {
+  if (render_thread::UnseenDevice() == device && device && !IsRecordingCommandBuffer(device)) [[unlikely]]
+    return false;
   auto &s = State();
   // pgr4-nx (2026-12-10, the game thread's host code): relaxed, was acquire (at every draw hook; an acquire load holds
   // every later load back until it completes): the flag only decides whether the draw is queued, and nothing read after
@@ -140,37 +163,69 @@ bool ReadVector4(u32 va, float out[4]) {
   return true;
 }
 
+// Port 1183 (mf2_nx; own_declaration_rule.h): a draw about to be queued or recorded takes the game's own vertex
+// declaration as it is now.
+[[gnu::always_inline]] inline void TakeOwnDeclaration(u32 device, DrawCall &call) {
+  if (g_own_declarations_seen.load(std::memory_order_relaxed)) [[unlikely]]
+    call.own_declaration = OwnDeclarationNow(device);
+}
+
 // void D3DDevice_DrawVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT StartVertex,
 //                             UINT VertexCount) [0x821FB880]
+// Port 1419: with DrawIndexedVertices below: the usual draw queued from its words (QueuePlainDraw), any other DrawPlainOther's.
 void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u32 vertex_count) {
-  if (!Active())
-    return;
-  DrawCall call;
-  call.primitive = primitive;
-  call.start_vertex = start_vertex;
-  call.count = vertex_count;
-  if (IsRecordingCommandBuffer(device))
-    RecordDraw(device, call, 0, 0);
-  else
-    QueueDraw(device, call, 0, 0);
+  QueuePlainDraw(device, primitive, start_vertex, vertex_count, 0, false);
+}
+
+// Port 1097 (smwos-nx, Web of Shadows; 2026-12-26; reworked): an index buffer whose header the game builds in per-frame
+// scratch memory, with its indices, and writes over before the render thread gets to the draw: the header's address was then
+// float data (crashes in the index read). With the key on, a draw made outside a command buffer checks the header and takes
+// the indices now, as DrawIndexedVerticesUP does (renut_up_index_cache keeps the copies that come again); a header that is
+// no index buffer's drops the draw, one whose byte order or range does not fit is left to the render thread, as before.
+// Off by default: every draw's indices copied on the game's thread, for a game that needs none of it.
+}  // namespace
+// (outside: backend/queued.cpp reads it, port 1419)
+REXCVAR_DEFINE_BOOL(renut_index_copy_at_draw, false, "Renut",
+                    "DrawIndexedVertices checks its index buffer's header and copies the draw's indices when the game "
+                    "makes the call, not when the render thread draws (smwos-nx: a game that reuses both within the "
+                    "frame crashed). Off by default: a copy at every indexed draw that other games do not need")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+// The draw's indices into 'call' as UP ones (their bytes in 'bytes', 0: left as they are); false: drop the draw.
+[[gnu::cold, gnu::noinline]] bool TakeIndicesAtDraw(u32 device, DrawCall &call, u32 &bytes) {
+  const u32 header = LoadU32(device + d3d::kDeviceOffsetIndexBuffer);
+  const auto *ib = header ? GuestPtr<const d3d::IndexBuffer>(header) : nullptr;
+  if (!ib || !call.count)
+    return true;
+  const u32 common = ib->resource.Common, address = ib->Address, size = ib->Size;
+  // A physical address, or one of the physical memory's views: 0x20000000-0x7FFFFFFF is neither.
+  if ((common & d3d::kCommonTypeMask) != u32(d3d::ResourceType::IndexBuffer) ||
+      (address >= 0x20000000u && address < 0x80000000u)) {
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+      RGPU_WARN("[renut] DrawIndexedVertices with no index buffer at {:08X} (Common {:08X}, address {:08X}, size {:08X}; "
+                "{} indices from {}): dropped (renut_index_copy_at_draw)", header, common, address, size, call.count,
+                call.start_index);
+    return false;
+  }
+  const bool is32 = (common & d3d::kIndexBufferCommon32Bit) != 0;
+  const u32 each = is32 ? 4u : 2u, total = size / each;
+  const u8 *base = address < 0x20000000u ? GuestPhysicalPtr<const u8>(address) : GuestPtr<const u8>(address);
+  if (!base || d3d::IndexBufferEndian(common) != (is32 ? 2u : 1u) || call.count > total ||
+      call.start_index > total - call.count)
+    return true;
+  call.up_indices = base + size_t(call.start_index) * each;
+  call.up_indices_32 = is32;
+  call.start_index = 0;
+  bytes = call.count * each;
+  return true;
 }
 
 // void D3DDevice_DrawIndexedVertices(D3DDevice*, D3DPRIMITIVETYPE, INT BaseVertexIndex,
 //                                    UINT StartIndex, UINT IndexCount) [0x8263F358]
 void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vertex,
                                         u32 start_index, u32 index_count) {
-  if (!Active())
-    return;
-  DrawCall call;
-  call.primitive = primitive;
-  call.indexed = true;
-  call.base_vertex = i32(base_vertex);
-  call.start_index = start_index;
-  call.count = index_count;
-  if (IsRecordingCommandBuffer(device))
-    RecordDraw(device, call, 0, 0);
-  else
-    QueueDraw(device, call, 0, 0);
+  QueuePlainDraw(device, primitive, start_index, index_count, base_vertex, true);
 }
 
 // void D3DDevice_DrawIndexedTessellatedVertices(D3DDevice*, D3DTESSPRIMITIVETYPE,
@@ -181,7 +236,7 @@ void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vert
 // tessellated on the host (DrawCall::tessellation).
 void D3DDevice_DrawIndexedTessellatedVertices_hook(u32 device, u32 primitive, u32 base_vertex,
                                                    u32 start_index, u32 index_count) {
-  if (!Active())
+  if (!Active(device))
     return;
   DrawCall call;
   call.primitive = primitive;
@@ -190,6 +245,7 @@ void D3DDevice_DrawIndexedTessellatedVertices_hook(u32 device, u32 primitive, u3
   call.base_vertex = i32(base_vertex);
   call.start_index = start_index;
   call.count = index_count;
+  TakeOwnDeclaration(device, call);
   if (IsRecordingCommandBuffer(device))
     RecordDraw(device, call, 0, 0);
   else
@@ -200,7 +256,7 @@ void D3DDevice_DrawIndexedTessellatedVertices_hook(u32 device, u32 primitive, u3
 //                               const void *pVertexStreamZeroData, UINT Stride) [0x821FD698]
 void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, u32 data,
                                    u32 stride) {
-  if (!Active() || !data)
+  if (!Active(device) || !data)
     return;
   DrawCall call;
   call.primitive = primitive;
@@ -208,6 +264,7 @@ void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, 
   call.up_vertices = GuestPtr<const u8>(data);
   call.up_stride = stride;
   call.up_vertex_count = vertex_count;
+  TakeOwnDeclaration(device, call);
   if (IsRecordingCommandBuffer(device))
     RecordDraw(device, call, vertex_count * stride, 0);
   else
@@ -220,11 +277,13 @@ void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, 
 void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_vertex,
                                           u32 num_vertices, u32 index_count, u32 index_data,
                                           u32 index_format, u32 vertex_data, u32 stride) {
-  if (!Active() || !index_data || !vertex_data)
+  if (!Active(device) || !index_data || !vertex_data)
     return;
   // deadpool-nx (deadpool_up_min_vertex): the vertices the indices can name only (D3D: MinVertexIndex <= every index <
   // MinVertexIndex + NumVertices); BindStreams reads from base vertex + the lowest index, the same vertex as before.
-  static const bool up_min_vertex = REXCVAR_GET(deadpool_up_min_vertex);
+  static std::atomic<int8_t> up_min_vertex_slot{0};  // port 1178
+  const bool up_min_vertex =
+      ::rex::LatchedFlag(up_min_vertex_slot, [] { return bool(REXCVAR_GET(deadpool_up_min_vertex)); });
   if (up_min_vertex && (!num_vertices || !index_count))
     return;
   DrawCall call;
@@ -240,6 +299,7 @@ void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_ver
   call.up_vertex_count = up_min_vertex ? num_vertices : min_vertex + num_vertices;
   const u32 vertex_bytes = call.up_vertex_count * stride;
   const u32 index_bytes = index_count * (call.up_indices_32 ? 4 : 2);
+  TakeOwnDeclaration(device, call);
   if (IsRecordingCommandBuffer(device))
     RecordDraw(device, call, vertex_bytes, index_bytes);
   else
@@ -251,10 +311,12 @@ void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_ver
 // Callers write the vertices, then end inline by restoring m_pRing from the
 // device, so the draw's state is captured now and its vertices copied at the
 // device's next hook (FlushDeferredVertices).
-u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u32 stride) {
-  const u64 bytes = u64(vertex_count) * stride;
-  if (!bytes || bytes > VerticesScratchSize())
+// Port 1636 (host code round 2, 2026-12-27): the usual one goes from its words (backend/queued.h QueueBeginUsual), any other here.
+[[gnu::noinline]] u32 BeginVerticesOther(u32 device, u32 primitive, u32 vertex_count, u32 stride) {
+  const u64 size = u64(vertex_count) * stride;
+  if (!size || size > VerticesScratchSize())
     return 0;
+  const u32 bytes = u32(size);
   // The inline end: m_pRing = [device + kDeviceOffsetVerticesRingEnd].
   StoreU32(device + d3d::kDeviceOffsetVerticesRingEnd,
            LoadU32(device + u32(offsetof(d3d::Device, m_pRing))));
@@ -268,16 +330,53 @@ u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u3
   call.up_vertices = GuestPtr<const u8>(scratch);
   call.up_stride = stride;
   call.up_vertex_count = vertex_count;
+  TakeOwnDeclaration(device, call);
   // Either way the device's previous Begin*Vertices data leaves the scratch
   // before the game writes this draw's over it.
   if (IsRecordingCommandBuffer(device))
-    RecordDeferredDraw(device, call, call.up_vertices, u32(bytes));
-  else if (Active())
-    QueueDeferredDraw(device, call, call.up_vertices, u32(bytes));
-  else
+    RecordDeferredDraw(device, call, call.up_vertices, bytes);
+  else if (Active(device)) {
+    if (!g_own_declarations_seen.load(std::memory_order_relaxed))
+      KeepBeginWay(device, scratch, VerticesScratchSize());  // (for its next ones)
+    if (const u32 at = JoinImmediateRun(device, call, bytes, VerticesScratchSize()))  // port 1760: behind the waiting draw's
+      return scratch + at;
+    QueueDeferredDraw(device, call, call.up_vertices, bytes);
+  } else
     FlushDeferredVertices(device);
   return scratch;
 }
+u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u32 stride) {
+  if (const u32 scratch = QueueBeginUsual(device, primitive, vertex_count, stride)) [[likely]]
+    return scratch;
+  return BeginVerticesOther(device, primitive, vertex_count, stride);
+}
+
+}  // namespace
+
+// Port 1419: DrawVertices and DrawIndexedVertices that are not the usual draw (queued.h): the hooks' own steps.
+void renut::gpu::DrawPlainOther(u32 device, u32 primitive, u32 start, u32 count, u32 base_vertex, bool indexed) {
+  if (!Active(device))
+    return;
+  DrawCall call;
+  call.primitive = primitive;
+  call.indexed = indexed;
+  call.base_vertex = i32(base_vertex);
+  (indexed ? call.start_index : call.start_vertex) = start;
+  call.count = count;
+  TakeOwnDeclaration(device, call);
+  if (IsRecordingCommandBuffer(device)) {
+    RecordDraw(device, call, 0, 0);
+    return;
+  }
+  u32 index_bytes = 0;
+  static std::atomic<int8_t> copy_at_draw{0};  // port 1097 (its key; port 1419: latched without a guard)
+  if (indexed && ::rex::LatchedFlag(copy_at_draw, [] { return bool(REXCVAR_GET(renut_index_copy_at_draw)); }) &&
+      !TakeIndicesAtDraw(device, call, index_bytes)) [[unlikely]]
+    return;
+  QueueDraw(device, call, 0, index_bytes);
+}
+
+namespace {
 
 // A clear: the renderer's, recorded or queued, then N&B's device work.
 // whole_target: BeginTiling's, of one tile's worth of EDRAM, which on the
@@ -287,7 +386,7 @@ void Clear(u32 device, u32 flags, const ClearRect *rect, const float color[4], f
   const ClearRect *host_rect = whole_target ? nullptr : rect;
   if (IsRecordingCommandBuffer(device))
     RecordClear(device, flags, host_rect, color, z, stencil);
-  else if (Active())
+  else if (Active(device))
     QueueClear(device, flags, host_rect, color, z, stencil);
   const native::Rect native_rect = rect ? native::Rect{rect->x1, rect->y1, rect->x2, rect->y2}
                                         : native::Rect{};
@@ -308,7 +407,7 @@ void Resolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_texture, i32
   if (IsRecordingCommandBuffer(device)) {
     RecordResolve(device, flags, rect, dest_texture, dest_x, dest_y, dest_level, dest_slice,
                   has_color ? color : nullptr, clear_z, clear_stencil);
-  } else if (Active()) {
+  } else if (Active(device)) {
     QueueResolve(device, flags, rect, dest_texture, dest_x, dest_y, dest_level, dest_slice,
                  has_color ? color : nullptr, clear_z, clear_stencil);
   }
@@ -390,32 +489,72 @@ static void BeginTilingImpl(u32 device, u32 count, u32 rects_va, u32 color_va, u
 void D3DDevice_BeginTiling_hook(u32 device, u32 count, u32 rects_va, u32 color_va) {
   BeginTilingImpl(device, count, rects_va, color_va, 0, 0.0f, 0);
 }
+// The clear BeginTiling makes: everything bound, 'width' x 'height' from the corner (the largest tile, from its origin: it covers
+// a tile of EDRAM), with the viewport and scissor rect as they were after it. Port 2008: a function of its own, for BeginZPass.
+static void ClearTile(native::Device d, u32 device, u32 width, u32 height, const float (&color)[4], float clear_z,
+                      u32 clear_stencil) {
+  // The viewport (x, y, width, height, min z, max z) and scissor rect, for
+  // after the clear.
+  float viewport[6];
+  for (u32 i = 0; i < 6; ++i)
+    viewport[i] = d.F(d3d::kDeviceOffsetViewport + i * 4);  // dmc_devil-nx: d3d.h's (katamari-nx: 0x3170->0x3160)
+  i32 scissor[4];
+  for (u32 i = 0; i < 4; ++i)
+    scissor[i] = i32(d.W(native::off::ScissorRect + i * 4));
+  native::SetViewport(d, kFullViewport);
+  native::SetScissorRect(d, 0, 0, 0xFFFF, 0xFFFF);  // dword_82001190
+  const ClearRect rect{0, 0, i32(width), i32(height)};
+  Clear(device, 0x3F, &rect, color, clear_z, clear_stencil, true);
+  native::SetViewport(d, viewport[0], viewport[1], viewport[2], viewport[3], viewport[4],
+                      viewport[5]);
+  native::SetScissorRect(d, scissor[0], scissor[1], scissor[2], scissor[3]);
+}
 static void BeginTilingImpl(u32 device, u32 count, u32 rects_va, u32 color_va, u32 flags, float clear_z,
                             u32 clear_stencil) {
+  if (render_thread::g_push_look.hold_passes) [[likely]]
+    cold_start::AskPass(cold_start::Pass::kTiles);  // port 1889: this function's own code and what it sends
   native::Device d = native::DeviceAt(device);
   if (!d)
     return;
   if (flags & 2) {
     d.SetB(native::off::Flags3, d.B(native::off::Flags3) | 0x20 | ((flags & 4) ? 0x10 : 0));
   }
-  std::vector<ClearRect> tiles;
-  for (u32 i = 0; i < count; ++i) {
+  // Port 1639 (host code round 2, 2026-12-27): the tiles read into an array of this call's own (more than 16, which the device has no room for: a
+  // vector as before), and sent in one block with their extent; it was five allocations each frame (the vector growing, its copy, the function).
+  constexpr u32 kFewTiles = 16;
+  ClearRect few[kFewTiles];
+  std::vector<ClearRect> many;
+  const bool are_few = count <= kFewTiles;
+  u32 read = 0;
+  for (; read < count; ++read) {
     ClearRect rect;
-    if (!ReadRect(rects_va + i * 16, rect))
+    if (!ReadRect(rects_va + read * 16, rect))
       break;
-    tiles.push_back(rect);
+    if (are_few) [[likely]]
+      few[read] = rect;
+    else
+      many.push_back(rect);
   }
-  count = u32(tiles.size());
+  const ClearRect *const tiles = are_few ? few : many.data();
+  count = read;
   if (!IsRecordingCommandBuffer(device)) {
     FlushDeferredVertices(device);
-    u32 width = 0, height = 0;
-    for (const ClearRect &rect : tiles) {
-      width = std::max(width, u32(rect.x2));
-      height = std::max(height, u32(rect.y2));
+    struct TilesItem {
+      u32 width = 0, height = 0, count = 0;
+    };
+    static_assert(std::is_trivially_copyable_v<ClearRect> && alignof(ClearRect) <= alignof(TilesItem));
+    auto *const item = new (::operator new(sizeof(TilesItem) + count * sizeof(ClearRect))) TilesItem;  // (the rects behind it)
+    item->count = count;
+    for (u32 i = 0; i < count; ++i) {
+      item->width = std::max(item->width, u32(tiles[i].x2));
+      item->height = std::max(item->height, u32(tiles[i].y2));
     }
-    render_thread::Queue([tiles, width, height] {
-      SetTilingExtentLocked(width, height);
-      SetTilesLocked(tiles.data(), u32(tiles.size()));
+    if (count)
+      std::memcpy(static_cast<void *>(item + 1), tiles, count * sizeof(ClearRect));
+    render_thread::Queue([item] {
+      SetTilingExtentLocked(item->width, item->height);
+      SetTilesLocked(reinterpret_cast<const ClearRect *>(item + 1), item->count);
+      ::operator delete(item);
     });
   }
 
@@ -434,7 +573,7 @@ static void BeginTilingImpl(u32 device, u32 count, u32 rects_va, u32 color_va, u
   }
   d.SetW(native::off::TilingExtent, extent_x);
   d.SetW(native::off::TilingExtent + 4, extent_y);
-  d.SetW(0x337C, flags);  // katamari-nx: 0x338C->0x337C; XDK 2.0.5632 keeps Flags there (N&B's update: 0)
+  d.SetW(native::off::TilingFlags, flags);  // XDK 2.0.5632 keeps Flags there (N&B's update: 0)
 
   if (!(flags & 1) && !(d.B(native::off::Flags3) & 0x20)) {
     // The largest tile, from its origin: its clear covers a tile of EDRAM.
@@ -443,37 +582,23 @@ static void BeginTilingImpl(u32 device, u32 count, u32 rects_va, u32 color_va, u
       width = std::max(width, u32(tiles[i].x2) - d.W(native::off::TileOrigins + i * 8));
       height = std::max(height, u32(tiles[i].y2) - d.W(native::off::TileOrigins + i * 8 + 4));
     }
-    // The viewport (x, y, width, height, min z, max z) and scissor rect, for
-    // after the clear.
-    float viewport[6];
-    for (u32 i = 0; i < 6; ++i)
-      viewport[i] = d.F(d3d::kDeviceOffsetViewport + i * 4);  // dmc_devil-nx: d3d.h's (katamari-nx: 0x3170->0x3160)
-    i32 scissor[4];
-    for (u32 i = 0; i < 4; ++i)
-      scissor[i] = i32(d.W(native::off::ScissorRect + i * 4));
-    native::SetViewport(d, kFullViewport);
-    native::SetScissorRect(d, 0, 0, 0xFFFF, 0xFFFF);  // dword_82001190
-    const ClearRect rect{0, 0, i32(width), i32(height)};
     float color[4] = {0, 0, 0, 0};
     if (color_va)
       ReadVector4(color_va, color);
-    Clear(device, 0x3F, &rect, color, clear_z, clear_stencil, true);
-    native::SetViewport(d, viewport[0], viewport[1], viewport[2], viewport[3], viewport[4],
-                        viewport[5]);
-    native::SetScissorRect(d, scissor[0], scissor[1], scissor[2], scissor[3]);
+    ClearTile(d, device, width, height, color, clear_z, clear_stencil);
   }
   if (const auto *color = color_va ? GuestPtr<const u8>(color_va) : nullptr)
-    std::memcpy(d.bytes + 0x3380, color, 16);  // katamari-nx: 0x3390->0x3380
+    std::memcpy(d.bytes + native::off::TilingClearColor, color, 16);  // port 1099: named (d3d_native.h)
   else
-    std::memset(d.bytes + 0x3380, 0, 16);  // katamari-nx: 0x3390->0x3380
-  d.SetF(0x3390, clear_z);  // flt_82000D18 (katamari-nx: 0x33A0->0x3390; XDK 2.0.5632: the ClearZ argument)
-  d.SetW(0x3394, clear_stencil);  // katamari-nx: 0x33A4->0x3394; XDK 2.0.5632: the ClearStencil argument
+    std::memset(d.bytes + native::off::TilingClearColor, 0, 16);
+  d.SetF(native::off::TilingClearZ, clear_z);  // flt_82000D18 (XDK 2.0.5632: the ClearZ argument)
+  d.SetW(native::off::TilingClearStencil, clear_stencil);  // XDK 2.0.5632: the ClearStencil argument
 
   const u32 target = d.W(native::off::RenderTargets);
-  d.SetW(0x31AC, target ? target : d.W(native::off::DepthStencil));  // katamari-nx: 0x31BC->0x31AC
+  d.SetW(native::off::TilingSurface, target ? target : d.W(native::off::DepthStencil));
   for (u32 i = 0; i < 5; ++i)  // the 4 targets, then depth
     d.SetW(native::off::TilingSurfaces + i * 4, d.W(native::off::RenderTargets + i * 4));
-  d.SetW(0x31A8, 2);  // katamari-nx: 0x31B8->0x31A8
+  d.SetW(native::off::TilingState, 2);
   d.SetB(native::off::Flags, d.B(native::off::Flags) | 0x20);
   d.SetW(native::off::PredicationSet, 0);
   native::UpdateTilePredicated(d);
@@ -526,7 +651,7 @@ static u32 EndTilingImpl(u32 device, bool katamari, u32 resolve_flags, u32 rects
       const u32 tile = native::off::TileRects + i * 16;
       ClearRect rect{i32(d.W(tile)), i32(d.W(tile + 4)), i32(d.W(tile + 8)), i32(d.W(tile + 12))};
       // A tile at the surface's edge resolves to a multiple of 8.
-      const u32 surface = d.W(0x31AC);  // katamari-nx: 0x31BC->0x31AC
+      const u32 surface = d.W(native::off::TilingSurface);
       const auto *s = surface ? GuestPtr<const be_u32>(surface) : nullptr;
       const u32 size = s ? u32(s[9]) : 0;
       if (u32(rect.x2) == (size >> 18) + 1)
@@ -545,8 +670,8 @@ static u32 EndTilingImpl(u32 device, bool katamari, u32 resolve_flags, u32 rects
           if (d.W(native::off::DepthStencil))
             flags |= 0x200;
         }
-        Resolve(device, flags, &rect, dest_texture, dest_x, dest_y, 0, 0, device + 0x3380,  // katamari-nx: 0x3390->0x3380
-                d.F(0x3390), d.W(0x3394), 0);  // katamari-nx: 0x33A0->0x3390, 0x33A4->0x3394
+        Resolve(device, flags, &rect, dest_texture, dest_x, dest_y, 0, 0, device + native::off::TilingClearColor,
+                d.F(native::off::TilingClearZ), d.W(native::off::TilingClearStencil), 0);
       } else {
         Resolve(device, resolve_flags, &rect, dest_texture, dest_x, dest_y, 0, 0, color_va,
                 clear_z /*N&B: flt_82000C1C*/, clear_stencil, params);
@@ -564,7 +689,7 @@ static u32 EndTilingImpl(u32 device, bool katamari, u32 resolve_flags, u32 rects
 
   d.SetB(native::off::Flags3, d.B(native::off::Flags3) & 0xCF);
   d.SetB(native::off::Flags, d.B(native::off::Flags) & 0xDF);
-  d.SetW(0x31AC, 0);  // katamari-nx: 0x31BC->0x31AC
+  d.SetW(native::off::TilingSurface, 0);
   d.SetW(native::off::PredicationSet, 0);
   native::UpdateTilePredicated(d);
   d.SetW(native::off::RunPredicationState, 0);
@@ -594,6 +719,30 @@ static u32 EndTilingImpl(u32 device, bool katamari, u32 resolve_flags, u32 rects
   }
   return 0;
 }
+
+// Port 2008 (splatterhouse-nx, 2026-12-25): void D3DDevice_BeginZPass(D3DDevice*, DWORD Flags) and HRESULT D3DDevice_EndZPass(D3DDevice*), around
+// a game's opaque draws. The console records the draws between them once and runs them twice, depth first: the picture is that of one run, which is
+// what the renderer draws. Their own code writes packets for the ring and patches them, which nothing here reads. What must be kept is
+// BeginZPass's clear: BeginTiling with Flags bit 1 (a one-pass Z pass: Flags3 0x20 until EndTiling) leaves its clear to it. Katamari's XDK, or the
+// game, has neither: a port binds them at its addresses (splatterhouse-nx: sub_8223B7B0 and sub_8223BF60, its CDevice's layout as Sonic 4's).
+constexpr u32 kDeviceTiles = (native::off::TileOrigins - native::off::TileRects) / 16;  // the tiles a device has room for: 15
+void D3DDevice_BeginZPass_hook(u32 device, u32 /*flags*/) {
+  native::Device d = native::DeviceAt(device);
+  if (!d || (d.W(native::off::TilingFlags) & 1) || !(d.B(native::off::Flags3) & 0x20))
+    return;  // (no clear asked for, or BeginTiling has made it)
+  u32 width = 0, height = 0;
+  for (u32 i = 0, count = std::min(u32(d.W(native::off::TileCount)), kDeviceTiles); i < count; ++i) {
+    width = std::max(width, d.W(native::off::TileRects + i * 16 + 8) - d.W(native::off::TileOrigins + i * 8));
+    height = std::max(height, d.W(native::off::TileRects + i * 16 + 12) - d.W(native::off::TileOrigins + i * 8 + 4));
+  }
+  if (!width || !height)
+    return;
+  float color[4];
+  for (u32 i = 0; i < 4; ++i)
+    color[i] = d.F(native::off::TilingClearColor + i * 4);
+  ClearTile(d, device, width, height, color, d.F(native::off::TilingClearZ), d.W(native::off::TilingClearStencil));
+}
+u32 D3DDevice_EndZPass_hook(u32 /*device*/) { return 0; }
 
 // void D3DDevice_BeginExport(D3DDevice*, DWORD Index, D3DResource*, DWORD Flags)
 // [0x82237FE8]. The renderer finds a draw's memexport streams in its shaders.
@@ -635,7 +784,7 @@ void D3DDevice_Present_hook(u32 device) {
   native::SetViewport(d, viewport[0], viewport[1], viewport[2], viewport[3], viewport[4],
                       viewport[5]);
   native::SetScissorRect(d, scissor[0], scissor[1], scissor[2], scissor[3]);
-  native::Swap(device, front_buffer, device + 0x3530);  // katamari-nx: 0x3548->0x3530
+  native::Swap(device, front_buffer, device + native::off::SwapParameters);
   // katamari-nx: one game frame ends at Present (N&B's ended at its appMainDraw hook, renut_engine/FPS.cpp): frame
   // time, the Switch profiler's frame marks, the stall watchdog. blur-nx (2026-11-17): g_banjo_game_frames is counted
   // in the Swap hook (device.cpp) that native::Swap above runs: Blur swaps without Present.
@@ -723,15 +872,22 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_BeginIndexedVertices) {
   call.up_vertex_count = num_vertices;
   call.up_indices = GuestPtr<const u8>(idx_scratch);
   call.up_indices_32 = indices_32;
-  static const bool record = REXCVAR_GET(deadpool_begin_indexed_record);
+  static std::atomic<int8_t> record_slot{0};  // port 1178
+  const bool record = ::rex::LatchedFlag(record_slot, [] { return bool(REXCVAR_GET(deadpool_begin_indexed_record)); });
+  TakeOwnDeclaration(device, call);
   if (record && IsRecordingCommandBuffer(device))
     RecordDeferredDraw(device, call, call.up_vertices, u32(vert_bytes), call.up_indices, u32(idx_bytes));
-  else if (Active())
+  else if (Active(device))
     QueueDeferredDraw(device, call, call.up_vertices, u32(vert_bytes), call.up_indices, u32(idx_bytes));
   else
     FlushDeferredVertices(device);
   ctx.r3.u64 = 0;
 }
+// Port 1720 (gpu/d3d/code_ahead.h): what a Clear and a Resolve run.
+RENUT_CODE_PIECE(g_code_clear_hook, kClear, &Clear, 9);
+RENUT_CODE_PIECE(g_code_clear_queue, kClear, &renut::gpu::QueueClear, 7);
+RENUT_CODE_PIECE(g_code_resolve_hook, kResolve, &Resolve, 16);
+RENUT_CODE_PIECE(g_code_resolve_queue, kResolve, &renut::gpu::QueueResolve, 37);
 BANJO_RENUT_HOOK(sub_824F3248, D3DDevice_ClearF_hook);  // D3DDevice_ClearF  // katamari-nx: N&B sub_8224F110, D3DDevice_ClearF: sig 0.71/0.40; reads the targets +12432.. and tiling surfaces +12720.. as N&B +12448 / +12736
 BANJO_RENUT_HOOK(sub_824F3370, D3DDevice_Clear_hook);  // D3DDevice_Clear  // katamari-nx: N&B sub_8224F238, signature 0.84 (next 0.36)
 BANJO_RENUT_HOOK(sub_824F12B8, D3DDevice_Resolve_hook);  // D3DDevice_Resolve  // katamari-nx: N&B sub_821FC7A0, signature 0.78 (next 0.33)
@@ -748,8 +904,28 @@ BANJO_RENUT_HOOK_RAW(sub_824F0150) {
   ctx.r3.u64 = EndTilingImpl(ctx.r3.u32, true, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, float(ctx.f1.f64),
                              ctx.r9.u32, ctx.r10.u32);
 }
+BANJO_RENUT_UNHOOKED_HOOK(sub_BeginZPass, D3DDevice_BeginZPass_hook);  // D3DDevice_BeginZPass: a port's address (port 2008)
+BANJO_RENUT_UNHOOKED_HOOK(sub_EndZPass, D3DDevice_EndZPass_hook);  // D3DDevice_EndZPass: a port's address (port 2008)
 BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82237FE8, D3DDevice_BeginExport_hook);  // D3DDevice_BeginExport  // katamari-nx: not hooked (D3DDevice_BeginExport: XDK 2.0.5632 has no memexport functions (as feedingfrenzy2-nx found for 6534))
 BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82237D80, D3DDevice_EndExport_hook);  // D3DDevice_EndExport  // katamari-nx: not hooked (D3DDevice_EndExport: as above)
 BANJO_RENUT_HOOK(sub_824E9428, D3DDevice_Present_hook);  // D3DDevice_Present  // katamari-nx: N&B sub_826352B8, D3DDevice_Present: SynchronizeToPresentationInterval sub_824E89E8, Resolve sub_824F12B8, KickOff sub_824E0298, then Swap sub_824E8E90; sig 0.43/0.26
+// Port 1409 (host code round, 2026-12-27): SetVertexShader and SetPixelShader for the drawing device, in the hook itself
+// (QuickHook, banjo_renut_select.h; d3d_native_setters.h): the words native::SetVertexShader and SetPixelShader keep, stored
+// and marked by the same rule.
+namespace banjo::renut_gpu {
+RENUT_QUICK_HOOK(D3DDevice_SetVertexShader_hook,
+                 const bool other = d.ChangeW(::renut::gpu::native::setters::kVertexShader, ctx.r4.u32);
+                 d.SetB(::renut::gpu::native::off::Flags2, d.B(::renut::gpu::native::off::Flags2) & 0x7F);
+                 if (::renut::gpu::native::g_setter_hot.round4 & ::renut::gpu::native::kRound4AskBinding)  // port 1591
+                   ::renut::gpu::AskLastBinding(ctx.r4.u32);
+                 if (other && ::renut::gpu::native::setters::AsksForRecords())  // port 1831
+                   ::renut::gpu::ask_ahead::Shader(ctx.r4.u32);
+                 return true;)
+RENUT_QUICK_HOOK(D3DDevice_SetPixelShader_hook,
+                 if (d.ChangeW(::renut::gpu::native::setters::kPixelShader, ctx.r4.u32) &&
+                     ::renut::gpu::native::setters::AsksForRecords())  // port 1831
+                   ::renut::gpu::ask_ahead::Shader(ctx.r4.u32);
+                 return true;)
+}  // namespace banjo::renut_gpu
 BANJO_RENUT_HOOK(sub_824D4930, D3DDevice_SetVertexShader_hook);  // D3DDevice_SetVertexShader  // katamari-nx: N&B sub_821F90D8, signature 0.87 (next 0.75)
 BANJO_RENUT_HOOK(sub_824D4630, D3DDevice_SetPixelShader_hook);  // D3DDevice_SetPixelShader  // katamari-nx: N&B sub_821F58A8, signature 0.85 (next 0.73)

@@ -10,10 +10,12 @@
  */
 #include <rex/ui/keybinds.h>
 #include <rex/cvar.h>
+#include <rex/logging.h>
 #include <mutex>
 #include <string>
 #include <deque>
 #include <unordered_map>
+#include <utility>
 
 namespace rex::ui {
 
@@ -159,17 +161,35 @@ std::string VirtualKeyToString(VirtualKey vk) {
 
 /* ---- Bind registry ---- */
 
+// Port 1970 (2026-12-28): the debug overlay, the console, the SDK's
+// settings, the profiler and Renut's log each opened at one key press on a PC, whoever sat before it. On the Switch nothing sends these
+// keys but input_lr_dpad_menus, which is off by default since port 715 and asks for itself.
+REXCVAR_DEFINE_BOOL(developer_windows, false, "UI",
+                    "The developer's windows open at their keys on a PC: the debug overlay (F3), the SDK's settings (F4), the profiler (F5), "
+                    "Renut's log (F2) and the console (Backtick). false (the default): those keys do nothing. The game menu (F8), the "
+                    "achievements (F7), the controls (F6) and the FPS counter (F1) are the player's and always open. (On the Switch: "
+                    "input_lr_dpad_menus)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+static bool DeveloperWindowsOn() {
+#if REX_PLATFORM_SWITCH
+  return true;
+#else
+  return REXCVAR_GET(developer_windows);
+#endif
+}
+
 struct BindEntry {
   std::string name;
   std::string current_key;
   std::function<void()> callback;
+  BindOpens opens = BindOpens::kPlayer;
 };
 
 static std::mutex g_binds_mutex;
 static std::deque<BindEntry> g_binds;
 
 void RegisterBind(std::string_view name, std::string_view default_key, std::string_view description,
-                  std::function<void()> callback) {
+                  std::function<void()> callback, BindOpens opens) {
   std::lock_guard lock(g_binds_mutex);
 
   /* Store the bind entry (owns the key string that the CVAR references). */
@@ -177,6 +197,7 @@ void RegisterBind(std::string_view name, std::string_view default_key, std::stri
   entry.name = std::string(name);
   entry.current_key = std::string(default_key);
   entry.callback = std::move(callback);
+  entry.opens = opens;
 
   /* Capture a pointer to the entry's key string for the CVAR getter/setter.
      The entry is stable because g_binds is never compacted while binds are
@@ -215,6 +236,12 @@ bool ProcessKeyEvent(KeyEvent& e) {
       continue;
     VirtualKey vk = ParseVirtualKey(entry.current_key);
     if (vk != VirtualKey::kNone && e.virtual_key() == vk) {
+      if (entry.opens == BindOpens::kDeveloper && !DeveloperWindowsOn()) {  // (port 1970)
+        static bool said = false;
+        if (!std::exchange(said, true))
+          REXLOG_INFO("{} ({}): the developer's windows are off (developer_windows = true opens them)", entry.current_key, entry.name);
+        continue;
+      }
       entry.callback();
       e.set_handled(true);
       return true;

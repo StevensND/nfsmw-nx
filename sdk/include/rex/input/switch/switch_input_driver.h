@@ -47,11 +47,14 @@ class SwitchInputDriver final : public InputDriver {
   X_STATUS Setup() override;
 
   void EnumerateDevices(std::vector<DeviceInfo>& out) override;
+  bool LookForDevices() override;  // port 1910: polls every slot
   void OnDevicesAssigned(const std::vector<DeviceInfo>& devices) override;
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
   X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
                                  X_INPUT_CAPABILITIES* out_caps) override;
   X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override;
+  X_RESULT TestDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration, uint32_t ms) override;  // port 1570
+  X_INPUT_GAMEPAD DeviceInput(DeviceId id) override;                                              // port 1570
   X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t flags,
                               X_INPUT_KEYSTROKE* out_keystroke) override;
 
@@ -73,9 +76,25 @@ class SwitchInputDriver final : public InputDriver {
   // Thread, Mutex and Event types.
   struct Slot;
 
+  // Port 1476 (host code round, 2026-12-27): SetDeviceVibration's work when the motors or their controller change.
+  static bool SetUpRumble(Slot& slot, uint32_t npad, uint32_t style, int count);
+  static X_RESULT SendRumble(Slot& slot, uint16_t left, uint16_t right, uint32_t test_ms);
+
   // All of these require mutex_.
-  Slot* FindSlot(DeviceId id);
-  void Poll(size_t index);
+  // read: the game's own state read (port 1021: only that one takes the latched presses).
+  Slot* FindSlot(DeviceId id, bool read = false);
+  void Poll(size_t index, bool read = false);
+  // Port 1471: the rarer ways of Poll.
+  bool ConnectionMoved(Slot& slot, size_t index, bool connected, bool handheld_docked);
+  uint64_t WithoutAppletPresses(Slot& slot, uint64_t held);
+  void LatchPresses(Slot& slot, uint64_t& held, int32_t& right_x, int32_t& right_y, bool read);
+  uint64_t OtherSets(Slot& slot, uint64_t held, bool no_combos);
+  // The XInput buttons of what the pad holds: the menus' shortcuts and combos, then the player's map. kSingle (port 1312): a single
+  // Joy-Con held sideways, `shoulders`: with input_joycon_sideways_shoulders. (Sample: the .cpp's PadSample.)
+  template <bool kSingle, typename Sample>
+  uint32_t PressedButtons(Slot& slot, size_t index, Sample& p, bool shoulders);
+  template <typename Sample>
+  uint32_t PressedSideways(Slot& slot, size_t index, Sample& p, uint32_t style);
   ConsoleMode UpdateConsoleModeLocked();  // port 694
   /* SDK menus on the gamepad: L+R+D-pad. See the .cpp. */
   void DispatchMenuShortcuts(Slot& slot, uint64_t held);
@@ -84,8 +103,16 @@ class SwitchInputDriver final : public InputDriver {
 
   std::mutex mutex_;
   std::array<std::unique_ptr<Slot>, kSlotCount> slots_;
+  // Port 1910: the devices the last look found, in numbers (InputSystem's lock, as the two functions above). The unused ones are empty.
+  struct ListedPad {
+    DeviceId id = DeviceId::kInvalid;  // (its low byte: the slot)
+    uint32_t player_number = DeviceInfo::kNoPlayerNumber;
+    uint32_t name = 0;  // in kPadNames
+  };
+  std::array<ListedPad, kSlotCount> listed_{};
   uint32_t connection_counter_ = 0;
   bool initialized_ = false;
+  uint32_t test_ms_ = 0;  // port 1570: the value being set is the game menu's test, for this long (0: the game's; InputSystem's lock)
   // Port 694 / 695: the keys, read in Setup; the console mode and the automatic applet's bookkeeping (mutex_).
   bool pairing_plan_ = false;
   bool latch_presses_ = false;
@@ -95,6 +122,7 @@ class SwitchInputDriver final : public InputDriver {
   int64_t setup_ns_ = 0;
   int64_t last_auto_applet_ns_ = 0;
   int64_t neutral_until_ns_ = 0;
+  std::atomic<int64_t> applet_closed_ns_{0};  // port 2052: when the base's own applet last closed (0: not yet)
   std::atomic<bool> applet_busy_{false};
   std::atomic<rex::ui::Window*> window_ui_{nullptr};
 };

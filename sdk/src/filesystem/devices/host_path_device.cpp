@@ -15,12 +15,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <utility>
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/lz4_blocks.h>  // rr6-nx (2026-11-10)
+#include <rex/filesystem/mods.h>        // port 1950
 #include <rex/filesystem/opus_pcm.h>    // rr6-nx (2026-11-21)
+#include <rex/filesystem/rename_rule.h>  // port 1015
 #include <rex/filesystem/sfd_hevc.h>    // rr6-nx (2026-11-21)
 #include <rex/filesystem/xmo.h>         // culdcept-nx / sasrt-nx (2026-11-21)
 #include <rex/logging.h>
@@ -32,6 +35,12 @@ REXCVAR_DECLARE(bool, vfs_redo_index);
 REXCVAR_DEFINE_BOOL(deadpool_host_path_device_no_throw, true, "Filesystem",
                     "deadpool-nx: a host folder's device checks and makes its folder with the error_code forms, so an "
                     "I/O error is a missing folder, not an exception. false: the throwing forms, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1271 (MPayne3-nx, maafeu, 2026-12-26): see AskPlainNamesOnly.
+REXCVAR_DEFINE_BOOL(filesystem_save_plain_names, true, "Filesystem",
+                    "A file the game asks for in a folder only it writes (its saves, the utility partition) and that is not in "
+                    "the tree yet is looked for once on the SD card, by its own name, not under the eight names a re-encoded game "
+                    "file may have (.opcm, .hevc, .xmo, .lz4b ...). false: under all of them, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::filesystem {
@@ -57,6 +66,31 @@ int AnswerRank(const std::string& name) {
     return 0;  // and NAME.hevc.lz4b, NAME.xmop.lz4b
   }
   return packed ? 2 : 1;
+}
+
+// Port 1477: a folder's files in AnswerRank's order, those of one rank as they were (a stable sort by three values; std::stable_sort was here
+// twice, 32 KB of merge sort that made two names for every compare). Each name is ranked once, and a folder without a re-encoded
+// file, the usual one, is left as it is.
+void SortAnswers(std::vector<rex::filesystem::FileInfo>& infos) {
+  std::vector<uint8_t> ranks(infos.size());
+  uint32_t seen = 0;
+  for (size_t i = 0; i < infos.size(); ++i) {
+    ranks[i] = uint8_t(AnswerRank(rex::path_to_utf8(infos[i].name)));
+    seen |= 1u << ranks[i];
+  }
+  if ((seen & (seen - 1)) == 0) return;  // all of one rank
+  std::vector<rex::filesystem::FileInfo> sorted;
+  sorted.reserve(infos.size());
+  for (uint8_t rank = 0; rank <= 2; ++rank) {
+    for (size_t i = 0; i < infos.size(); ++i) {
+      if (ranks[i] == rank) sorted.push_back(std::move(infos[i]));
+    }
+  }
+  infos.swap(sorted);
+}
+
+double MsSince(std::chrono::steady_clock::time_point from) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
 }
 }  // namespace
 
@@ -121,13 +155,11 @@ bool HostPathDevice::Initialize() {
     uint64_t inputs = 0;
     if (LoadIndex(root_entry, &inputs, &report_index)) {
       g_inputs_in_tree.fetch_add(inputs, std::memory_order_relaxed);
-      const double ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - before)
-                            .count();
+      const double ms = MsSince(before);
       REXFS_INFO("[io] mounted '{}' at {}: {} entries in {:.1f} ms ({}, {})",
                  rex::path_to_utf8(host_path_), mount_path_, inputs, ms,
                  read_only_ ? "read-only" : "read-write", report_index);
-      startup_trace::OnMount(this);
+      Mounted();
       return true;
     }
     REXFS_INFO("[io] VFS index not used, full scan: {}", report_index);
@@ -138,8 +170,7 @@ bool HostPathDevice::Initialize() {
   const uint64_t inputs_before = g_inputs_in_tree.load(std::memory_order_relaxed);
   PopulateEntry(root_entry);
   const uint64_t inputs = g_inputs_in_tree.load(std::memory_order_relaxed) - inputs_before;
-  const double ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
+  const double ms = MsSince(before);
   REXFS_INFO("[io] mounted '{}' at {}: {} entries in {:.1f} ms ({})",
              rex::path_to_utf8(host_path_), mount_path_, inputs, ms,
              read_only_ ? "read-only" : "read-write");
@@ -150,19 +181,28 @@ bool HostPathDevice::Initialize() {
     std::string reason;
     if (SaveIndex(root_entry, inputs, &reason)) {
       REXFS_INFO("[io] VFS index written to {} ({:.1f} ms)", rex::path_to_utf8(PathIndex()),
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t)
-                     .count());
+                 MsSince(t));
     } else {
       REXFS_WARN("[io] VFS index not written: {}", reason);
     }
   }
 
-  startup_trace::OnMount(this);
+  Mounted();
   return true;
 }
 
+// Port 1950: the index has been read or written by now, so it knows the game's own files alone. With a mod's file in place no reads are made
+// ahead (startup_trace.h): what was recorded is the game's own files.
+void HostPathDevice::Mounted() {
+  if (mods::ModSet* const mods = std::exchange(mods_, nullptr)) {
+    mods->PutInto(*this, *static_cast<HostPathEntry*>(root_entry_.get()), mods_update_);
+    if (mods->in_use()) return;
+  }
+  startup_trace::OnMount(this);
+}
+
 void HostPathDevice::Dump(string::StringBuffer* string_buffer) {
-  auto global_lock = global_critical_region_.Acquire();
+  auto fs_lock = fs_region_.Acquire();
   root_entry_->Dump(string_buffer, 0);
 }
 
@@ -182,7 +222,7 @@ void HostPathDevice::Dump(string::StringBuffer* string_buffer) {
  * Worst of all: VirtualFileSystem::ResolvePath calls this with the global critical region held. That
  * is the one mutex.h itself describes as "disabling interrupts in the guest ... no IO!". So those
  * 32 ms did not stop only the thread opening the file: they stopped all of them. Hence the frames of
- * 200-850 ms that coincide with the bursts of failures.
+ * 200-850 ms that coincide with the bursts of failures. (Port 1013: the file system has its own lock since.)
  *
  * The fix. Initialize() already walks the game's whole tree with PopulateEntry, so for every
  * directory that exists all its children are known; and GetChild already compares case-insensitively.
@@ -229,10 +269,13 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
       // rex/filesystem/lz4_blocks.h, the game's file packed).
       auto found_path = exact_path;
       bool found = false;
+      static const bool plain_names_key = REXCVAR_GET(filesystem_save_plain_names);
+      const bool plain_only = plain_names_ && plain_names_key;  // port 1271 (the listing below still knows them all)
       for (const std::string_view suffix :
            {rex::filesystem::kOpusPcmSuffix, rex::filesystem::kSfdHevcSuffix, rex::filesystem::kPackedSfdHevcSuffix,
             rex::filesystem::kXmopSuffix, std::string_view(".xmop.lz4b"), rex::filesystem::kXmoSuffix,
             std::string_view(), rex::filesystem::kLz4BlocksSuffix}) {
+        if (plain_only && !suffix.empty()) continue;
         found_path = exact_path;
         found_path += std::string(suffix);
         if ((found = rex::filesystem::GetInfo(found_path, &exact_info))) {
@@ -257,9 +300,7 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
        */
       g_swept_in_sd.fetch_add(1, std::memory_order_relaxed);
       auto child_infos = rex::filesystem::ListFiles(current_entry->host_path());
-      std::stable_sort(child_infos.begin(), child_infos.end(), [](const auto& a, const auto& b) {
-        return AnswerRank(rex::path_to_utf8(a.name)) < AnswerRank(rex::path_to_utf8(b.name));
-      });  // rr6-nx (2026-11-21): the first match is the one that answers
+      SortAnswers(child_infos);  // rr6-nx (2026-11-21): the first match is the one that answers
       auto match = std::find_if(child_infos.begin(), child_infos.end(), [&](const auto& info) {
         std::string name = rex::path_to_utf8(info.name);
         if (rex::filesystem::HasLz4BlocksSuffix(name)) {  // rr6-nx: NAME.lz4b answers for NAME
@@ -303,11 +344,38 @@ void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
   const bool quick = !read_only_;
   auto child_infos = quick ? rex::filesystem::ListFilesQuick(parent_entry->host_path())
                            : rex::filesystem::ListFiles(parent_entry->host_path());
+  // Port 1015 (rename_rule.h): a replacement of a file that was cut off (the power, a crash) between its two renames:
+  // the file under its waiting name is put back when its own is missing, else deleted; the guest sees neither.
+  if (quick) {
+    for (auto it = child_infos.begin(); it != child_infos.end();) {
+      const std::string waiting = rex::path_to_utf8(it->name);
+      if (it->type != rex::filesystem::FileInfo::Type::kFile || waiting.size() <= kReplacedSuffix.size() ||
+          !waiting.ends_with(kReplacedSuffix)) {
+        ++it;
+        continue;
+      }
+      const std::filesystem::path name = rex::to_path(waiting.substr(0, waiting.size() - kReplacedSuffix.size()));
+      const bool there = std::any_of(child_infos.begin(), child_infos.end(),
+                                     [&](const auto& other) { return other.name == name; });
+      std::error_code ec;
+      if (there) {
+        std::filesystem::remove(parent_entry->host_path() / it->name, ec);
+      } else {
+        std::filesystem::rename(parent_entry->host_path() / it->name, parent_entry->host_path() / name, ec);
+        if (!ec) {
+          REXFS_WARN("'{}' put back: its replacement was cut off",
+                     rex::path_to_utf8(parent_entry->host_path() / name));
+          it->name = name;
+          ++it;
+          continue;
+        }
+      }
+      it = child_infos.erase(it);
+    }
+  }
   // rr6-nx (2026-11-21): children in AnswerRank's order, so Entry::GetChild finds a re-encoded file before
   // NAME.lz4b of the same game name (the VFS index keeps this order).
-  std::stable_sort(child_infos.begin(), child_infos.end(), [](const auto& a, const auto& b) {
-    return AnswerRank(rex::path_to_utf8(a.name)) < AnswerRank(rex::path_to_utf8(b.name));
-  });
+  SortAnswers(child_infos);
   for (auto& child_info : child_infos) {
     auto child = HostPathEntry::Create(this, parent_entry,
                                        parent_entry->host_path() / child_info.name, child_info);

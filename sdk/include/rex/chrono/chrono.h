@@ -116,11 +116,14 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
 
 namespace std::chrono {
 
-#if defined(__APPLE__) || (defined(__GLIBCXX__) && _GLIBCXX_RELEASE < 13)
+#if defined(__APPLE__) || (defined(__GLIBCXX__) && _GLIBCXX_RELEASE < 13) || \
+    (defined(_LIBCPP_VERSION) && (!defined(__cpp_lib_chrono) || __cpp_lib_chrono < 201907L))
 // Apple libc++ does not expose clock_time_conversion or clock_cast.
 // Fable 2 NX: nor does libstdc++ before GCC 13: Debian 12's, which the Docker image's host Clang builds the code
 // generator with. devkitA64's GCC 15 has them. Not by __cpp_lib_chrono: GCC 13 (Ubuntu 24.04) has both and still
 // defines it below 201907.
+// Port 1150 (cars2-nx, 2026-12-26): nor does LLVM's libc++ on any system (LLVM-MinGW, MSYS2's clang64: the host
+// compiler tools/ppc_tests builds the instruction tests with); the feature macro says when it does.
 template <class, class>
 struct clock_time_conversion {};
 

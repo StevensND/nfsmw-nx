@@ -101,7 +101,7 @@ int64_t ModelRound(double v, unsigned mode, int64_t lo, int64_t hi, int64_t nan)
 int64_t ModelFctid(double v, unsigned mode) { return ModelRound(v, mode, INT64_MIN, INT64_MAX, INT64_MIN); }
 int64_t ModelFctidz(double v) { return ModelRound(v, 1, INT64_MIN, INT64_MAX, INT64_MIN); }
 int64_t ModelFctiw(double v, unsigned mode) {
-  return ModelRound(v, mode, INT32_MIN, INT32_MAX, int64_t(0x80000000u));
+  return ModelRound(v, mode, INT32_MIN, INT32_MAX, rex::ppc::kFctiwNan);
 }
 
 [[gnu::noinline]] int64_t NewFctid(double v) { OPAQUE(v); return rex::ppc::fctid(v); }
@@ -120,7 +120,7 @@ int64_t ModelFctiw(double v, unsigned mode) {
 }
 [[gnu::noinline]] int64_t OldFctiw(double v) {
   OPAQUE(v);
-  return __builtin_isnan(v) ? int64_t(0x80000000U)
+  return __builtin_isnan(v) ? rex::ppc::kFctiwNan  // port 1154: sign extended (it was the zero-extended word)
                             : (v >= double(INT_MAX)) ? INT_MAX : simde_mm_cvtsd_si32(simde_mm_load_sd(&v));
 }
 

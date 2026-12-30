@@ -11,8 +11,11 @@
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
+#include <rex/filesystem/device_path_rule.h>  // port 2072
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/null_device.h>
+#include <rex/filesystem/mods.h>  // port 1950
+#include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/filesystem/vfs.h>
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
@@ -33,6 +36,14 @@ REXCVAR_DEFINE_STRING(user_data_root, "", "Runtime", "Override user data path");
 REXCVAR_DEFINE_STRING(update_data_root, "", "Runtime", "Override update data path");
 REXCVAR_DEFINE_STRING(cache_root, "", "Runtime", "Override shader cache path");
 REXCVAR_DEFINE_STRING(metadata_root, "", "Runtime", "Override metadata path");
+// Port 1950 (rex/filesystem/mods.h).
+REXCVAR_DEFINE_STRING(mods_folder, "mods", "Filesystem",
+                      "The folder of the player's mods, beside the program unless it is a whole path. Each folder in it is a mod: its files are "
+                      "used in place of the game's files with the same path, or the same name where the game has only one such file; the game's "
+                      "folder is not changed. mods.log in it says what became of each. Empty: no mods. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+constinit std::atomic<rex::system::IInputSystem*> rex::system::g_input_system{nullptr};  // port 1694
 
 namespace rex {
 #if defined(__SWITCH__)
@@ -63,26 +74,36 @@ Runtime::~Runtime() {
   Shutdown();
 }
 
+// Port 1469 (host code round, 2026-12-27; idea 6673): one place after another, each path made when it is its turn (all three were
+// made first).
+[[gnu::noinline]] static bool ExistsUnder(std::filesystem::path& place, const std::filesystem::path& relative_path) {
+  place /= relative_path;
+  std::error_code ec;
+  return std::filesystem::exists(place, ec);
+}
+
 std::optional<std::filesystem::path> Runtime::FindMetadataPath(
     const std::filesystem::path& relative_path) const {
+  std::filesystem::path place;
   if (!metadata_root_.empty()) {
-    std::filesystem::path candidate = metadata_root_ / relative_path;
-    std::error_code ec;
-    if (std::filesystem::exists(candidate, ec)) {
-      return candidate;
+    place = metadata_root_;
+    if (ExistsUnder(place, relative_path)) {
+      return place;
     }
     return std::nullopt;
   }
 
-  const std::filesystem::path candidates[] = {
-      game_data_root_ / "metadata" / relative_path,
-      game_data_root_.parent_path() / "metadata" / relative_path,
-      game_data_root_ / relative_path,
-  };
-  for (const auto& candidate : candidates) {
-    std::error_code ec;
-    if (std::filesystem::exists(candidate, ec)) {
-      return candidate;
+  // <game>/metadata, <beside the game>/metadata, <game>
+  for (int i = 0; i < 3; ++i) {
+    place = game_data_root_;
+    if (i == 1) {
+      place = place.parent_path();
+    }
+    if (i != 2) {
+      place /= "metadata";
+    }
+    if (ExistsUnder(place, relative_path)) {
+      return place;
     }
   }
   return std::nullopt;
@@ -146,6 +167,7 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
                     input_status);
         input_system_.reset();
       } else {
+        system::g_input_system.store(input_system_.get(), std::memory_order_release);  // port 1694
         REXSYS_DEBUG("Input system initialized");
       }
     }
@@ -280,6 +302,7 @@ void Runtime::Shutdown() {
     audio_system_.reset();
   }
   if (input_system_) {
+    system::g_input_system.store(nullptr, std::memory_order_release);  // port 1694
     input_system_->Shutdown();
     input_system_.reset();
   }
@@ -297,42 +320,69 @@ uint8_t* Runtime::virtual_membase() const {
   return memory_ ? memory_->virtual_membase() : nullptr;
 }
 
+#if defined(__SWITCH__)
+// "sdmc:/x" as "/x" (port 1469, idea 6673).
+[[gnu::noinline]] static void DropCardPrefix(std::filesystem::path& root) {
+  root = std::filesystem::path(rex::filesystem::WithoutCard(root.native()));
+}
+#endif
+
+// Mounts the folder `root` at `mount_path`: 0 done, 1 the device cannot be made, 2 it cannot be registered (port 1469, idea
+// 6673: the game's folder and the update's were two copies of this).
+[[gnu::noinline]] static int MountHostFolder(rex::filesystem::VirtualFileSystem& file_system, const char* mount_path,
+                                             const std::filesystem::path& root, bool read_only,
+                                             rex::filesystem::mods::ModSet* mods, bool update) {
+  auto device = std::make_unique<rex::filesystem::HostPathDevice>(mount_path, root, read_only);
+  device->UseMods(mods, update);  // port 1950
+  if (!device->Initialize()) {
+    return 1;
+  }
+  return file_system.RegisterDevice(std::move(device)) ? 0 : 2;
+}
+
+// Port 1950: null without a mods folder, or with nothing in it.
+[[gnu::cold, gnu::noinline]] static std::unique_ptr<rex::filesystem::mods::ModSet> FindMods() {
+  std::filesystem::path folder = rex::to_path(REXCVAR_GET(mods_folder));
+  if (folder.empty()) {
+    return nullptr;
+  }
+  folder = rex::filesystem::PathFrom(rex::filesystem::GetExecutableFolder(), folder);  // port 2072
+#if defined(__SWITCH__)
+  DropCardPrefix(folder);  // (a program's folder that could not be asked for without it)
+#endif
+  auto mods = rex::filesystem::mods::ModSet::Find(folder);
+#if defined(__SWITCH__)
+  if (mods) {
+    rex::filesystem::SetReadOnlyGameRoot(folder);  // port 203: a descriptor for each handle, as the game's own files
+  }
+#endif
+  return mods;
+}
+
 bool Runtime::SetupVfs() {
   if (game_data_root_.empty()) {
     REXSYS_WARN("Runtime::SetupVfs: No game_data_root specified, skipping VFS setup");
     return true;
   }
 #if defined(__SWITCH__)
-  {
-    std::string g_str = game_data_root_.string();
-    if (g_str.rfind("sdmc:/", 0) == 0) {
-      game_data_root_ = g_str.substr(5);
-    }
-    if (!update_data_root_.empty()) {
-      std::string u_str = update_data_root_.string();
-      if (u_str.rfind("sdmc:/", 0) == 0) {
-        update_data_root_ = u_str.substr(5);
-      }
-    }
-  }
+  DropCardPrefix(game_data_root_);
+  DropCardPrefix(update_data_root_);
 #endif
 
-  auto abs_game_root = std::filesystem::absolute(game_data_root_);
-  if (!std::filesystem::exists(abs_game_root)) {
+  auto abs_game_root = rex::filesystem::WholePath(game_data_root_);  // port 2072
+  if (!rex::filesystem::Exists(abs_game_root)) {                     // port 2071
     REXSYS_ERROR("Runtime::SetupVfs: game_data_root does not exist: {}", abs_game_root.string());
     return false;
   }
 
+  const auto mods = FindMods();  // port 1950: in front of the game's files, and of the title update's
+
   // Mount game_data_root as \Device\Harddisk0\Partition1
   auto mount_path = "\\Device\\Harddisk0\\Partition1";
-  auto device = std::make_unique<rex::filesystem::HostPathDevice>(
-      mount_path, abs_game_root, !REXCVAR_GET(allow_game_relative_writes));
-  if (!device->Initialize()) {
-    REXSYS_ERROR("Runtime::SetupVfs: Failed to initialize host path device");
-    return false;
-  }
-  if (!file_system_->RegisterDevice(std::move(device))) {
-    REXSYS_ERROR("Runtime::SetupVfs: Failed to register host path device");
+  if (const int failed =
+          MountHostFolder(*file_system_, mount_path, abs_game_root, !REXCVAR_GET(allow_game_relative_writes),
+                          mods.get(), false)) {
+    REXSYS_ERROR("Runtime::SetupVfs: Failed to {} host path device", failed == 1 ? "initialize" : "register");
     return false;
   }
   REXSYS_DEBUG("  Mounted {} at {}", abs_game_root.string(), mount_path);
@@ -348,12 +398,10 @@ bool Runtime::SetupVfs() {
 
   // Mount update_data_root as update:\ if provided
   if (!update_data_root_.empty()) {
-    auto abs_update_root = std::filesystem::absolute(update_data_root_);
-    if (std::filesystem::exists(abs_update_root)) {
+    auto abs_update_root = rex::filesystem::WholePath(update_data_root_);
+    if (rex::filesystem::Exists(abs_update_root)) {
       auto update_mount = "\\Device\\Harddisk0\\PartitionUpdate";
-      auto update_device =
-          std::make_unique<rex::filesystem::HostPathDevice>(update_mount, abs_update_root, true);
-      if (update_device->Initialize() && file_system_->RegisterDevice(std::move(update_device))) {
+      if (MountHostFolder(*file_system_, update_mount, abs_update_root, true, mods.get(), true) == 0) {
         file_system_->RegisterSymbolicLink("update:", update_mount);
 #if defined(__SWITCH__)
         rex::filesystem::SetReadOnlyGameRoot(abs_update_root);  // port 203: a read-only device's files
@@ -361,6 +409,10 @@ bool Runtime::SetupVfs() {
         REXSYS_DEBUG("  Mounted {} at update:", abs_update_root.string());
       }
     }
+  }
+
+  if (mods) {
+    mods->Report();
   }
 
   // Setup NullDevice for raw HDD partition accesses

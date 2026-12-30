@@ -43,6 +43,13 @@ uint DivideExact(uint value, uint divisor)
     return uint(floor((float(value) + 0.5) / float(divisor)));
 }
 
+// Port 1974 (8x MSAA): the quarter of the pixel (bit 0: right, bit 1: lower) that each of eight host samples stands in, by the
+// standard positions, four bits each (render/sample_count_rule.h, GuestSampleOf8): the console's sample of a 4x view, and by
+// bit 1 of a 2x one. The other way each console sample reads one host sample of its quarter: 3 0 1 2 (upper left, upper right,
+// lower left, lower right); of a 2x view's half: 3 (upper) and 1 (lower).
+static const uint kQuarterOf8 = 0x13020321u;
+static const uint kSampleOfQuarter = 0x2103u;
+
 EdramSpanFields UnpackSpan(uint bits)
 {
     EdramSpanFields s;
@@ -77,7 +84,12 @@ float4 main(float4 position : SV_Position) : SV_Target0
     // The destination sample's place in its own sample grid (samples across and down are 1 or 2: shifts).
     const uint2 dst_shift = uint2(dst.samples_x - 1u, dst.samples_y - 1u);
     uint2 sample_xy = pixel << dst_shift;
-    if (dst.samples_x == 2u && dst_host == 2u)
+    if (dst_host == 8u)
+    {
+        const uint quarter = (kQuarterOf8 >> (4u * sample_index)) & 3u;
+        sample_xy += uint2(quarter & 1u, quarter >> 1) & dst_shift;
+    }
+    else if (dst.samples_x == 2u && dst_host == 2u)
         sample_xy += uint2(sample_index & 1u, sample_index & 1u);
     else if (dst.samples_x == 2u)
         sample_xy += uint2(sample_index & 1u, sample_index >> 1);
@@ -111,7 +123,9 @@ float4 main(float4 position : SV_Position) : SV_Target0
         discard;
 #if EDRAM_INHERIT_SRC_MS
     uint s = 0u;
-    if (src.samples_x == 2u && src_host == 2u)
+    if (src_host == 8u)
+        s = (kSampleOfQuarter >> (4u * ((src.samples_x == 2u ? src_sample.x & 1u : 0u) | ((src_sample.y & 1u) << 1)))) & 7u;
+    else if (src.samples_x == 2u && src_host == 2u)
         s = src_sample.y & 1u;  // blur-nx (2026-11-13): a 4x view made 2x on the host (see above)
     else if (src.samples_x == 2u)
         s = (src_sample.x & 1u) | ((src_sample.y & 1u) << 1);
