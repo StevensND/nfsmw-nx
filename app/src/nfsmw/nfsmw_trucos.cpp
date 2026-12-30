@@ -32,9 +32,19 @@
 //  - busted distance: the update fills the meter when the nearest cop (on the ground plane, and within 1.5 m of height)
 //    is closer than 15 m, a constant in read-only memory. So the rule is worked out again after it, with the same cops
 //    (the list at +84, and those of the roadblock, whose own update sub_8211B260 gives the distance of), and +288 is put
-//    right where the two distances disagree. The other rule, 90 m in one state of the car, is left alone.
+//    right where the two distances disagree.
+//  - reset penalty: a car reset with the button is in state 1 of the interface 0x820E44F8 for 2 seconds (sub_82430B88).
+//    In it the update looks at no speed, takes a cop within 90 m, and fills the meter 4 times as fast, which is how it is
+//    known here. With a cop further than what was chosen, the usual rule is worked out in its place. (The game's own
+//    resets put state 2, without any of this.)
 //  - spike strips: a strip's update goes through the cars that touch it and calls sub_824317A8 (r5: the car) for each,
 //    which looks for wheels on it and punctures them. Nothing else calls it: for the player's car it is skipped.
+//  - strips against the police: their damage behaviour (DamageCopCar) has no tires, so that function leaves them out. For
+//    them the wheels (four, from +316 of their suspension, SuspensionSimple; its interface is its +80) are looked for on
+//    the strip here (r4: its box). Flat tires: sub_8241B390 works out a wheel's forces (r3: the wheel; +240 its
+//    grip, set again every step): a blown one keeps a tenth of it and rolls on. Wreck: the damage
+//    interface's Destroy (sub_8240EA50), which is what the game does to a police car that stays upside down. Its
+//    ResetDamage (sub_8240FFC0) gives the tires back.
 //  - the reset repairs the tires: the button and the game's own events both reset the car with sub_82431018 (r3: an
 //    interface of its behaviour, the car at -28), which returns 1 if it did. The tires are in the damage behaviour's
 //    interface 0x8240EDC8: +12 four timers, +28 four bytes (0 fine, 1 punctured, 2 blown). They are set to 0 as the
@@ -105,11 +115,19 @@ REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_tiempo_detencion, 1.0, "NFSMW",
 REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_velocidad_detencion, 1.0, "NFSMW",
                       "Cheat menu: the speed under which the player can be busted, times this (1: the game's)")
     .range(0.1, 10.0);
+REXCVAR_DEFINE_INT32(nfsmw_trucos_castigo_reinicio, 90, "NFSMW",
+                     "Cheat menu: metres within which a cop can use the two seconds after a reset with the button, in which "
+                     "the player is busted at any speed and four times as fast (90: the game's; 0: never)")
+    .range(0, 90);
 REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_distancia_detencion, 1.0, "NFSMW",
                       "Cheat menu: how close a cop has to be to bust the player, times this (1: the game's, 15 metres)")
     .range(0.1, 10.0);
 REXCVAR_DEFINE_BOOL(nfsmw_trucos_sin_pinchos, false, "NFSMW",
                     "Cheat menu: spike strips do nothing to the player's tires");
+REXCVAR_DEFINE_INT32(nfsmw_trucos_pinchos_policia, 0, "NFSMW",
+                     "Cheat menu: what spike strips do to police cars (0: nothing, the game's; 1: flat tires; 2: they are "
+                     "wrecked)")
+    .range(0, 2);
 REXCVAR_DEFINE_BOOL(nfsmw_trucos_reinicio_ruedas, false, "NFSMW",
                     "Cheat menu: resetting the car also repairs the player's tires");
 REXCVAR_DEFINE_DOUBLE(nfsmw_trucos_tiempo_huida, 1.0, "NFSMW",
@@ -169,6 +187,8 @@ REX_EXTERN(__imp__sub_820E9418);  // a cop's time since it last saw its target -
 REX_EXTERN(__imp__sub_8210E438);  // (r3: a pursuit's target) -> f1, its speed in m/s
 REX_EXTERN(__imp__sub_8211B260);  // a roadblock's update; r5: where it leaves the distance of its nearest cop
 REX_EXTERN(__imp__sub_824317A8);  // a spike strip against a car (r5)
+REX_EXTERN(__imp__sub_8241B390);  // the forces of a wheel (r3) of a police car
+REX_EXTERN(__imp__sub_8240FFC0);  // ResetDamage of a police car (r3: its damage interface)
 REX_EXTERN(__imp__sub_824092B0);  // a car (r3) fills in its sheet (r6) for a collision with another body
 REX_EXTERN(__imp__sub_82417880);  // the wheel forces of a racing car (r3: its suspension, r4: its state)
 REX_EXTERN(__imp__sub_82424AF0);  // the nitrous of a racing car's engine (r3) -> f1, what multiplies the torque
@@ -195,6 +215,12 @@ constexpr uint32_t kMetricoEnPerfil = 67;  // the game's units option: 1 = km/h,
 constexpr uint32_t kDineroMaximo = 999'999'999;
 constexpr uint32_t kIdPerpetrador = 0x820E3E88;
 constexpr uint32_t kIdRuedas = 0x8240EDC8;
+constexpr uint32_t kIdDanos = 0x820E88A8;       // IDamageable
+constexpr uint32_t kIdSuspension = 0x820E5128;  // ISuspension
+constexpr uint32_t kReponerPolicia = 0x8240FFC0;    // IDamageable +16 of a police car
+constexpr uint32_t kRuedasDePolicia = 0x8241C8D8;   // ISuspension +20 of SuspensionSimple
+constexpr float kVelocidadPinchazo = 5.0f;          // m/s: not the cars parked at the strip's roadblock
+constexpr float kPinchada = 0.1f;                   // the grip of a police car's blown wheel
 constexpr uint32_t kPinchar = 0x8240F220;  // that interface's +12: punctures a tire
 constexpr uint32_t kLeerCalor = 0x82106C70;
 constexpr uint32_t kLeerNivel = 0x820E92B0;   // IPerpetrator +16: lwz r3,64(r3)
@@ -203,6 +229,7 @@ constexpr uint32_t kTipoHelicoptero = 0x82A2DF44;  // the type of cop that is th
 constexpr uint32_t kOleadaEnNivel = 112, kSubidaEnNivel = 120, kHuidaEnNivel = 144, kRefuerzosEnNivel = 160;
 constexpr double kPerdido = 7.0;  // seconds unseen until the police lose the player
 constexpr double kDistancia = 15.0;  // metres: a cop closer than this can bust the player
+constexpr int kCastigo = 90, kPasoCastigo = 15;  // metres: the same in the two seconds after a reset
 constexpr float kAltura = 1.5f;      // and no higher or lower than this
 constexpr float kLejos = 3.0e38f;
 constexpr int kCalorMinimo = 10, kCalorMaximo = 50;  // in tenths
@@ -393,25 +420,38 @@ double PoliciaMasCerca(PPCContext& ctx, uint8_t* base, uint32_t persecucion, uin
   return cerca;
 }
 
-// After the update worked out what the busted meter goes up (dt / 4) or down (-dt / 2) by: the same with another distance.
-void CambiarDistancia(PPCContext& ctx, uint8_t* base, uint32_t persecucion, uint32_t perpetrador, double dt, double por) {
+// After the update worked out what the busted meter goes up (dt / 4; dt after a reset) or down (-dt / 2) by: the same with
+// other distances (por: times the usual one; castigo: metres, after a reset).
+void CambiarDistancia(PPCContext& ctx, uint8_t* base, uint32_t persecucion, uint32_t perpetrador, double dt, double por,
+                      int castigo) {
   const uint32_t objetivo = Leer32(base, persecucion + 180);
   // +296 and +297: the states in which the update does not look at the distance.
-  if (por == 1.0 || !objetivo || !(dt > 0.0) || base[persecucion + 296] || base[persecucion + 297]) return;
+  if ((por == 1.0 && castigo >= kCastigo) || !objetivo || !(dt > 0.0) || base[persecucion + 296] || base[persecucion + 297])
+    return;
   const uint32_t subir = persecucion + 288;
   const double ahora = LeerF32(base, subir), llena = dt * 0.25, vacia = dt * -0.5;
   const auto es = [dt](double a, double b) { return std::fabs(a - b) < dt * 0.001; };
+  const auto despacio = [&] {
+    const uint32_t limite = DireccionVelocidad(ctx, base, perpetrador);
+    double velocidad = 0.0;
+    Llamar(ctx, base, __imp__sub_8210E438, objetivo, 0, 0.0, &velocidad);
+    return limite && velocidad < LeerF32(base, limite) / 3.6;
+  };
+  if (es(ahora, dt)) {  // just reset
+    if (castigo >= kCastigo) return;
+    const double cerca = PoliciaMasCerca(ctx, base, persecucion, objetivo);
+    if (cerca < castigo) return;
+    EscribirF32(base, subir, float(cerca < kDistancia * por && despacio() ? llena : vacia));
+    return;
+  }
+  if (por == 1.0) return;
   if (por < 1.0) {
     if (es(ahora, llena) && PoliciaMasCerca(ctx, base, persecucion, objetivo) >= kDistancia * por)
       EscribirF32(base, subir, float(vacia));
     return;
   }
   if (!es(ahora, vacia) || !base[persecucion + 340]) return;  // +340: a cop has seen the player
-  const uint32_t limite = DireccionVelocidad(ctx, base, perpetrador);
-  double velocidad = 0.0;
-  Llamar(ctx, base, __imp__sub_8210E438, objetivo, 0, 0.0, &velocidad);
-  if (limite && velocidad < LeerF32(base, limite) / 3.6 &&
-      PoliciaMasCerca(ctx, base, persecucion, objetivo) < kDistancia * por)
+  if (despacio() && PoliciaMasCerca(ctx, base, persecucion, objetivo) < kDistancia * por)
     EscribirF32(base, subir, float(llena));
 }
 
@@ -586,6 +626,22 @@ void EnFotograma(PPCContext& ctx, uint8_t* base) {
 // The multiplier the backup countdown was made with. The simulation's thread alone uses it.
 static double g_refuerzos_por = 1.0;
 
+// The multiplier the cooldown's length was made with (the same thread's).
+static double g_enfriamiento_por = 1.0;
+
+// The game takes the cooldown's length (+324, with the evade time) from the heat level only until the cooldown starts:
+// one that is running is changed here.
+static void CambiarEnfriamiento(uint8_t* base, uint32_t persecucion, double por) {
+  const double total = LeerF32(base, persecucion + 324);
+  if (por != g_enfriamiento_por && Leer32(base, persecucion + 600) == 2 && total > kPerdido && std::isfinite(total)) {
+    const double nuevo = kPerdido + (total - kPerdido) * por / g_enfriamiento_por;
+    EscribirF32(base, persecucion + 324, float(nuevo));
+    REXLOG_INFO("[cheats] cooldown under way: {:.1f} s -> {:.1f} s; so far {:.1f} s, and {:.1f} s for hiding", total - kPerdido,
+                nuevo - kPerdido, LeerF32(base, persecucion + 360) - kPerdido, LeerF32(base, persecucion + 356));
+  }
+  g_enfriamiento_por = por;
+}
+
 // The countdown until backup arrives, during the pursuit's update.
 class Refuerzos {
  public:
@@ -621,14 +677,15 @@ static void Persecucion(PPCContext& ctx, uint8_t* base) {
   const double detencion = REXCVAR_GET(nfsmw_trucos_tiempo_detencion);
   const double velocidad = REXCVAR_GET(nfsmw_trucos_velocidad_detencion);
   const double distancia = REXCVAR_GET(nfsmw_trucos_distancia_detencion);
+  const int castigo = REXCVAR_GET(nfsmw_trucos_castigo_reinicio);
   const double evasion = std::max(REXCVAR_GET(nfsmw_trucos_tiempo_huida), 0.1);
-  const double enfriamiento = REXCVAR_GET(nfsmw_trucos_tiempo_enfriamiento);
+  const double enfriamiento = std::max(REXCVAR_GET(nfsmw_trucos_tiempo_enfriamiento), 0.1);
   const double subida = REXCVAR_GET(nfsmw_trucos_subida_calor);
   const double refuerzos = std::max(REXCVAR_GET(nfsmw_trucos_tiempo_refuerzos), 0.1);
   const bool parados = REXCVAR_GET(nfsmw_trucos_refuerzos_parados);
   const uint32_t persecucion = ctx.r3.u32;
-  if ((!nunca && detencion == 1.0 && velocidad == 1.0 && distancia == 1.0 && evasion == 1.0 && enfriamiento == 1.0 &&
-       subida == 1.0 && refuerzos == 1.0 && g_refuerzos_por == 1.0 && !parados) ||
+  if ((!nunca && detencion == 1.0 && velocidad == 1.0 && distancia == 1.0 && castigo >= kCastigo && evasion == 1.0 && enfriamiento == 1.0 &&
+       subida == 1.0 && refuerzos == 1.0 && g_refuerzos_por == 1.0 && g_enfriamiento_por == 1.0 && !parados) ||
       !(Llamar(ctx, base, __imp__sub_82117860, persecucion + 64) & 0xFF)) {
     __imp__sub_82117950(ctx, base);
     return;
@@ -645,6 +702,7 @@ static void Persecucion(PPCContext& ctx, uint8_t* base) {
     return;
   }
   const Refuerzos cuenta(base, persecucion, refuerzos, parados, ctx.f1.f64);
+  CambiarEnfriamiento(base, persecucion, enfriamiento);
   Prestado nivel_velocidad, nivel_enfriamiento, nivel_subida, nivel_refuerzos;
   const uint32_t objetivo = Leer32(base, persecucion + 180);  // its target
   const uint32_t perpetrador = Perpetrador(ctx, base, objetivo ? Leer32(base, objetivo + 44) : 0);
@@ -665,7 +723,7 @@ static void Persecucion(PPCContext& ctx, uint8_t* base) {
   g_corte.store(kLejos, std::memory_order_relaxed);
   if (evasion == 1.0 || !(visto >= 0.0 && visto < 1.0e6)) {
     __imp__sub_82117950(ctx, base);
-    CambiarDistancia(ctx, base, persecucion, perpetrador, dt, nunca ? 1.0 : distancia);
+    CambiarDistancia(ctx, base, persecucion, perpetrador, dt, nunca ? 1.0 : distancia, nunca ? kCastigo : castigo);
     return;
   }
   // The update is going to add dt: it starts from what makes that the scaled clock dt later.
@@ -675,7 +733,7 @@ static void Persecucion(PPCContext& ctx, uint8_t* base) {
   __imp__sub_82117950(ctx, base);
   g_escala_evasion.store(1.0, std::memory_order_relaxed);
   if (Leer32(base, reloj) == puesto) Escribir32(base, reloj, antes);  // it returned early and added nothing
-  CambiarDistancia(ctx, base, persecucion, perpetrador, dt, nunca ? 1.0 : distancia);
+  CambiarDistancia(ctx, base, persecucion, perpetrador, dt, nunca ? 1.0 : distancia, nunca ? kCastigo : castigo);
 }
 
 // A roadblock's update, called by its pursuit's: how far its nearest cop is.
@@ -686,6 +744,106 @@ static void Corte(PPCContext& ctx, uint8_t* base) {
   g_corte.store(lejos >= 0.0f && lejos < kLejos ? lejos : kLejos, std::memory_order_relaxed);
 }
 
+// The blown wheels of the police cars. The simulation's thread alone uses them.
+struct Pinchada {
+  uint32_t rueda = 0, hueco = 0;    // the wheel, and where the suspension has its address
+  uint32_t coche = 0, numero = 0;   // the car and its handle: another car can be given the same memory later
+};
+static Pinchada g_pinchadas[64];
+static int g_cuantas_pinchadas = 0;  // places in use, from the first one
+static int g_siguiente_pinchada = 0;
+
+static bool Vale(const uint8_t* base, const Pinchada& p) {
+  return p.rueda && Leer32(base, p.hueco) == p.rueda && Leer32(base, p.coche + 8) == p.numero;
+}
+
+static bool EstaPinchada(const uint8_t* base, uint32_t rueda) {
+  for (int k = 0; k < g_cuantas_pinchadas; ++k)
+    if (g_pinchadas[k].rueda == rueda) return Vale(base, g_pinchadas[k]);
+  return false;
+}
+
+static void ApuntarPinchada(const uint8_t* base, const Pinchada& nueva) {
+  int donde = -1;
+  for (int k = 0; k < g_cuantas_pinchadas && donde < 0; ++k)
+    if (g_pinchadas[k].rueda == nueva.rueda || !Vale(base, g_pinchadas[k])) donde = k;
+  if (donde < 0 && g_cuantas_pinchadas < int(std::size(g_pinchadas))) donde = g_cuantas_pinchadas++;
+  if (donde < 0) donde = g_siguiente_pinchada++ % int(std::size(g_pinchadas));
+  g_pinchadas[donde] = nueva;
+}
+
+// Does this point, moving by `paso`, touch the box (its centre at +0, its axes at +16, +32 and +48, its halves at +144)?
+static bool TocaCaja(const uint8_t* base, uint32_t caja, const float (&punto)[3], const float (&paso)[3], float radio) {
+  float entra = 0.0f, sale = 1.0f;
+  for (uint32_t eje = 0; eje < 3; ++eje) {
+    float lejos = 0.0f, avance = 0.0f;
+    for (uint32_t k = 0; k < 3; ++k) {
+      const float a = LeerF32(base, caja + 16 + 16 * eje + 4 * k);
+      lejos += (punto[k] - LeerF32(base, caja + 4 * k)) * a;
+      avance += paso[k] * a;
+    }
+    const float mitad = LeerF32(base, caja + 144 + 4 * eje) + radio;
+    if (std::fabs(avance) < 1.0e-6f) {
+      if (!(std::fabs(lejos) <= mitad)) return false;
+      continue;
+    }
+    const float t0 = (-mitad - lejos) / avance, t1 = (mitad - lejos) / avance;
+    entra = std::max(entra, std::min(t0, t1));
+    sale = std::min(sale, std::max(t0, t1));
+  }
+  return entra <= sale;
+}
+
+static void PinchosAPolicia(PPCContext& ctx, uint8_t* base, uint32_t caja, uint32_t cuerpo, float tiempo, int que) {
+  const uint32_t interfaces = Leer32(base, cuerpo + 4);
+  const uint32_t danos = Llamar(ctx, base, __imp__sub_8231AF38, interfaces, kIdDanos);
+  if (!danos || Leer32(base, Leer32(base, danos) + 16) != kReponerPolicia) return;
+  const uint32_t ruedas = Llamar(ctx, base, __imp__sub_8231AF38, interfaces, kIdSuspension);
+  if (!ruedas || Leer32(base, Leer32(base, ruedas) + 20) != kRuedasDePolicia) return;
+  const uint32_t suspension = ruedas - 80, coche = Leer32(base, suspension + 52);
+  const uint32_t velocidad = Metodo(ctx, base, cuerpo, 36);
+  if (!coche || !velocidad) return;
+  float paso[3], rapidez = 0.0f;
+  for (uint32_t k = 0; k < 3; ++k) {
+    const float v = LeerF32(base, velocidad + 4 * k);
+    rapidez += v * v;
+    paso[k] = v * tiempo;
+  }
+  if (!(rapidez > kVelocidadPinchazo * kVelocidadPinchazo)) return;
+  int nuevas = 0;
+  for (uint32_t k = 0; k < 4; ++k) {
+    const uint32_t hueco = suspension + 316 + 4 * k, rueda = Leer32(base, hueco);
+    if (!rueda || !(LeerF32(base, rueda + 124) > 0.0f) || EstaPinchada(base, rueda)) continue;  // in the air, or done
+    const float punto[3] = {LeerF32(base, rueda + 80), LeerF32(base, rueda + 84), LeerF32(base, rueda + 88)};
+    if (!TocaCaja(base, caja, punto, paso, LeerF32(base, rueda + 208))) continue;
+    ++nuevas;
+    if (que == 1) ApuntarPinchada(base, {rueda, hueco, coche, Leer32(base, coche + 8)});
+  }
+  if (!nuevas) return;
+  // Destroy does nothing to a car that already is.
+  if (que == 2) Metodo(ctx, base, danos, 28);
+  REXLOG_INFO("[cheats] spike strip: police car {:08X}, {} wheels on it, {:.0f} km/h, {}", coche, nuevas,
+              std::sqrt(rapidez) * 3.6f, que == 2 ? "wrecked" : "flat");
+}
+
+static void RuedaSimple(PPCContext& ctx, uint8_t* base) {
+  const uint32_t rueda = ctx.r3.u32;
+  if (g_cuantas_pinchadas && REXCVAR_GET(nfsmw_trucos_pinchos_policia) == 1 && EstaPinchada(base, rueda)) {
+    EscribirF32(base, rueda + 240, LeerF32(base, rueda + 240) * kPinchada);
+  }
+  __imp__sub_8241B390(ctx, base);
+}
+
+// A police car as new: the game uses them again.
+static void ReponerPolicia(PPCContext& ctx, uint8_t* base) {
+  if (g_cuantas_pinchadas) {
+    const uint32_t coche = Leer32(base, ctx.r3.u32 - 28);
+    for (Pinchada& p : g_pinchadas)
+      if (p.coche == coche) p = {};
+  }
+  __imp__sub_8240FFC0(ctx, base);
+}
+
 // A spike strip against one of the cars that touch it.
 static void Pinchos(PPCContext& ctx, uint8_t* base) {
   if (REXCVAR_GET(nfsmw_trucos_sin_pinchos) && ctx.r5.u32) {
@@ -693,6 +851,9 @@ static void Pinchos(PPCContext& ctx, uint8_t* base) {
     const uint32_t coche = Llamar(ctx, base, __imp__sub_82366FB0);
     if (coche && Leer32(base, coche + 4) == Leer32(base, ctx.r5.u32 + 4)) return;
   }
+  const int policia = REXCVAR_GET(nfsmw_trucos_pinchos_policia);
+  if ((policia == 1 || policia == 2) && ctx.r4.u32 && ctx.r5.u32)
+    PinchosAPolicia(ctx, base, ctx.r4.u32, ctx.r5.u32, float(ctx.f1.f64), policia);
   __imp__sub_824317A8(ctx, base);
 }
 
@@ -1402,6 +1563,45 @@ Texto kAyudaDistanciaDetencion = {
     "警察须在此距离内才能逮捕您。越短越容易。1x 为游戏原值：15 米。",
     "警察須在此距離內才能逮捕您。越短越容易。1x 為遊戲原值：15 公尺。",
 };
+Texto kCastigoReinicio = {"Reset penalty", "Pénalité de replacement", "Strafe beim Zurücksetzen", "Penalità di ripristino",
+                          "Castigo por reinicio", "Kara za reset", "Штраф за сброс", "Penalidade ao reposicionar",
+                          "リセットのペナルティ", "리셋 페널티", "重置惩罚", "重置懲罰"};
+Texto kAyudaCastigoReinicio = {
+    "For 2 seconds after you reset, a cop this close busts you at any speed, 4 times as fast. Off: only the normal rules. 90 m (295 ft) is the game's.",
+    "Pendant 2 s après un replacement, un policier à cette distance vous arrête à toute vitesse, 4 fois plus vite. Désactivé : règles normales. 90 m dans le jeu.",
+    "2 s nach dem Zurücksetzen verhaftet dich ein Polizist in dieser Nähe bei jedem Tempo, 4-mal so schnell. Aus: normale Regeln. Im Spiel 90 m.",
+    "Per 2 s dopo un ripristino, un agente entro questa distanza ti arresta a ogni velocità, 4 volte più in fretta. No: regole normali. Nel gioco 90 m.",
+    "Durante 2 s tras reiniciar, un policía a esta distancia te detiene a cualquier velocidad, 4 veces más rápido. No: reglas normales. En el juego, 90 m.",
+    "Przez 2 s po resecie policjant w tej odległości łapie cię przy każdej prędkości, 4 razy szybciej. Wył.: zwykłe zasady. W grze 90 m.",
+    "2 секунды после сброса полицейский на этом расстоянии арестует на любой скорости, в 4 раза быстрее. Выкл.: обычные правила. В игре 90 м.",
+    "Por 2 s após reposicionar, um policial a esta distância prende você a qualquer velocidade, 4 vezes mais rápido. Não: regras normais. No jogo, 90 m.",
+    "リセット後2秒間、この距離内の警察は速度に関係なく4倍の速さで逮捕します。オフ：通常のルールのみ。ゲーム本来は90 mです。",
+    "리셋 후 2초 동안 이 거리 안의 경찰은 속도와 관계없이 4배 빠르게 체포합니다. 끔: 일반 규칙만 적용. 게임 기본은 90 m입니다.",
+    "重置后2秒内，此距离内的警察无论车速都会以4倍速度逮捕你。关：仅普通规则。游戏原值为90米。",
+    "重置後2秒內，此距離內的警察無論車速都會以4倍速度逮捕你。關：僅普通規則。遊戲原值為90公尺。",
+};
+Texto kPinchosPolicia = {"Strips stop police", "Herses contre la police", "Nagelsperren gegen Polizei",
+                         "Chiodi contro la polizia", "Pinchos contra la policía", "Kolczatki na policję",
+                         "Шипы против полиции", "Pregos contra a polícia", "警察にもスパイク有効", "경찰에도 스파이크 적용",
+                         "钉刺带对警车生效", "釘刺帶對警車生效"};
+Texto kReventadas = {"Flat tires", "Pneus crevés", "Platte Reifen", "Gomme a terra", "Pinchazo", "Przebite opony",
+                     "Прокол шин", "Pneus furados", "パンク", "펑크", "爆胎", "爆胎"};
+Texto kDestrozado = {"Wreck", "Destruction", "Totalschaden", "Distruzione", "Destrozo", "Rozbicie", "Уничтожение", "Destruição",
+                     "大破", "파괴", "撞毁", "撞毀"};
+Texto kAyudaPinchosPolicia = {
+    "What spike strips do to police cars. Off: nothing, as in the game. Flat tires: they slide, with little grip. Wreck: taken out.",
+    "Effet des herses sur la police. Désactivé : aucun, comme dans le jeu. Pneus crevés : elle glisse, avec peu d'adhérence. Destruction : hors course.",
+    "Was Nagelsperren mit Polizeiautos machen. Aus: nichts, wie im Spiel. Platte Reifen: Sie rutschen, mit wenig Grip. Totalschaden: ausgeschaltet.",
+    "Cosa fanno i chiodi alla polizia. No: niente, come nel gioco. Gomme a terra: slitta, con poca aderenza. Distruzione: eliminata.",
+    "Lo que hacen los pinchos a la policía. No: nada, como en el juego. Pinchazo: patina, con poco agarre. Destrozo: queda fuera.",
+    "Co kolczatki robią policji. Wył.: nic, jak w grze. Przebite opony: ślizga się, słaba przyczepność. Rozbicie: wypada z pościgu.",
+    "Что шипы делают с полицией. Выкл.: ничего, как в игре. Прокол шин: скользит, сцепление слабое. Уничтожение: выбывает.",
+    "O que os pregos fazem à polícia. Não: nada, como no jogo. Pneus furados: desliza, com pouca aderência. Destruição: fica fora.",
+    "スパイクストリップが警察車両に与える効果です。オフ：なし（ゲーム本来）。パンク：グリップが落ちて滑ります。大破：走行不能になります。",
+    "스파이크 스트립이 경찰차에 주는 효과입니다. 끔: 없음(게임 기본). 펑크: 접지력이 떨어져 미끄러집니다. 파괴: 즉시 제거됩니다.",
+    "钉刺带对警车的效果。关：无效果，与游戏相同。爆胎：抓地力大减并打滑。撞毁：直接失去行动能力。",
+    "釘刺帶對警車的效果。關：無效果，與遊戲相同。爆胎：抓地力大減並打滑。撞毀：直接失去行動能力。",
+};
 Texto kAyudaSinPinchos = {
     "Spike strips do nothing to your tires. It is remembered for the next time.",
     "Les herses ne font rien à vos pneus. Ce choix est conservé pour la prochaine fois.",
@@ -1625,6 +1825,21 @@ void FilasPersecucion(std::vector<Fila>& filas, int i) {
                           tardan < 0.0f ? std::string() : Numero(std::round(tardan * refuerzos * 10.0) / 10.0) + " s"));
   filas.push_back(FilaSiNo(kRefuerzosParados[i], kAyudaRefuerzosParados[i], "nfsmw_trucos_refuerzos_parados",
                            REXCVAR_GET(nfsmw_trucos_refuerzos_parados)));
+  const int pinchos = REXCVAR_GET(nfsmw_trucos_pinchos_policia);
+  filas.push_back(NuevaFila(kPinchosPolicia[i],
+                            pinchos == 1   ? kReventadas[i]
+                            : pinchos == 2 ? kDestrozado[i]
+                                           : blur::GameMenuText(blur::C_OFF),
+                            kAyudaPinchosPolicia[i], false, [pinchos](int paso) {
+                              const int nuevo = std::clamp(pinchos + paso, 0, 2);
+                              if (nuevo == pinchos || !Permitido()) return;
+                              const std::string valor = std::to_string(nuevo);
+                              const bool puesto = rex::cvar::SetFlagByName("nfsmw_trucos_pinchos_policia", valor);
+                              const bool escrito =
+                                  blur::GameMenuWriteKey(g_config, "nfsmw_trucos_pinchos_policia", valor);
+                              REXLOG_INFO("[cheats] nfsmw_trucos_pinchos_policia = {}{}{}", valor, puesto ? "" : " (NOT taken)",
+                                          escrito ? "" : " (NOT written to the player's file)");
+                            }));
   filas.push_back(FilaSiNo(kNunca[i], kAyudaNunca[i], "nfsmw_trucos_nunca_detenido", REXCVAR_GET(nfsmw_trucos_nunca_detenido)));
   const double detencion = REXCVAR_GET(nfsmw_trucos_tiempo_detencion);
   filas.push_back(FilaPor(kTiempoDetencion[i], kAyudaTiempoDetencion[i], "nfsmw_trucos_tiempo_detencion", detencion, 0.25,
@@ -1642,6 +1857,22 @@ void FilasPersecucion(std::vector<Fila>& filas, int i) {
   filas.push_back(FilaPor(kDistanciaDetencion[i], kAyudaDistanciaDetencion[i], "nfsmw_trucos_distancia_detencion", distancia, 0.25,
                           metrico ? Numero(kDistancia * distancia) + " m"
                                   : std::to_string(int(kDistancia * distancia * 3.28084 + 0.5)) + " ft"));
+  const int castigo = REXCVAR_GET(nfsmw_trucos_castigo_reinicio);
+  filas.push_back(NuevaFila(kCastigoReinicio[i],
+                            castigo <= 0 ? std::string(blur::GameMenuText(blur::C_OFF))
+                            : metrico    ? std::to_string(castigo) + " m"
+                                         : std::to_string(int(castigo * 3.28084 + 0.5)) + " ft",
+                            kAyudaCastigoReinicio[i], false, [castigo](int paso) {
+                              const int nuevo =
+                                  std::clamp((castigo / kPasoCastigo + (paso > 0 ? 1 : -1)) * kPasoCastigo, 0, kCastigo);
+                              if (nuevo == castigo || !Permitido()) return;
+                              const std::string valor = std::to_string(nuevo);
+                              const bool puesto = rex::cvar::SetFlagByName("nfsmw_trucos_castigo_reinicio", valor);
+                              const bool escrito =
+                                  blur::GameMenuWriteKey(g_config, "nfsmw_trucos_castigo_reinicio", valor);
+                              REXLOG_INFO("[cheats] nfsmw_trucos_castigo_reinicio = {}{}{}", valor, puesto ? "" : " (NOT taken)",
+                                          escrito ? "" : " (NOT written to the player's file)");
+                            }));
   const double evasion = REXCVAR_GET(nfsmw_trucos_tiempo_huida);
   filas.push_back(FilaPor(kTiempoHuida[i], kAyudaTiempoHuida[i], "nfsmw_trucos_tiempo_huida", evasion, 0.25,
                           Numero(kPerdido * evasion) + " s"));
@@ -1727,7 +1958,7 @@ std::string Filas(std::vector<Fila>& filas, int idioma, int pestana) {
                         &kAyudaDeposito, &kAyudaRival, &kGarajeLleno, &kYaTienes, &kAyudaAgarrePinchadas, &kAyudaPesoChoque, &kAyudaTiempoDetencion, &kAyudaVelocidadDetencion, &kAyudaDistanciaDetencion,
                         &kAyudaTiempoHuida, &kEnfriamiento, &kAyudaEnfriamiento, &kAyudaSubida, &kAyudaBajada,
                         &kSinMasFichas, &kAyudaTiempoRefuerzos, &kAyudaRefuerzosParados, &kAyudaCantidad, &kAyudaGastoNitro,
-                        &kAyudaRecargaNitro, &kAyudaEmpujeNitro})
+                        &kAyudaRecargaNitro, &kAyudaEmpujeNitro, &kAyudaPinchosPolicia, &kAyudaCastigoReinicio})
     filas[0].choice_help.push_back((*t)[i]);
   const Aviso aviso = g_aviso.load(std::memory_order_acquire);
   if (aviso != Aviso::kNinguno && AhoraMs() < g_aviso_hasta.load(std::memory_order_relaxed)) {
@@ -1748,7 +1979,7 @@ std::string Filas(std::vector<Fila>& filas, int idioma, int pestana) {
 
 std::string Textos() {
   std::string s;
-  for (const auto* t : {&kPersecucion, &kCoche, &kCarrera, &kCantidad, &kAyudaCantidad, &kGastoNitro, &kRecargaNitro,
+  for (const auto* t : {&kCastigoReinicio, &kAyudaCastigoReinicio, &kPinchosPolicia, &kReventadas, &kDestrozado, &kAyudaPinchosPolicia, &kPersecucion, &kCoche, &kCarrera, &kCantidad, &kAyudaCantidad, &kGastoNitro, &kRecargaNitro,
                         &kEmpujeNitro, &kAyudaGastoNitro, &kAyudaRecargaNitro, &kAyudaEmpujeNitro, &kCalor, &kDinero, &kRecompensa, &kNunca, &kAyudaCalor, &kAyudaDinero, &kAyudaRecompensa,
                         &kAyudaNunca, &kConduciendo, &kSinPartida, &kSinCopia, &kTiempoDetencion, &kVelocidadDetencion,
                         &kTiempoHuida, &kSubida, &kBajada, &kAyudaTiempoDetencion, &kAyudaVelocidadDetencion,
@@ -1789,6 +2020,8 @@ REX_HOOK_RAW(sub_82117950) { nfsmw::trucos::Persecucion(ctx, base); }
 REX_HOOK_RAW(sub_820E9418) { nfsmw::trucos::TiempoSinVer(ctx, base); }
 REX_HOOK_RAW(sub_8211B260) { nfsmw::trucos::Corte(ctx, base); }
 REX_HOOK_RAW(sub_824317A8) { nfsmw::trucos::Pinchos(ctx, base); }
+REX_HOOK_RAW(sub_8241B390) { nfsmw::trucos::RuedaSimple(ctx, base); }
+REX_HOOK_RAW(sub_8240FFC0) { nfsmw::trucos::ReponerPolicia(ctx, base); }
 REX_HOOK_RAW(sub_82114368) { nfsmw::trucos::NuevaOleada(ctx, base); }
 REX_HOOK_RAW(sub_82118F80) { nfsmw::trucos::PoliciasEnCalle(ctx, base); }
 REX_HOOK_RAW(sub_82431018) { nfsmw::trucos::Reinicio(ctx, base); }

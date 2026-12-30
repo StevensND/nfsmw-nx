@@ -116,12 +116,16 @@ changes until you use them (1x is the game's own value), and the multipliers are
 - **Police count**: how many police cars each wave has, from the next pursuit or backup on. The row shows the number.
 - **Backup timer** and **Freeze backup timer**: how long backup takes to arrive once it is called, a countdown that has
   started included, or stop it so that backup never arrives.
+- **Strips stop police**: what spike strips do to police cars: nothing (the game's), flat tires, which leave them
+  little grip, or wreck them.
 - **Never busted**: the police can chase you but not bust you. It is remembered for the next time.
 - **Busted timer** and **Busted speed**: how long the police need to bust you (5 seconds in the game), and the speed under
   which they can, in the units chosen in the game.
 - **Busted distance**: how close a cop has to be to bust you (15 metres in the game).
+- **Reset penalty**: for two seconds after you reset the car, the game lets any cop within 90 metres who is after you bust
+  you at any speed and four times as fast. This makes that distance shorter, or turns the penalty off.
 - **Evade timer** and **Cooldown timer**: how long you have to be out of sight before the police lose you (7 seconds in the
-  game), and how long the cooldown lasts after that.
+  game), and how long the cooldown lasts after that, one under way included.
 
 **Car**
 
