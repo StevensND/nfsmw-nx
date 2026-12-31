@@ -58,7 +58,7 @@ public:
         rex::ui::RegisterBind("bind_renut_log_overlay", "F2",
             "Toggle renut log overlay", [this] {
                 visible_ = !visible_;
-            });
+            }, rex::ui::BindOpens::kDeveloper);
 
         rex::AddSink(renut::log::Input, sink_);
     }

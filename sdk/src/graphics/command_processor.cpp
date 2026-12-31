@@ -13,6 +13,8 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <set>
+#include <string>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -25,6 +27,7 @@
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/pipeline/texture/info.h>
+#include <rex/graphics/readback_filter.h>  // port 2055 (tested)
 #include <rex/graphics/sampler_info.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
@@ -60,6 +63,17 @@ REXCVAR_DEFINE_STRING(readback_resolve, "none", "GPU",
                       " full: Immediate sync readback (accurate but stalls)")
     .allowed({"none", "fast", "some", "full"})
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// Port 2055 (brazuca-nx, xsaja, 2026-12-28; the emulated GPU, for a port's reference pictures): its game makes the teams' shirts on the GPU and
+// builds the textures from them on the CPU: black without a read-back, right with "full", which on every resolve spoiled another one (the
+// picture's brightness) that the CPU also reads.
+REXCVAR_DEFINE_STRING(readback_resolve_filter, "", "GPU",
+                      "With readback_resolve on: only the resolves listed are copied back, as format:length between commas (k_8_8_8_8:0x400000; "
+                      "* for any). Empty: every resolve")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(readback_resolve_log, false, "GPU",
+                    "Log each resolve (format and length) that readback_resolve sees, once, and whether readback_resolve_filter lets it through")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(readback_resolve_half_pixel_offset, false, "GPU",
                     "When draw resolution scaling is active, sample from the center of each "
@@ -190,6 +204,23 @@ ReadbackResolveMode CommandProcessor::GetReadbackResolveMode(
   }
   return legacy_readback_resolve_enabled ? ReadbackResolveMode::kFast
                                          : ReadbackResolveMode::kDisabled;
+}
+
+// Port 2055: see readback_resolve_filter. The command processor's thread alone.
+bool CommandProcessor::ReadBackThisResolve(uint32_t written_length) {
+  static const std::string filter = REXCVAR_GET(readback_resolve_filter);
+  static const bool log = REXCVAR_GET(readback_resolve_log);
+  if (filter.empty() && !log) return true;
+  const uint32_t dest_format = uint32_t(register_file_->Get<reg::RB_COPY_DEST_INFO>().copy_dest_format);
+  const FormatInfo* const info = FormatInfo::Get(dest_format);
+  const std::string_view name = info && info->name ? info->name : "";
+  const bool allowed = ReadbackFilterAllows(filter, name, written_length);
+  if (log) {
+    static std::set<uint64_t> seen;
+    if (seen.size() < 4096 && seen.insert(uint64_t(dest_format) << 32 | written_length).second)
+      REXGPU_INFO("readback_resolve: {}:{:#x}, {}", name, written_length, allowed ? "read back" : "left out by readback_resolve_filter");
+  }
+  return allowed;
 }
 
 bool CommandProcessor::IsReadbackMemexportEnabled(bool legacy_backend_flag) const {

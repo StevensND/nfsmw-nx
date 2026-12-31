@@ -18,6 +18,8 @@
 #include <rex/filesystem/guest_path_rules.h>  // port 562
 #include <rex/filesystem/repeat_log.h>  // port 804
 
+#include "name_match.h"  // port 1479
+
 // Port 726 (upstream ReXGlue v0.14.0, its 4b75f4e, "resolve a path through the longest matching mount and link"):
 // a path took the FIRST link (an unordered map: in no set order) and the first device (in mount order) whose name
 // it starts with, letters only, so a device mounted inside another's path ("\\Device\\X" and "\\Device\\X\\DLC",
@@ -77,26 +79,32 @@ VirtualFileSystem::~VirtualFileSystem() {
 }
 
 bool VirtualFileSystem::RegisterDevice(std::unique_ptr<Device> device) {
-  auto global_lock = global_critical_region_.Acquire();
+  auto fs_lock = fs_region_.Acquire();
   devices_.emplace_back(std::move(device));
   return true;
 }
 
 bool VirtualFileSystem::UnregisterDevice(const std::string_view path) {
-  auto global_lock = global_critical_region_.Acquire();
-  for (auto it = devices_.begin(); it != devices_.end(); ++it) {
-    if ((*it)->mount_path() == path) {
-      REXFS_DEBUG("Unregistered device: {}", (*it)->mount_path());
-      devices_.erase(it);
-      return true;
+  // Port 1013: taken out of the list under the lock, destroyed (its tree, its parked host handles: requests to the
+  // card) after it. No lookup can reach it any more, and one in progress held the lock until here.
+  std::unique_ptr<Device> removed;
+  {
+    auto fs_lock = fs_region_.Acquire();
+    for (auto it = devices_.begin(); it != devices_.end(); ++it) {
+      if ((*it)->mount_path() == path) {
+        REXFS_DEBUG("Unregistered device: {}", (*it)->mount_path());
+        removed = std::move(*it);
+        devices_.erase(it);
+        break;
+      }
     }
   }
-  return false;
+  return removed != nullptr;
 }
 
 bool VirtualFileSystem::RegisterSymbolicLink(const std::string_view path,
                                              const std::string_view target) {
-  auto global_lock = global_critical_region_.Acquire();
+  auto fs_lock = fs_region_.Acquire();
   symlinks_.insert({std::string(path), std::string(target)});
   REXFS_DEBUG("Registered symbolic link: {} => {}", path, target);
 
@@ -104,7 +112,7 @@ bool VirtualFileSystem::RegisterSymbolicLink(const std::string_view path,
 }
 
 bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
-  auto global_lock = global_critical_region_.Acquire();
+  auto fs_lock = fs_region_.Acquire();
   auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
     return rex::string::utf8_equal_case(path, s.first);
   });
@@ -120,7 +128,8 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
 namespace {
 // Port 726: the name a path goes through, by vfs_longest_match (false: the first by letters, as std::find_if did).
 bool MountNameMatches(std::string_view path, std::string_view name, bool components) {
-  if (!rex::string::utf8_starts_with_case(path, name)) {
+  // (Port 1479: byte by byte, name_match.h; a name that ends with half a letter, which none does: as before.)
+  if (name.empty() || uint8_t(name.back()) < 0x80 ? !StartsWithName(path, name) : !rex::string::utf8_starts_with_case(path, name)) {
     return false;
   }
   if (!components || name.empty() || path.size() == name.size()) {
@@ -151,6 +160,72 @@ It FindMountName(It first, It last, std::string_view path, Name name) {
 }
 const auto kLinkName = [](const auto& s) -> std::string_view { return s.first; };
 const auto kDeviceName = [](const auto& d) -> std::string_view { return d->mount_path(); };
+
+// Port 1479 (host code round, 2026-12-27): ResolvePath runs for every file a game opens. A link's target is put in the place of its name in
+// the path itself (each link made four strings, and the path was copied twice more), and what happens seldom (a name with no
+// device, the log's lines) is out of the way.
+template <typename Links>
+bool ResolveLinks(const Links& links, std::string& path) {
+  bool was_resolved = false;
+  while (true) {
+    const auto it = FindMountName(links.cbegin(), links.cend(), path, kLinkName);  // port 726
+    if (it == links.cend()) {
+      return was_resolved;
+    }
+    path.replace(0, (*it).first.size(), (*it).second);
+    was_resolved = true;
+  }
+}
+
+// Port 562 (fnv-nx; rex/filesystem/guest_path_rules.h): a bare relative name, as game:\<name>. Only when no device
+// takes the path as it is, and only through the game: link SetupVfs made (none: as before). Its device, `normalized` then the whole path.
+template <typename Links, typename Devices>
+[[gnu::cold, gnu::noinline]] Device* DeviceOfRelativePath(const Links& links, const Devices& devices, std::string_view path,
+                                                          std::string& normalized) {
+  if (IsBareRelativeGuestPath(normalized)) {
+    static const bool relative_on = REXCVAR_GET(vfs_relative_paths);
+    std::string rooted = "game:\\" + normalized;
+    if (relative_on && ResolveLinks(links, rooted)) {
+      const auto it = FindMountName(devices.cbegin(), devices.cend(), rooted, kDeviceName);  // port 726
+      if (it != devices.cend()) {
+        static std::atomic<uint32_t> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8)
+          REXFS_INFO("VFS: relative '{}' opened as game:\\{} (vfs_relative_paths)", path, normalized);
+        normalized = std::move(rooted);
+        return it->get();
+      }
+    }
+  }
+  if (RepeatedFailureLogged(path)) {  // port 804 (tekken6-nx)
+    REXFS_WARN("VFS: '{}' -> [no device]", path);
+    // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is
+    // not an actual problem nor something we care about.
+    if (path != "ShaderDumpxe:\\CompareBackEnds") {
+      REXFS_ERROR("ResolvePath({}) failed - device not found", path);
+    }
+  }
+  return nullptr;
+}
+
+[[gnu::cold, gnu::noinline]] void SayResolved(std::string_view path, const std::string& normalized_path, bool had_symlink,
+                                              const Device& device, Entry* entry) {
+  if (entry) {
+    if (had_symlink) {
+      REXFS_TRACE("VFS resolved '{}' via symlink '{}' on device '{}' -> '{}'", path,
+                  normalized_path, device.mount_path(), entry->absolute_path());
+    } else {
+      REXFS_TRACE("VFS resolved '{}' on device '{}' -> '{}'", path, device.mount_path(),
+                  entry->absolute_path());
+    }
+  } else {
+    if (had_symlink) {
+      REXFS_DEBUG("VFS: entry not found for '{}' (via symlink '{}') on device '{}'", path,
+                  normalized_path, device.mount_path());
+    } else {
+      REXFS_DEBUG("VFS: entry not found for '{}' on device '{}'", path, device.mount_path());
+    }
+  }
+}
 }  // namespace
 
 bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::string& target) {
@@ -164,86 +239,37 @@ bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::strin
 
 bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::string& result) {
   result = path;
-  bool was_resolved = false;
-  while (true) {
-    auto it = FindMountName(symlinks_.cbegin(), symlinks_.cend(), result, kLinkName);  // port 726
-    if (it == symlinks_.cend()) {
-      break;
-    }
-    // Found symlink!
-    auto target_path = (*it).second;
-    auto relative_path = result.substr((*it).first.size());
-    result = target_path + relative_path;
-    was_resolved = true;
-  }
-  return was_resolved;
+  return ResolveLinks(symlinks_, result);
 }
 
 Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
-  auto global_lock = global_critical_region_.Acquire();
+  auto fs_lock = fs_region_.Acquire();
 
   // Resolve relative paths
   auto normalized_path(rex::string::utf8_canonicalize_guest_path(path));
 
   // Resolve symlinks.
-  std::string resolved_path;
-  bool had_symlink = ResolveSymbolicLink(normalized_path, resolved_path);
-  if (had_symlink) {
-    normalized_path = resolved_path;
-  }
+  bool had_symlink = ResolveLinks(symlinks_, normalized_path);
 
   // Find the device.
-  auto it = FindMountName(devices_.cbegin(), devices_.cend(), normalized_path, kDeviceName);  // port 726
-  // Port 562 (fnv-nx; rex/filesystem/guest_path_rules.h): a bare relative name, as game:\<name>. Only when no device
-  // takes the path as it is, and only through the game: link SetupVfs made (none: as before).
-  if (it == devices_.cend() && IsBareRelativeGuestPath(normalized_path)) {
-    static const bool relative_on = REXCVAR_GET(vfs_relative_paths);
-    std::string rooted;
-    if (relative_on && ResolveSymbolicLink(std::string("game:\\") + normalized_path, rooted)) {
-      auto rooted_it = FindMountName(devices_.cbegin(), devices_.cend(), rooted, kDeviceName);  // port 726
-      if (rooted_it != devices_.cend()) {
-        static std::atomic<uint32_t> told{0};
-        if (told.fetch_add(1, std::memory_order_relaxed) < 8)
-          REXFS_INFO("VFS: relative '{}' opened as game:\\{} (vfs_relative_paths)", path, normalized_path);
-        normalized_path = std::move(rooted);
-        had_symlink = true;
-        it = rooted_it;
-      }
-    }
-  }
-  if (it == devices_.cend()) {
-    if (RepeatedFailureLogged(path)) {  // port 804 (tekken6-nx)
-      REXFS_WARN("VFS: '{}' -> [no device]", path);
-      // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is
-      // not an actual problem nor something we care about.
-      if (path != "ShaderDumpxe:\\CompareBackEnds") {
-        REXFS_ERROR("ResolvePath({}) failed - device not found", path);
-      }
-    }
-    return nullptr;
-  }
-
-  const auto& device = *it;
-  auto relative_path = normalized_path.substr(device->mount_path().size());
-  auto* entry = device->ResolvePath(relative_path);
-
-  if (entry) {
-    if (had_symlink) {
-      REXFS_TRACE("VFS resolved '{}' via symlink '{}' on device '{}' -> '{}'", path,
-                  normalized_path, device->mount_path(), entry->absolute_path());
-    } else {
-      REXFS_TRACE("VFS resolved '{}' on device '{}' -> '{}'", path, device->mount_path(),
-                  entry->absolute_path());
-    }
+  const auto it = FindMountName(devices_.cbegin(), devices_.cend(), normalized_path, kDeviceName);  // port 726
+  Device* device;
+  if (it != devices_.cend()) [[likely]] {
+    device = it->get();
   } else {
-    if (had_symlink) {
-      REXFS_DEBUG("VFS: entry not found for '{}' (via symlink '{}') on device '{}'", path,
-                  normalized_path, device->mount_path());
-    } else {
-      REXFS_DEBUG("VFS: entry not found for '{}' on device '{}'", path, device->mount_path());
+    device = DeviceOfRelativePath(symlinks_, devices_, path, normalized_path);
+    if (!device) {
+      return nullptr;
     }
+    had_symlink = true;
   }
 
+  auto* entry = device->ResolvePath(std::string_view(normalized_path).substr(device->mount_path().size()));
+
+  if (const auto* log = ::rex::GetLoggerRaw(::rex::log::fs());
+      log && log->should_log(entry ? spdlog::level::trace : spdlog::level::debug)) [[unlikely]] {
+    SayResolved(path, normalized_path, had_symlink, *device, entry);
+  }
   return entry;
 }
 

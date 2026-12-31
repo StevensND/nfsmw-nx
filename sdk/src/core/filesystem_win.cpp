@@ -43,9 +43,19 @@ std::filesystem::path to_path(const std::u16string_view source) {
 namespace filesystem {
 
 std::filesystem::path GetExecutablePath() {
-  wchar_t* path;
-  auto error = _get_wpgmptr(&path);
-  return !error ? std::filesystem::path(path) : std::filesystem::path();
+  // Port 1302 (PES18-NX, JohnJames29, 2026-12-27): asked of Windows. _get_wpgmptr ends the program (an invalid parameter)
+  // where main is a narrow one, as the code generator's is: the C runtime then has no wide program name.
+  std::wstring path(512, L'\0');
+  for (;;) {
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+    if (length == 0) return {};
+    if (length < path.size()) {
+      path.resize(length);
+      return std::filesystem::path(path);
+    }
+    if (path.size() >= 32768) return {};  // (the longest path there is)
+    path.resize(path.size() * 2);
+  }
 }
 
 std::filesystem::path GetExecutableFolder() {

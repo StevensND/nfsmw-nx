@@ -70,6 +70,14 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
     REXSYS_ERROR("GPU plugin '{}' is not linked into this executable (only 'xenos' is)", name);
     return nullptr;
   }
+#if BANJO_SWITCH_NO_VULKAN
+  // Port 1491 (host code round, 2026-12-27): its only backend here is Vulkan, and this build has no Vulkan driver
+  // (switch_vulkan_stubs.c: every lookup is NULL), so SetupPresentation could only fail. Not called, the emulated GPU
+  // and glslang are not linked (2.3 MB of code, 1.2 MB of data); its keys stay (rexgpu-xenos is linked whole).
+  (void)backend;
+  REXSYS_ERROR("GPU plugin '{}' needs Vulkan, which this build does not have (REXGLUE_SWITCH_NVK OFF)", name);
+  return nullptr;
+#else
   uint32_t plugin_abi = rex_gpu_abi_version();
   if (plugin_abi != kGpuPluginAbiVersion) {
     REXSYS_ERROR("GPU plugin '{}' has ABI version {}, host expects {}", name, plugin_abi,
@@ -88,6 +96,7 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   }
   REXSYS_DEBUG("GPU plugin '{}' linked statically", name);
   return std::unique_ptr<IGraphicsSystem>(graphics_system);
+#endif
 }
 
 #else

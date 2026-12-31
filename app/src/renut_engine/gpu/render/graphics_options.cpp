@@ -3,16 +3,20 @@
  */
 #include "renut_engine/gpu/render/graphics_options.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <string>
 
 #include <rex/cvar.h>
+#include <rex/latched_switch.h>
 #include <rex/types.h>
 
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/guest/widescreen.h"
 #include "renut_engine/gpu/render/format.h"
+#include "renut_engine/gpu/render/half_target_rule.h"  // port 1190
 #include "renut_engine/gpu/render/offscreen_scale_rule.h"  // port 835
+#include "renut_engine/gpu/render/surfaces.h"  // port 1190: GameFrameLines
 #include "renut_engine/gpu/log.h"
 
 REXCVAR_DEFINE_STRING(renut_shadow_resolution, "Resolution", "Nuts&Bolts/Graphics",
@@ -138,8 +142,41 @@ REXCVAR_DEFINE_BOOL(renut_msaa_view_grid_scale, true, "Renut",
 REXCVAR_DEFINE_BOOL(pes13_offscreen_scale, false, "PES13",
                     "A target that is not shaped like the screen (16:9, at least 640x360) takes the shadow maps' scale "
                     "when that is not the resolution's (deko3d: 1x, the console's): the shadow pass's colour target and "
-                    "the crowd's atlases. false: the 3D's scale, as before. Read at each frame's latch, its targets "
+                    "the crowd's atlases; also a multisampled one narrower than the screen (port 2025: a cube face "
+                    "beside its levels). false: the 3D's scale, as before. Read at each frame's latch, its targets "
                     "made again when it changes");
+
+// Port 1068 (BAO-NX; asura-nx's tall shape, 2026-12-26): offscreen_scale_rule.h IsLutStrip.
+REXCVAR_DEFINE_BOOL(renut_lut_strips_1x, true, "Renut",
+                    "Port 1068: a colour target shaped like a strip of colour-grading slices (512x16, 1024x32, 16x512, 32x1024: at "
+                    "most 32 pixels one way, at least 256 the other) is drawn at the console's size at any render height: scaled, a "
+                    "slice's edge took texels of the one beside it (dark areas turned red below 720 lines). Nothing changes at 720. "
+                    "false: the 3D's scale (the tall shape alone at 1x with asura_renut_stacked_resolve_alias), as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1069 (Street12-NX v1.0.0, 2026-12-26): offscreen_scale_rule.h ShadowTakesSceneScale.
+REXCVAR_DEFINE_BOOL(renut_shadow_follows_scene, false, "Renut",
+                    "Port 1069, deko3d: the shadow maps (512, 768 or 1024 square D24S8, and the 512 square 16_16_FLOAT ones made "
+                    "from them) are drawn at the 3D's scale where that is above 720 lines, at the console's size below. Off: not the "
+                    "game's picture and more GPU time; for a game that draws a shadow map or probe with a colour target of the "
+                    "same size, which takes the 3D's scale and was cut to the depth's (FIFA Street docked). pes13_offscreen_scale is "
+                    "the other answer to that: the colour target at 1x. false: 1x, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1190 (mf2_nx, MasaGratoR, 2026-12-19, its mf2_drs_half_buffers_full; 2026-12-26).
+REXCVAR_DEFINE_BOOL(renut_half_targets_full, false, "Renut",
+                    "While the 3D is drawn below the console's own resolution (dynamic resolution, a low internal height), "
+                    "the targets of half its size, colour and depth (640x360 of a 720p game: ambient occlusion, blurs, "
+                    "half-size lights), stay at the console's size, as the smaller post-processing buffers already do: "
+                    "shaders that step a fixed number of their texels leave noise and a grid of squares when they are drawn "
+                    "smaller (Mafia II). Off: it costs GPU time, and only a game with such a pass needs it. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1270 (MPayne3-nx, maafeu, 2026-12-26): offscreen_scale_rule.h IsSquareDepth.
+REXCVAR_DEFINE_BOOL(renut_square_depth_1x, false, "Renut",
+                    "Port 1270, deko3d: every square depth target is drawn at the console's size at any render height, not only the "
+                    "shadow maps the list knows (D24S8 at 512, 768 or 1024): Max Payne 3's 800x800 D24FS8 maps, and its 512x512 one "
+                    "under a 16_16_FLOAT target of that size that stays at 1x (scaled, that pass was cut to the depth's size). Off: a "
+                    "game that draws a square colour target at the 3D's scale with such a depth would have it cut above 720 lines. "
+                    "Nothing changes at 720. false: the 3D's scale, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace renut::gpu {
 
@@ -174,8 +211,7 @@ bool IsAmbientOcclusion(const d3d::SurfaceDesc &desc, u32 width, u32 height) {
 // the screen; rendered at a higher scale, the buffers keep detail those taps
 // step over, so edges come out as ghost copies rather than blurred.
 bool IsPostProcessBuffer(const d3d::SurfaceDesc &desc, u32 width, u32 height) {
-  return !d3d::IsDepthFormat(desc.Format) && width * 4 <= GuestScreenWidth() &&
-         height * 4 <= kGuestScreenHeight;
+  return height * 4 <= kGuestScreenHeight && !d3d::IsDepthFormat(desc.Format) && width * 4 <= GuestScreenWidth();
 }
 
 // Half the screen or less, single-sampled, 8_8_8_8: the bloom's bright pass
@@ -183,9 +219,8 @@ bool IsPostProcessBuffer(const d3d::SurfaceDesc &desc, u32 width, u32 height) {
 bool IsLowPrecisionPostTarget(const d3d::SurfaceDesc &desc) {
   const u32 width = d3d::SurfaceWidth(desc.Size);
   const u32 height = d3d::SurfaceHeight(desc.Size);
-  return !d3d::IsDepthFormat(desc.Format) && ((u32(desc.SurfaceInfo) >> 16) & 3) == 0 &&
-         width * 2 <= GuestScreenWidth() && height * 2 <= kGuestScreenHeight &&
-         GpuColorFormat((u32(desc.ColorInfo) >> 16) & 0xF) == GpuColorFormat::Fmt8_8_8_8;
+  return height * 2 <= kGuestScreenHeight && !d3d::IsDepthFormat(desc.Format) && ((u32(desc.SurfaceInfo) >> 16) & 3) == 0 &&
+         GpuColorFormat((u32(desc.ColorInfo) >> 16) & 0xF) == GpuColorFormat::Fmt8_8_8_8 && width * 2 <= GuestScreenWidth();
 }
 
 // The options as LatchGraphicsOptionsLocked last read them: the draw path
@@ -201,17 +236,49 @@ struct Latched {
 };
 Latched g_latched;
 
+// Port 1439 (host code round, 2026-12-27): SurfaceRenderScale's own keys, all read at start only: together at its first call
+// (each was a static with a guard of its own, five of them on the way of every surface looked up). Under the video lock.
+struct ScaleKeys {
+  bool read = false;
+  bool grid_scale = false, shadow_follows_scene = false, half_targets_full = false;
+  bool lut_targets_1x = false, lut_strips_1x = false, square_depth_1x = false;
+};
+ScaleKeys g_scale_keys;
+[[gnu::noinline, gnu::cold]] void ReadScaleKeys() {
+  g_scale_keys.grid_scale = REXCVAR_GET(renut_msaa_view_grid_scale);
+  g_scale_keys.shadow_follows_scene = REXCVAR_GET(renut_shadow_follows_scene);
+  g_scale_keys.half_targets_full = REXCVAR_GET(renut_half_targets_full);
+  g_scale_keys.lut_targets_1x = REXCVAR_QUERY(bool, asura_renut_stacked_resolve_alias);
+  g_scale_keys.lut_strips_1x = REXCVAR_GET(renut_lut_strips_1x);
+  g_scale_keys.square_depth_1x = REXCVAR_GET(renut_square_depth_1x);
+  g_scale_keys.read = true;
+}
+[[gnu::noinline, gnu::cold]] RenderScale OffscreenAtShadowScale(u32 width, u32 height, bool depth) {
+  static uint32_t logged = 0;
+  if (logged++ < 32)
+    RGPU_INFO("[pes13] target {}x{} ({}) at the shadow maps' scale {:.3g}x (pes13_offscreen_scale)", width, height,
+              depth ? "depth" : "colour", g_latched.shadow_scale.Factor());
+  return g_latched.shadow_scale;
+}
+
 } // namespace
+
+uint32_t g_min_anisotropy = 1;
+
+// Port 1699 (host code round, 2026-12-27): atoi, for a text of one or two digits ("4", "16") without the C library's strtol, once a frame.
+[[gnu::always_inline]] static inline int SmallNumber(const std::string &text) {
+  const size_t n = text.size();
+  const uint32_t a = n ? uint32_t(uint8_t(text[0])) - '0' : 10, b = n == 2 ? uint32_t(uint8_t(text[1])) - '0' : 10;
+  if (n == 1 && a < 10)
+    return int(a);
+  if (n == 2 && a < 10 && b < 10)
+    return int(a * 10 + b);
+  return std::atoi(text.c_str());
+}
 
 bool LatchGraphicsOptionsLocked() {
   static bool latched_once = false;  // port 458: the first latch is not a change
   const Latched before = g_latched;
-  const std::string &shadows = REXCVAR_GET(renut_shadow_resolution);
-  g_latched.shadow_follows_resolution = shadows == "Resolution" || shadows.empty();
-  g_latched.shadow_scale = {};
-  if (!g_latched.shadow_follows_resolution)
-    RenderScale::FromRatio(uint32_t(std::atoi(shadows.c_str())), 1, g_latched.shadow_scale);
-  g_latched.full_ambient_occlusion = REXCVAR_GET(renut_ambient_occlusion) == "Full";
   // banjo-nx (2026-10-18): deko3d draws every target at the console's scale (its shaders are made for 1x, pass scale1
   // of tools/deko3d_glsl_opt.py): shadow maps follow the resolution (1x) and the ambient occlusion is the game's.
   // banjo-nx (2026-10-21, internal resolution): the 3D image at 648p or 900p (and the menus at 1080p docked): the shadow
@@ -220,9 +287,17 @@ bool LatchGraphicsOptionsLocked() {
     g_latched.shadow_follows_resolution = false;
     g_latched.shadow_scale = {};
     g_latched.full_ambient_occlusion = false;
+  } else {  // (port 1699: the two texts are read where they count)
+    const std::string &shadows = REXCVAR_GET(renut_shadow_resolution);
+    g_latched.shadow_follows_resolution = shadows == "Resolution" || shadows.empty();
+    g_latched.shadow_scale = {};
+    if (!g_latched.shadow_follows_resolution)
+      RenderScale::FromRatio(uint32_t(std::atoi(shadows.c_str())), 1, g_latched.shadow_scale);
+    g_latched.full_ambient_occlusion = REXCVAR_GET(renut_ambient_occlusion) == "Full";
   }
-  const int anisotropy = std::atoi(REXCVAR_GET(renut_anisotropic_filtering).c_str());
+  const int anisotropy = SmallNumber(REXCVAR_GET(renut_anisotropic_filtering));
   g_latched.min_anisotropy = anisotropy >= 2 ? uint32_t(anisotropy) : 1;
+  g_min_anisotropy = g_latched.min_anisotropy;  // port 1438: read in line (graphics_options.h)
   g_latched.high_precision_post = REXCVAR_GET(renut_post_process_precision) != "Game";
   g_latched.offscreen_scale = REXCVAR_GET(pes13_offscreen_scale);
   if (latched_once && before.offscreen_scale != g_latched.offscreen_scale)
@@ -238,43 +313,53 @@ bool LatchGraphicsOptionsLocked() {
   return changed;
 }
 
+// Port 1429 (host code round, 2026-12-27): the one use of Times out of line.
+[[gnu::cold, gnu::noinline]] static RenderScale TwiceScale(RenderScale scale) { return scale.Times(2); }
+
 RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolution) {
   const u32 width = d3d::SurfaceWidth(desc.Size);
   const u32 height = d3d::SurfaceHeight(desc.Size);
+  if (!g_scale_keys.read) [[unlikely]]
+    ReadScaleKeys();
+  const ScaleKeys &keys = g_scale_keys;
   if (const u32 msaa = (u32(desc.SurfaceInfo) >> 16) & 3) {
     // Port 598 (BigTheftNX-4's LU1): SampleGridAliasLocked keys the grid's single-sampled target on the scale code, and
     // the post-processing buffers stay at 1x: a view over one (GTA IV's 160x90 and 20x20 luminance views over its
     // 320x180 and 80x45 targets) at the scene's code (4 or 6 below / above 720 lines) never found it. The grid: 2x2
     // pixels a pixel at 4x (msaa 2), 1x2 at 2x (msaa 1), as SampleGridAliasLocked reads the pitch. At code 0 a no-op.
-    static const bool grid_scale = REXCVAR_GET(renut_msaa_view_grid_scale);
-    if (grid_scale && msaa <= 2 && IsPostProcessBuffer(desc, msaa == 2 ? width * 2 : width, height * 2))
+    if (keys.grid_scale && msaa <= 2 && IsPostProcessBuffer(desc, msaa == 2 ? width * 2 : width, height * 2))
       return {};
+    if (g_latched.offscreen_scale && !g_latched.shadow_follows_resolution && IsOffscreenMultisampled(width, height, GuestScreenWidth()) &&
+        !(IsDeko3D() && ShadowTakesSceneScale(keys.shadow_follows_scene, RenderScale::kNumerators[resolution.code],
+                                              RenderScale::kDenominators[resolution.code]))) [[unlikely]]  // port 2025
+      return OffscreenAtShadowScale(width, height, d3d::IsDepthFormat(desc.Format));
     return resolution;  // multisampled: the scene's
   }
+  const bool depth = d3d::IsDepthFormat(desc.Format);
+  // Port 1069 (Street12-NX, 2026-12-26, renut_shadow_follows_scene): with the scene at more than 1x, the shadow maps too.
+  const bool shadow_at_scene = IsDeko3D() && ShadowTakesSceneScale(keys.shadow_follows_scene, RenderScale::kNumerators[resolution.code],
+                                                                   RenderScale::kDenominators[resolution.code]);
   if (IsShadowMap(desc, width, height))
-    return g_latched.shadow_follows_resolution ? resolution : g_latched.shadow_scale;
+    return g_latched.shadow_follows_resolution || shadow_at_scene ? resolution : g_latched.shadow_scale;
   // Port 835 (pes13-nx, 2026-12-11): targets not shaped like the screen (pes13_offscreen_scale above).
-  if (g_latched.offscreen_scale && !g_latched.shadow_follows_resolution && !IsScreenShaped(width, height)) {
-    static uint32_t logged = 0;
-    if (logged++ < 32)
-      RGPU_INFO("[pes13] target {}x{} ({}) at the shadow maps' scale {:.3g}x (pes13_offscreen_scale)", width, height,
-                d3d::IsDepthFormat(desc.Format) ? "depth" : "colour", g_latched.shadow_scale.Factor());
-    return g_latched.shadow_scale;
-  }
-  if (g_latched.full_ambient_occlusion && IsAmbientOcclusion(desc, width, height))
-    return resolution.Times(2);
-  if (IsPostProcessBuffer(desc, width, height))
-    return {};  // the console's
+  if (g_latched.offscreen_scale && !shadow_at_scene && !g_latched.shadow_follows_resolution && !IsScreenShaped(width, height)) [[unlikely]]
+    return OffscreenAtShadowScale(width, height, depth);
+  if (g_latched.full_ambient_occlusion && IsAmbientOcclusion(desc, width, height)) [[unlikely]]
+    return TwiceScale(resolution);
+  // A quarter of the screen or less: IsPostProcessBuffer (colour), the console's; and on deko3d a depth target of that size too
+  // (banjo-nx, 2026-10-21, package 36z2: a 128x128 one at 0.9x under its 128x128 colour target at 1x cut its draws to 115x115,
+  // console log of 36z: ten draws a frame).
+  if (height * 4 <= kGuestScreenHeight && (!depth || IsDeko3D()) && width * 4 <= GuestScreenWidth())
+    return {};
+  // Port 1190 (mf2_nx, renut_half_targets_full above).
+  if (keys.half_targets_full && resolution.Factor() < 1.0f && IsHalfFrameTarget(width, height, uint32_t(GameFrameLines())))
+    return {};
   // asura-nx (asura_renut_stacked_resolve_alias, textures.cpp): colour-grading LUT targets (e.g. UE3 16x512 tiled
   // stacked-slice resolve target) kept at exact 1x guest texels so the stacked 2D array slice copies align 1:1.
-  static const bool lut_targets_1x = REXCVAR_QUERY(bool, asura_renut_stacked_resolve_alias);
-  if (lut_targets_1x && !d3d::IsDepthFormat(desc.Format) && width <= 32 && height >= 256)
+  if (!depth && ((keys.lut_targets_1x && width <= 32 && height >= 256) || (keys.lut_strips_1x && IsLutStrip(width, height))))
     return {};
-  // banjo-nx (2026-10-21, package 36z2): a depth target of a quarter of the screen or less goes with the colour targets
-  // of that size (the post-processing buffers' rule, which takes colour only): a 128x128 one at 0.9x under its 128x128
-  // colour target at 1x cut its draws to 115x115 (console log of 36z: ten draws a frame).
-  if (IsDeko3D() && d3d::IsDepthFormat(desc.Format) && width * 4 <= GuestScreenWidth() &&
-      height * 4 <= kGuestScreenHeight)
+  // Port 1270 (MPayne3-nx, 2026-12-26): unless the shadow maps go with the scene (port 1069 and the latch above).
+  if (IsDeko3D() && !shadow_at_scene && !g_latched.shadow_follows_resolution && IsSquareDepth(keys.square_depth_1x, depth, width, height))
     return {};
   return resolution;
 }
@@ -289,11 +374,10 @@ plume::RenderFormat SurfaceColorFormat(const d3d::SurfaceDesc &desc) {
 
 // rr6-nx (2026-11-22): banjo_renut_dynamic_resolution, set in a toml, sets both modes' keys that the toml does not set
 // (once, at the first call: the renderer's first latch).
-static void DynamicLegacyOnce() {
-  static bool done = false;
-  if (done)
-    return;
-  done = true;
+// (port 1439: the test in line, the work apart)
+static bool g_dynamic_legacy_done = false;
+[[gnu::noinline, gnu::cold]] static void TakeDynamicLegacy() {
+  g_dynamic_legacy_done = true;
   if (rex::cvar::GetFlagSource("banjo_renut_dynamic_resolution") == rex::cvar::Source::kDefault)
     return;
   const char *on = REXCVAR_GET(banjo_renut_dynamic_resolution) ? "true" : "false";
@@ -303,7 +387,8 @@ static void DynamicLegacyOnce() {
   }
 }
 bool DynamicModeOn(bool docked) {
-  DynamicLegacyOnce();
+  if (!g_dynamic_legacy_done) [[unlikely]]
+    TakeDynamicLegacy();
   return docked ? REXCVAR_GET(banjo_renut_dynamic_resolution_docked)
                 : REXCVAR_GET(banjo_renut_dynamic_resolution_handheld);
 }
@@ -343,10 +428,6 @@ int32_t DynamicStepLines(bool docked) {  // sasrt-nx (2026-11-09): sasrt_dynamic
 uint32_t AnisotropyCap() {
   static const int value = int(REXCVAR_GET(banjo_renut_anisotropy_cap));
   return value > 0 ? uint32_t(value) : 0u;
-}
-
-uint32_t MinAnisotropy() {
-  return g_latched.min_anisotropy;
 }
 
 } // namespace renut::gpu

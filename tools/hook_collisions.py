@@ -17,7 +17,7 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOOK = re.compile(r'\b(REX_HOOK_RAW|REX_HOOK|REX_FUNC|BANJO_RENUT_\w*HOOK\w*|BANJO_HOT_HOOK\w*|BANJO_D3D_CENSUS\w*'
+HOOK = re.compile(r'\b(REX_HOOK_RAW|REX_HOOK|REX_FUNC|(?:BANJO_)?RENUT_\w*HOOK\w*|BANJO_HOT_HOOK\w*|BANJO_D3D_CENSUS\w*'
                   r'|BANJO_RENUT_YIELD_SHARED)\s*\(\s*(?:__imp__)?sub_([0-9A-Fa-f]{8})')
 EXTERN = re.compile(r'\bREX_EXTERN\s*\(\s*__imp__sub_([0-9A-Fa-f]{8})')
 

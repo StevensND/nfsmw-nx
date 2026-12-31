@@ -85,18 +85,22 @@ void WildcardEngine::PreparePattern(const std::string_view pattern_in) {
     }
   }
 
+  // Port 1505 (host code round, 2026-12-27): a rule made in the list, in one place (a copy of the text and a rule beside it
+  // before, three times).
+  const auto add = [this](std::string_view text, const WildcardFlags& with) __attribute__((noinline)) {
+    rules_.emplace_back(text, with);
+  };
   WildcardFlags flags(WildcardFlags::FIRST);
   size_t n = 0;
   size_t last = 0;
   while ((n = pattern.find_first_of("*?", last)) != pattern.npos) {
     if (last != n) {
-      std::string str_str(pattern.substr(last, n - last));
-      rules_.push_back(WildcardRule(str_str, flags));
+      add(pattern.substr(last, n - last), flags);
     }
     if (pattern[n] == '?') {
       auto end = pattern.find_first_not_of('?', n + 1);
       auto count = end == pattern.npos ? (pattern.size() - n) : (end - n);
-      rules_.push_back(WildcardRule(pattern.substr(n, count), WildcardFlags::ANY));
+      add(pattern.substr(n, count), WildcardFlags::ANY);
       last = n + count;
     } else if (pattern[n] == '*') {
       last = n + 1;
@@ -106,9 +110,7 @@ void WildcardEngine::PreparePattern(const std::string_view pattern_in) {
     flags = WildcardFlags();
   }
   if (last != pattern.size()) {
-    std::string str_str(pattern.substr(last));
-    rules_.push_back(
-        WildcardRule(str_str, last ? WildcardFlags::LAST : WildcardFlags::FIRST_AND_LAST));
+    add(pattern.substr(last), last ? WildcardFlags::LAST : WildcardFlags::FIRST_AND_LAST);
   }
 }
 

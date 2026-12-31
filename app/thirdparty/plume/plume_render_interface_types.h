@@ -295,7 +295,10 @@ namespace plume {
         SRC1_COLOR,
         INV_SRC1_COLOR,
         SRC1_ALPHA,
-        INV_SRC1_ALPHA
+        INV_SRC1_ALPHA,
+        // Port 1104: the blend constant's alpha, for the colour as well (Vulkan and deko3d; D3D12 needs an optional feature).
+        CONSTANT_ALPHA,
+        INV_CONSTANT_ALPHA
     };
 
     enum class RenderBlendOperation {
@@ -962,6 +965,9 @@ namespace plume {
         RenderHeapType heapType = RenderHeapType::UNKNOWN;
         RenderBufferFlags flags = RenderBufferFlag::NONE;
         bool committed = false;
+        // Port 1269 (MPayne3-nx, maafeu, 2026-12-26): an upload buffer the CPU fills: the GPU never writes it and reads only what
+        // the CPU wrote, so the back end need not zero its memory (deko3d; the others take no notice).
+        bool cpuFilled = false;
 
         RenderBufferDesc() = default;
 

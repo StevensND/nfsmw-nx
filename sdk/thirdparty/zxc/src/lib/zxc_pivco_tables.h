@@ -44,6 +44,12 @@
 #endif
 
 extern ZXC_HIDDEN const uint8_t zxc_pivco_idxa_u8[256][8];
+#ifdef RENUT_ZXC_SMALL
+// Port 1923 (host code round, 2026-12-28): made of the table above by the first context (18 KB less in the program): zxc_pivco_tables.c.
+extern ZXC_HIDDEN uint8_t zxc_pivco_idxb_pre[9][256][8];
+ZXC_HIDDEN void zxc_pivco_make_idxb(void);
+#else
 extern ZXC_HIDDEN const uint8_t zxc_pivco_idxb_pre[9][256][8];
+#endif
 
 #endif /* ZXC_PIVCO_TABLES_H */

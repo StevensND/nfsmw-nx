@@ -6,14 +6,21 @@
 //                        the order of the console's user list (libnx accountListAllUsers). Switch only.
 //   gamer_picture_file   an image file (PNG or JPEG, at most 4096 x 4096) used instead of a Switch user's icon; on the
 //                        PC the only source.
-// The icon is the account service's JPEG (256 x 256), decoded by stb_image (a static JPEG / PNG-only copy here: the
-// SDK's own is PNG-only) and scaled to the game's tile (64 x 64) by area averaging; made once (both keys are read at
+//   Port 1033 (tekken6-nx, 2026-12-26): profile.png, profile.jpg or profile.jpeg beside the program comes next
+//                        (gamer_picture_beside_exe): the player's own picture without a toml. A picture that cannot be
+//                        read gives way to the next source; the middle square of one that is not square is used.
+// The icon is the account service's JPEG (256 x 256), decoded by the SDK's stb_image (rex/ui/image_decode.h; port
+// 1504: there was a second copy here) and scaled to the game's tile (64 x 64) by area averaging; made once (both keys are read at
 // start). The SDK side is rex/system/xam/gamer_picture.h. Poker Smash's game-menu row (Settings: Gamer picture, the
 // console's users by nickname) is not taken: game_menu.h's SetGameMenuRows is the one slot a game's own rows use, and
 // the row's text has no translations.
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/system/xam/gamer_picture.h>
+#include <rex/ui/image_decode.h>  // port 1504
+
+#include "gamer_picture_rule.h"  // port 1033
 
 #include <algorithm>
 #include <cstdint>
@@ -22,24 +29,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-
-#define STB_IMAGE_STATIC
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
-#define STBI_ONLY_PNG
-#define STBI_NO_STDIO
-#define STBI_NO_HDR
-#define STBI_NO_LINEAR
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
-#pragma GCC diagnostic ignored "-Wsign-compare"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-#endif
-#include "../../sdk/thirdparty/stb/stb_image.h"
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
 
 #if REX_PLATFORM_SWITCH
 #include <switch.h>
@@ -55,6 +44,10 @@ REXCVAR_DEFINE_STRING(gamer_picture_file, "", "Profile",
                       "An image file (PNG or JPEG, at most 4096 x 4096) for the gamer picture in place of a Switch "
                       "user's icon (on the PC the only source); empty: none. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(gamer_picture_beside_exe, true, "Profile",
+                    "profile.png, profile.jpg or profile.jpeg beside the program is the gamer picture when there is one (after "
+                    "gamer_picture_file, before a Switch user's icon). false: not looked for, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
 
@@ -68,18 +61,7 @@ struct Picture {
 bool Decode(const std::vector<uint8_t>& bytes, Picture& out) {
   if (bytes.empty() || bytes.size() > size_t(16) << 20)
     return false;
-  int w = 0, h = 0, n = 0;
-  if (!stbi_info_from_memory(bytes.data(), int(bytes.size()), &w, &h, &n) || w <= 0 || h <= 0 || w > kMaxSide ||
-      h > kMaxSide)
-    return false;
-  stbi_uc* pixels = stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &n, 4);
-  if (!pixels)
-    return false;
-  out.width = w;
-  out.height = h;
-  out.rgba.assign(pixels, pixels + size_t(w) * h * 4);
-  stbi_image_free(pixels);
-  return true;
+  return rex::ui::DecodePictureRGBA(bytes.data(), bytes.size(), kMaxSide, out.width, out.height, out.rgba);
 }
 
 bool ReadFile(const std::string& path, std::vector<uint8_t>& bytes) {
@@ -132,28 +114,34 @@ bool SwitchUserIcon(int index, std::vector<uint8_t>& jpeg, std::string& nickname
 const Picture& CurrentPicture() {
   static const Picture picture = [] {
     Picture p;
-    const std::string file = REXCVAR_GET(gamer_picture_file);
-    const int user = REXCVAR_GET(gamer_picture_user);
     std::vector<uint8_t> bytes;
-    std::string what;
-    bool read = false;
-    if (!file.empty()) {
-      what = "file " + file;
-      read = ReadFile(file, bytes);
-    } else if (user >= 0) {
-      what = "user " + std::to_string(user);
+    // Port 1033 (tekken6-nx): the first source that gives a picture.
+    const auto take = [&](bool read, const std::string& what) {
+      if (!read || !Decode(bytes, p)) {
+        REXLOG_WARN("[gamer picture] {}: no picture (PNG or JPEG, at most {} x {})", what, kMaxSide, kMaxSide);
+        p = Picture{};
+        return false;
+      }
+      REXLOG_INFO("[gamer picture] {}: {}x{}", what, p.width, p.height);
+      renut::CropToSquare(p.width, p.height, p.rgba);
+      return true;
+    };
+    if (const std::string file = REXCVAR_GET(gamer_picture_file);
+        !file.empty() && take(ReadFile(file, bytes), "file " + file))
+      return p;
+    if (REXCVAR_GET(gamer_picture_beside_exe)) {
+      for (const char* name : {"profile.png", "profile.jpg", "profile.jpeg"}) {
+        if (ReadFile((rex::filesystem::GetExecutableFolder() / name).string(), bytes) && take(true, name))
+          return p;
+      }
+    }
+    if (const int user = REXCVAR_GET(gamer_picture_user); user >= 0) {
 #if REX_PLATFORM_SWITCH
       std::string nickname;
-      read = SwitchUserIcon(user, bytes, nickname);
-      what = "the console's user " + std::to_string(user) + " (" + nickname + ")";
+      const bool read = SwitchUserIcon(user, bytes, nickname);
+      take(read, "the console's user " + std::to_string(user));
 #endif
-    } else {
-      return p;  // both keys off: no picture, no log line
     }
-    if (read && Decode(bytes, p))
-      REXLOG_INFO("[gamer picture] {}: {}x{} (gamer_picture_user / gamer_picture_file)", what, p.width, p.height);
-    else
-      REXLOG_INFO("[gamer picture] {}: no picture (the white square)", what);
     return p;
   }();
   return picture;

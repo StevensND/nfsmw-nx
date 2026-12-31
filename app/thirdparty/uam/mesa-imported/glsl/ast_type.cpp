@@ -23,6 +23,7 @@
 
 #include "ast.h"
 
+#ifndef UAM_NO_DUMP
 void
 ast_type_specifier::print(void) const
 {
@@ -36,6 +37,7 @@ ast_type_specifier::print(void) const
       array_specifier->print();
    }
 }
+#endif
 
 bool
 ast_fully_specified_type::has_qualifiers(_mesa_glsl_parse_state *state) const

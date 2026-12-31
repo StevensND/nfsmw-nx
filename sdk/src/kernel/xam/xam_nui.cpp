@@ -21,19 +21,24 @@ namespace xam {
 
 extern std::atomic<int> xam_dialogs_shown_;
 
+// Port 1222: four words. This cleared six, so the eight bytes behind the caller's structure too (Xenia Canary's note on the
+// console's own function: it writes the camera's, the motor's and the microphone's status and the bits).
 struct X_NUI_DEVICE_STATUS {
-  rex::be<uint32_t> unk0;
-  rex::be<uint32_t> unk1;
-  rex::be<uint32_t> unk2;
+  rex::be<uint32_t> camera_status;
+  rex::be<uint32_t> tilt_status;
+  rex::be<uint32_t> mic_status;
   rex::be<uint32_t> status;
-  rex::be<uint32_t> unk4;
-  rex::be<uint32_t> unk5;
 };
-static_assert(sizeof(X_NUI_DEVICE_STATUS) == 24, "Size matters");
+static_assert(sizeof(X_NUI_DEVICE_STATUS) == 16, "Size matters");
 
-void XamNuiGetDeviceStatus_entry(ppc_ptr_t<X_NUI_DEVICE_STATUS> status_ptr) {
-  status_ptr.Zero();
-  status_ptr->status = 0;  // Not connected.
+// Port 1222 (fh1-nx, KazekiKitten, 2026-12-26): it answered nothing, so r3 kept the pointer, which a title takes for a
+// success code. Without a Kinect the console answers 0xC0050006 (Xenia Canary too).
+u32 XamNuiGetDeviceStatus_entry(ppc_ptr_t<X_NUI_DEVICE_STATUS> status_ptr) {
+  if (status_ptr) {
+    status_ptr.Zero();
+    status_ptr->status = 0;  // Not connected.
+  }
+  return 0xC0050006;
 }
 
 u32 XamShowNuiTroubleshooterUI_entry(u32 unk1, u32 unk2, u32 unk3) {

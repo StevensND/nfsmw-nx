@@ -2,6 +2,7 @@
 
 #include "profiler/profiler.h"
 
+#include <rex/cold_sort.h>  // port 1499
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <thread>  // port 1167
 
 #include "renut_engine/perf/frame_stats.h"  // port 53: the limiter's sleep is a game-thread wait
 
@@ -26,7 +28,8 @@
 REXCVAR_DEFINE_BOOL(banjo_show_profiler, false, "Nuts&Bolts/Profiler",
     "Show the CPU/GPU profiler window (Unleashed's F1 profiler; F5 toggles it on PC).");
 // banjo-nx (2026-10-21, the user's request: off in every config): reNut's FPS counter in the top-left corner (F1 on PC).
-REXCVAR_DEFINE_BOOL(banjo_show_fps, true, "Nuts&Bolts/Profiler",
+REXCVAR_DEFINE_BOOL(banjo_show_fps, false,  // (port 1970: true until then, for a port that did not say)
+    "Nuts&Bolts/Profiler",
     "Show reNut's FPS counter (frames per second, CPU and GPU ms) in the top-left corner (F1 toggles it on PC). Read "
     "at start.");
 REXCVAR_DEFINE_BOOL(banjo_cpu_profiler, false, "Nuts&Bolts/Profiler",
@@ -75,6 +78,16 @@ REXCVAR_DEFINE_INT32(mua2_blank_frames_dump_seconds, 0, "Nuts&Bolts/Profiler",
     .range(0, 60)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 1167 (kanelynch-nx and spongebob-nx, iqbalriz, 2026-12-26): their wait dump by the clock. The blank-frame dump
+// above needs a Swap, the stall watchdog the Switch: a PC build that hangs before its first frame had neither.
+REXCVAR_DEFINE_INT32(renut_wait_dump_s, 0, "Renut/Diagnostics",
+    "Every N seconds the log lists the guest threads blocked in a wait: the object, for how long, the guest callers, who "
+    "set it last and whether that was after the wait began, and the critical sections waited for with their owners. For a "
+    "game that hangs at the start (PC and Switch). 0 (default): off, for the wait registry it turns on costs a little on "
+    "every wait. Read at start")
+    .range(0, 600)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 extern "C" size_t RexGuestCallChains(char* out, size_t cap);
 namespace banjo::renut_gpu {
 extern uint64_t g_ab_draws;  // every draw so far (banjo_renut_tuning.h; the render thread counts them)
@@ -105,6 +118,52 @@ std::atomic<bool> g_mainRegistered{false};
 std::mutex g_infoMutex;
 std::string g_api = "ReXGlue Xenos emulation";
 std::string g_device;
+
+// The guest waits blocked now, oldest first, a line each: the object, for how long, who waits (the guest LR and the
+// callers above it, where the stack has them) and whether the object was set since the wait began. mua2-nx's dump
+// (port 942); a function since port 1167, which writes it by the clock too.
+std::string BlockedWaits(const char* tag, size_t& count) {
+  namespace wr = rex::system::waitreg;
+  std::array<wr::WaitView, 128> waits;
+  const size_t n = count = wr::CopyWaits(waits.data(), waits.size());
+  rex::ColdSort(waits.begin(), waits.begin() + n,
+            [](const wr::WaitView& a, const wr::WaitView& b) { return a.since_ns < b.since_ns; });
+  const uint64_t now_ns = wr::NowNs();
+  std::string out;
+  for (size_t i = 0; i < n; ++i) {
+    const wr::WaitView& w = waits[i];
+    const wr::SignalView s = wr::FindSignal(w.handle);
+    // The threads: the log's [tNNN] on the PC, libnx's handles on the Switch (banjo_profiler.log names them).
+    out += fmt::format(
+        "[{}]   t{} waits on 0x{:08X} (type {}, kind {}, {} objects, timeout {} ms) for {:.1f} s; guest LR "
+        "{:08X}, callers {:08X} {:08X} {:08X} {:08X}; last set by t{}; {}\n",
+        tag, w.host_thread, w.handle, w.object_type, w.kind, w.count, w.timeout_ms,
+        now_ns > w.since_ns ? double(now_ns - w.since_ns) / 1e9 : 0.0, w.guest[0], w.guest[1], w.guest[2],
+        w.guest[3], w.guest[4], s.last_setter,
+        !s.seen ? std::string("never set or released since the start")
+                : fmt::format("set or released {} times, the last {:.1f} s ago ({} the wait began), reset {} times",
+                              s.sets, now_ns > s.last_set_ns ? double(now_ns - s.last_set_ns) / 1e9 : 0.0,
+                              s.last_set_ns > w.since_ns ? "AFTER" : "before", s.resets));
+  }
+  return out;
+}
+
+// Port 1167 (renut_wait_dump_s): on a thread of its own, which ends with the process.
+void StartWaitDump(int32_t every) {
+  rex::system::waitreg::TurnOn(true, true);
+  // Port 1770 (svr2007-nx's finding, 2026-12-27): kept, not detached: the Switch's toolchain has no pthread_detach, so detach() throws
+  // there and the game ended at its start with renut_wait_dump_s set (as ports 284 and 537 found for two other threads).
+  new std::thread([every] {
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::seconds(every));
+      size_t n = 0;
+      const std::string waits = BlockedWaits("waits", n);
+      const std::string sections = rex::system::waitreg::DescribeCritSecWaits();
+      REXLOG_INFO("[waits] guest waits blocked now: {}; file reads so far {}\n{}{}", n,
+                  rex::system::waitreg::FileReads(), waits, sections);
+    }
+  });
+}
 
 }  // namespace
 
@@ -150,78 +209,73 @@ void RecordHostPresent() {
 
 // blur-nx (2026-11-18): when a Present hook last gave a boundary (FrameBoundaryAtSwap stands aside for a second).
 static std::atomic<int64_t> g_presentBoundaryNs{0};
-void FrameBoundaryAtSwap() {
-  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+static int64_t NsOf(Clock::time_point at) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
+}
+static void BoundaryAt(Clock::time_point now);
+void FrameBoundaryAtSwap(Clock::time_point now) {
   const int64_t present = g_presentBoundaryNs.load(std::memory_order_relaxed);
-  if (present != 0 && now - present < 1'000'000'000)
-    return;
-  FrameBoundary();
-  g_presentBoundaryNs.store(0, std::memory_order_relaxed);  // FrameBoundary marked it as a Present's: not one
+  if (present != 0) [[unlikely]] {
+    if (NsOf(now) - present < 1'000'000'000)
+      return;
+    g_presentBoundaryNs.store(0, std::memory_order_relaxed);
+  }
+  BoundaryAt(now);
+}
+
+// mua2-nx (2026-12-08): frames with no draw (see mua2_blank_frames_dump_seconds). The render thread counts the draws
+// a frame or two behind, so only a whole stretch of seconds with none counts. Only the Swap thread runs this. Returns
+// whether such a stretch is on. (Port 1509, host code round, 2026-12-27: a cold function of its own; it lay in the middle
+// of what runs every frame, 2 KB of log lines, and is off by default.)
+[[gnu::cold, gnu::noinline]] static bool BlankFrame(Clock::time_point now, int32_t blank_s) {
+  bool blank = false;
+  static uint64_t last_draws = 0;
+  static Clock::time_point last_drawn{};
+  static bool dumped = false;
+  const uint64_t draws = reinterpret_cast<const volatile uint64_t&>(banjo::renut_gpu::g_ab_draws);
+  if (draws != last_draws) {
+    if (dumped)
+      REXLOG_INFO("[blank] frames draw again after {:.1f} s with no draw",
+                  std::chrono::duration<double>(now - last_drawn).count());
+    last_draws = draws;
+    last_drawn = now;
+    dumped = false;
+  } else if (last_drawn != Clock::time_point{} && now - last_drawn >= std::chrono::seconds(blank_s)) {
+    blank = true;
+    if (!dumped) {
+      dumped = true;
+      static char chains[16384];
+      const size_t len = RexGuestCallChains(chains, sizeof(chains));
+      REXLOG_WARN("[blank] {:.1f} s of frames with no draw (Swap on this thread); every guest thread's call chain "
+                  "(r1, then each frame's saved lr):\n{}",
+                  std::chrono::duration<double>(now - last_drawn).count(), len ? chains : "(none)");
+      size_t n = 0;
+      const std::string out = BlockedWaits("blank", n);
+      REXLOG_WARN("[blank] guest waits blocked now: {}; file reads so far {}\n{}", n,
+                  rex::system::waitreg::FileReads(), out);
+    }
+  }
+  return blank;
 }
 
 void FrameBoundary() {
   const auto now = Clock::now();
-  g_presentBoundaryNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
-                            std::memory_order_relaxed);
+  g_presentBoundaryNs.store(NsOf(now), std::memory_order_relaxed);
+  BoundaryAt(now);
+}
+
+static void BoundaryAt(Clock::time_point now) {
   if (g_lastFrame != Clock::time_point{}) {
     Store(Series::kApplication, std::chrono::duration<double, std::milli>(now - g_lastFrame).count());
   }
   g_lastFrame = now;
 
-  // mua2-nx (2026-12-08): frames with no draw (see mua2_blank_frames_dump_seconds). The render thread counts the draws
-  // a frame or two behind, so only a whole stretch of seconds with none counts. Only the Swap thread runs this.
-  bool blank = false;
-  if (static const int32_t blank_s = REXCVAR_GET(mua2_blank_frames_dump_seconds); blank_s > 0) {
-    static uint64_t last_draws = 0;
-    static Clock::time_point last_drawn{};
-    static bool dumped = false;
-    const uint64_t draws = reinterpret_cast<const volatile uint64_t&>(banjo::renut_gpu::g_ab_draws);
-    if (draws != last_draws) {
-      if (dumped)
-        REXLOG_INFO("[blank] frames draw again after {:.1f} s with no draw",
-                    std::chrono::duration<double>(now - last_drawn).count());
-      last_draws = draws;
-      last_drawn = now;
-      dumped = false;
-    } else if (last_drawn != Clock::time_point{} && now - last_drawn >= std::chrono::seconds(blank_s)) {
-      blank = true;
-      if (!dumped) {
-        dumped = true;
-        static char chains[16384];
-        const size_t len = RexGuestCallChains(chains, sizeof(chains));
-        REXLOG_WARN("[blank] {:.1f} s of frames with no draw (Swap on this thread); every guest thread's call chain "
-                    "(r1, then each frame's saved lr):\n{}",
-                    std::chrono::duration<double>(now - last_drawn).count(), len ? chains : "(none)");
-        // The guest waits blocked now, oldest first: the object, for how long, who waits (the guest LR and the
-        // callers above it, where the stack has them) and whether the object was set since the wait began.
-        namespace wr = rex::system::waitreg;
-        static wr::WaitView waits[128];
-        const size_t n = wr::CopyWaits(waits, 128);
-        std::sort(waits, waits + n, [](const wr::WaitView& a, const wr::WaitView& b) { return a.since_ns < b.since_ns; });
-        const uint64_t now_ns = wr::NowNs();
-        std::string out;
-        for (size_t i = 0; i < n; ++i) {
-          const wr::WaitView& w = waits[i];
-          const wr::SignalView s = wr::FindSignal(w.handle);
-          // The threads: the log's [tNNN] on the PC, libnx's handles on the Switch (banjo_profiler.log names them).
-          out += fmt::format(
-              "[blank]   t{} waits on 0x{:08X} (type {}, kind {}, {} objects, timeout {} ms) for {:.1f} s; guest LR "
-              "{:08X}, callers {:08X} {:08X} {:08X} {:08X}; last set by t{}; {}\n",
-              w.host_thread, w.handle, w.object_type, w.kind, w.count, w.timeout_ms,
-              now_ns > w.since_ns ? double(now_ns - w.since_ns) / 1e9 : 0.0, w.guest[0], w.guest[1], w.guest[2],
-              w.guest[3], w.guest[4], s.last_setter,
-              !s.seen ? std::string("never set or released since the start")
-                      : fmt::format("set or released {} times, the last {:.1f} s ago ({} the wait began), reset {} times",
-                                    s.sets, now_ns > s.last_set_ns ? double(now_ns - s.last_set_ns) / 1e9 : 0.0,
-                                    s.last_set_ns > w.since_ns ? "AFTER" : "before", s.resets));
-        }
-        REXLOG_WARN("[blank] guest waits blocked now: {}; file reads so far {}\n{}", n, wr::FileReads(), out);
-      }
-    }
-  }
+  // Frames with no draw (mua2_blank_frames_dump_seconds, 0: never asked).
+  static const int32_t blank_s = REXCVAR_GET(mua2_blank_frames_dump_seconds);
+  [[maybe_unused]] const bool blank = blank_s > 0 && BlankFrame(now, blank_s);
 
 #if REX_PLATFORM_SWITCH
-  if (!g_mainRegistered.exchange(true, std::memory_order_relaxed)) {
+  if (!g_mainRegistered.load(std::memory_order_relaxed) && !g_mainRegistered.exchange(true, std::memory_order_relaxed)) {
     // The thread that runs the game loop; the slow-frame report only times its frames.
     os::switch_cpu_profiler::RegisterCurrentThread("main");
   }
@@ -300,6 +354,8 @@ void Start() {
   // turns it on; the Switch's stall watchdog does with banjo_stall_watch_waits).
   if (REXCVAR_GET(mua2_blank_frames_dump_seconds) > 0)
     rex::system::waitreg::TurnOn(true, true);
+  if (const int32_t every = REXCVAR_GET(renut_wait_dump_s); every > 0)  // port 1167
+    StartWaitDump(every);
 }
 
 }  // namespace banjo::profiler

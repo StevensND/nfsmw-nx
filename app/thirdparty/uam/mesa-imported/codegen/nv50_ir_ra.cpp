@@ -32,6 +32,8 @@
 #include <tr1/unordered_map>
 #endif
 
+extern "C" unsigned nv50_ir_get_banjo_flags2();  // port 2009
+
 namespace nv50_ir {
 
 #if __cplusplus >= 201103L
@@ -590,7 +592,7 @@ RegAlloc::buildLiveSets(BasicBlock *bb)
    //   return true;
 
    if (bb == BasicBlock::get(f->cfgExit)) {
-      for (std::deque<ValueRef>::iterator it = f->outs.begin();
+      for (ValueRefDeque::iterator it = f->outs.begin();
            it != f->outs.end(); ++it) {
          assert(it->get()->asLValue());
          bb->liveSet.set(it->get()->id);
@@ -689,7 +691,7 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
    }
 
    if (bb == BasicBlock::get(func->cfg.getRoot())) {
-      for (std::deque<ValueDef>::iterator it = func->ins.begin();
+      for (ValueDefDeque::iterator it = func->ins.begin();
            it != func->ins.end(); ++it) {
          if (it->get()->reg.data.id >= 0) // add hazard for fixed regs
             it->get()->livei.extend(0, 1);
@@ -1211,7 +1213,7 @@ GCRA::buildRIG(ArrayList& insns)
 {
    std::list<RIG_Node *> values, active;
 
-   for (std::deque<ValueDef>::iterator it = func->ins.begin();
+   for (ValueDefDeque::iterator it = func->ins.begin();
         it != func->ins.end(); ++it)
       insertOrderedTail(values, getNode(it->get()->asLValue()));
 
@@ -2132,6 +2134,28 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
       size += insn->getSrc(s)->reg.size;
    if (!size)
       return;
+   // Port 2009, uam patch 41 (splatterhouse-nx, 2026-12-26): an export of the same words as an export before it in the block
+   // reads that one's registers. A translated vertex shader writes zeros to each interpolator the game leaves alone, about 17
+   // of them, and each had four registers of its own set to zero first. Off: flags2 bit 1048576.
+   if (insn->op == OP_EXPORT && !insn->getPredicate() && !insn->src(0).isIndirect(0) && !insn->src(0).isIndirect(1) &&
+       !(nv50_ir_get_banjo_flags2() & 1048576u)) {
+      for (Instruction *m : constrList) {
+         if (m->op != OP_MERGE || m->bb != insn->bb || m->getDef(0)->reg.size != size || !m->srcExists(b - a) ||
+             m->srcExists(b - a + 1))
+            continue;
+         bool same = true;
+         for (int s = a; same && s <= b; ++s)
+            same = m->getSrc(s - a) == insn->getSrc(s) && !insn->src(s).mod && !m->src(s - a).mod;
+         if (!same)
+            continue;
+         Value *extra[3];
+         insn->takeExtraSources(0, extra);
+         insn->moveSources(b + 1, a - b);
+         insn->setSrc(a, m->getDef(0));
+         insn->putExtraSources(0, extra);
+         return;
+      }
+   }
    LValue *lval = new_LValue(func, FILE_GPR);
    lval->reg.size = size;
 

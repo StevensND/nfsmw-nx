@@ -72,7 +72,7 @@ def analyse(gen, image):
         parsed[addr] = nodes
         ins = []
         for line in lines:
-            c = lds.COMMENT.match(line)
+            c = lds.COMMENT.match(line) if line.startswith('\t// ') else None
             if c:
                 ops = [o.strip() for o in c.group(2).split(',')] if c.group(2).strip() else []
                 ins.append((c.group(1).rstrip('.').rstrip('+-'), ops))
@@ -90,6 +90,32 @@ def analyse(gen, image):
         for caller, _, _ in sites[g]:
             callees[caller].add(g)
 
+    def step(node, mn, ops):
+        """What an instruction does to the SD mask: (kept, source, gives, kept after): sd & kept, with `gives` when sd has the
+        bit `source`, & kept after. Port 1045 (gracemeria-nx): worked out once an instruction, not in every round."""
+        source = gives = 0
+        after = -1
+        rd = reg(ops[0]) if ops else None
+        if mn == 'addi' and len(ops) == 3 and rd is not None:
+            ra = reg(ops[1])
+            if ra:
+                source, gives = 1 << ra, 1 << rd
+        elif mn == 'mr' and len(ops) == 2 and rd is not None:
+            rs = reg(ops[1])
+            if rs is not None:
+                source, gives = 1 << rs, 1 << rd
+        elif (STORE_MN.match(mn) and mn.endswith('u')) or LOAD_UPDATE.match(mn):
+            m = ADDR.match(ops[1]) if len(ops) == 2 else None
+            if m:
+                source = gives = 1 << int(m.group(2)[1:])  # the updated base: still r1 plus a constant
+            if LOAD_UPDATE.match(mn) and rd is not None:
+                after = ~(1 << rd)
+        if node.call or node.indirect or node.extra or getattr(node, 'hook', False):
+            after &= ~VOLATILE
+        return ~(node.defn & 0xFFFFFFFF), source, gives, after
+
+    steps = {}
+
     def flow(addr, sdarg):
         """The SD mask before each instruction (None: not reached)."""
         nodes, ins = parsed[addr], insns[addr]
@@ -101,6 +127,9 @@ def analyse(gen, image):
         for i, node in enumerate(nodes):
             for s in node.succ:
                 preds[s].append(i)
+        if addr not in steps:
+            steps[addr] = [step(node, *x) for node, x in zip(nodes, ins)]
+        todo = steps[addr]
         entry = (1 << 1) | sdarg.get(addr, 0)
         changed = True
         while changed:
@@ -117,26 +146,11 @@ def analyse(gen, image):
                 if state[i] != sd:
                     state[i] = sd
                     changed = True
-                mn, ops = ins[i]
-                node = nodes[i]
-                new = sd & ~(node.defn & 0xFFFFFFFF)
-                rd = reg(ops[0]) if ops else None
-                if mn == 'addi' and len(ops) == 3 and rd is not None:
-                    ra = reg(ops[1])
-                    if ra and sd >> ra & 1:
-                        new |= 1 << rd
-                elif mn == 'mr' and len(ops) == 2 and rd is not None:
-                    rs = reg(ops[1])
-                    if rs is not None and sd >> rs & 1:
-                        new |= 1 << rd
-                elif (STORE_MN.match(mn) and mn.endswith('u')) or LOAD_UPDATE.match(mn):
-                    m = ADDR.match(ops[1]) if len(ops) == 2 else None
-                    if m and sd >> int(m.group(2)[1:]) & 1:
-                        new |= 1 << int(m.group(2)[1:])  # the updated base: still r1 plus a constant
-                    if LOAD_UPDATE.match(mn) and rd is not None:
-                        new &= ~(1 << rd)
-                if node.call or node.indirect or node.extra or getattr(node, 'hook', False):
-                    new &= ~VOLATILE
+                kept, source, gives, after = todo[i]
+                new = sd & kept
+                if sd & source:
+                    new |= gives
+                new &= after
                 if out[i] != new:
                     out[i] = new
                     changed = True

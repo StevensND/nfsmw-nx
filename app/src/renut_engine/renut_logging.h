@@ -6,7 +6,8 @@
 
 
 namespace renut::log {
-    inline const rex::LogCategoryId Input = rex::RegisterLogCategory("renut_hooks");
+    inline constexpr rex::LogCategoryId Input{8};  // port 1492: a constant (rex/logging/types.h)
+    static_assert(std::string_view(rex::kBuiltInLogCategories[Input.id]) == "renut_hooks");
 }
 
 

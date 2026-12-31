@@ -14,8 +14,8 @@ void SetBeforeOpenHook(BeforeOpenHook hook);
 
 // pgr3-nx (2026-12-03): the overlapped reads completed in the background (pgr3_io_async_min_kb) write guest memory
 // while the game runs on. Waits, at most max_ms, until none of them still in flight writes the physical bytes
-// [physical_first, physical_first + length); returns the microseconds waited (0 at once when none does, the common
-// case: one atomic load). For a reader of guest memory on another thread than the game's (Renut's render thread
+// [physical_first, physical_first + length); returns the microseconds waited, 1 at least (0 at once when none does, the
+// common case: one atomic load). For a reader of guest memory on another thread than the game's (Renut's render thread
 // before it reads a texture).
 uint64_t WaitAsyncReadsOver(uint32_t physical_first, uint32_t length, uint32_t max_ms);
 

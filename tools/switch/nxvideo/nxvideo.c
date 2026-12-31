@@ -4,6 +4,7 @@
 #include "nxvideo.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,27 +78,30 @@ static enum AVPixelFormat pick_nvtegra(AVCodecContext *avctx, const enum AVPixel
 // libavcodec.a), and the partial link would take them all. Each is an FFCodec, whose first member is its AVCodec.
 extern const AVCodec ff_hevc_decoder, ff_h264_decoder, ff_wmv3_decoder;
 
-static const AVCodec *find_codec(int codec) {
-  switch (codec) {
-    case NXV_HEVC: return &ff_hevc_decoder;
-    case NXV_H264: return &ff_h264_decoder;
-    case NXV_WMV3: return &ff_wmv3_decoder;
-  }
-  return NULL;
-}
+// Port 1494 (host code round, 2026-12-27): each in an entry of its own that nxv_open's caller names (nxvideo.h), so a
+// decoder no caller can open is not linked.
+struct NxvCodecEntry {
+  const AVCodec *codec;
+};
+const NxvCodecEntry nxv_codec_hevc = {&ff_hevc_decoder};
+const NxvCodecEntry nxv_codec_h264 = {&ff_h264_decoder};
+const NxvCodecEntry nxv_codec_wmv3 = {&ff_wmv3_decoder};
+static _Atomic(const AVCodec *) g_opened[3];  // the decoders opened so far, by NxvCodec - 1: all FFmpeg can ask about
 
-// FFmpeg's own lookups, over these three decoders only. libavcodec's general code (options.o, avcodec.o, utils.o)
+// FFmpeg's own lookups, over the decoders opened only (three at most). libavcodec's general code (options.o, avcodec.o, utils.o)
 // calls them, and their definitions in allcodecs.o, parsers.o and bitstream_filters.o hold the tables of every codec,
 // parser and filter in the library (497 decoders: 10.8 MB of code and 21 MB of tables in the object). Defined here, the
 // partial link takes none of those three files. No parser and no bitstream filter is used (the decoders take whole
 // frames; HEVC, H.264 and WMV3 name no bitstream filter of their own).
 #include <libavcodec/bsf.h>
 const AVCodec *av_codec_iterate(void **opaque) {
-  static const AVCodec *const list[] = {&ff_hevc_decoder, &ff_h264_decoder, &ff_wmv3_decoder};
-  uintptr_t i = (uintptr_t)*opaque;
-  if (i >= sizeof(list) / sizeof(list[0])) return NULL;
-  *opaque = (void *)(i + 1);
-  return list[i];
+  for (uintptr_t i = (uintptr_t)*opaque; i < sizeof(g_opened) / sizeof(g_opened[0]); ++i) {
+    const AVCodec *c = atomic_load_explicit(&g_opened[i], memory_order_acquire);
+    if (!c) continue;
+    *opaque = (void *)(i + 1);
+    return c;
+  }
+  return NULL;
 }
 const AVCodec *avcodec_find_decoder(enum AVCodecID id) {
   void *it = NULL;
@@ -117,6 +121,8 @@ const struct AVCodecParser *av_parser_iterate(void **opaque) { return NULL; }
 const AVBitStreamFilter *av_bsf_get_by_name(const char *name) { return NULL; }
 const AVBitStreamFilter *av_bsf_iterate(void **opaque) { return NULL; }
 const AVClass *ff_bsf_child_class_iterate(void **opaque) { return NULL; }
+
+#include "nxvideo_less.h"  // port 1927: and what else no movie here can reach
 
 // pgr3-nx (2026-12-02, the heap quarantine's find: the XMA worker's crashes were this). nvtegra's av_nvtegra_driver_init
 // (devkitPro's FFmpeg 7.1, prebuilt) keeps the driver state in a static AVBufferRef and hands that very reference to
@@ -178,9 +184,10 @@ static int open_codec(NxvDecoder *d, int hw, char *why, int why_size) {
   return err;
 }
 
-NxvDecoder *nxv_open(int codec, const uint8_t *extradata, int extradata_size, int width, int height, int hw, char *why,
-                     int why_size) {
-  const AVCodec *c = find_codec(codec);
+NxvDecoder *nxv_open_with(const NxvCodecEntry *entry, int codec, const uint8_t *extradata, int extradata_size, int width,
+                          int height, int hw, char *why, int why_size) {
+  const AVCodec *c = entry ? entry->codec : NULL;
+  if (c) atomic_store_explicit(&g_opened[codec - NXV_HEVC], c, memory_order_release);  // (NxvCodec: 1 to 3)
   if (!c) {
     if (why && why_size > 0) snprintf(why, (size_t)why_size, "no decoder for codec %d (%s)", codec, nxv_version());
     return NULL;

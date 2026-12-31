@@ -13,14 +13,25 @@
 
 #include <rex/logging/api.h>
 
-/* Implementation macro - do not call directly. Uses raw pointer for zero
-   ref-count overhead and gates on should_log() to skip format evaluation. */
+/* Implementation macro - do not call directly. The arguments are only worked out for a line that is wanted. */
+#if REX_LOG_OUT_OF_LINE
+#define REX_LOG_IMPL(cat, lvl, ...)                                                               \
+  do {                                                                                            \
+    const ::rex::LogCategoryId rex_log_cat_ = (cat);                                              \
+    if (::rex::LogWanted(rex_log_cat_, (lvl))) [[unlikely]] {                                     \
+      static constexpr ::rex::LogSite rex_log_site_{__FILE__, __FUNCTION__, __LINE__, (lvl)};     \
+      ::rex::LogAt(rex_log_site_, rex_log_cat_, __VA_ARGS__);                                     \
+    }                                                                                             \
+  } while (0)
+#else
+/* Uses raw pointer for zero ref-count overhead and gates on should_log() to skip format evaluation. */
 #define REX_LOG_IMPL(cat, lvl, ...)                                                              \
   do {                                                                                           \
     auto* rex_log_ptr_ = ::rex::GetLoggerRaw(cat);                                               \
     if (rex_log_ptr_ && rex_log_ptr_->should_log(lvl))                                           \
       rex_log_ptr_->log(spdlog::source_loc{__FILE__, __LINE__, __FUNCTION__}, lvl, __VA_ARGS__); \
   } while (0)
+#endif
 
 #define REX_LOG_NOISY_IMPL(cat, lvl, ...) \
   do {                                    \
@@ -162,10 +173,14 @@
 
 /* --- Built-in SDK Categories ---------------------------------------------- */
 
-REXLOG_DEFINE_CATEGORY(core)
-REXLOG_DEFINE_CATEGORY(cpu)
-REXLOG_DEFINE_CATEGORY(apu)
-REXLOG_DEFINE_CATEGORY(gpu)
-REXLOG_DEFINE_CATEGORY(krnl)
-REXLOG_DEFINE_CATEGORY(sys)
-REXLOG_DEFINE_CATEGORY(fs)
+// Port 1492: their numbers are constants (kBuiltInLogCategories, types.h: logging.cpp puts them first into its table), so
+// a log statement asks no first-use static.
+namespace rex::log {
+constexpr ::rex::LogCategoryId core() { return ::rex::LogCategoryId{0}; }
+constexpr ::rex::LogCategoryId cpu() { return ::rex::LogCategoryId{1}; }
+constexpr ::rex::LogCategoryId apu() { return ::rex::LogCategoryId{2}; }
+constexpr ::rex::LogCategoryId gpu() { return ::rex::LogCategoryId{3}; }
+constexpr ::rex::LogCategoryId krnl() { return ::rex::LogCategoryId{4}; }
+constexpr ::rex::LogCategoryId sys() { return ::rex::LogCategoryId{5}; }
+constexpr ::rex::LogCategoryId fs() { return ::rex::LogCategoryId{6}; }
+}  // namespace rex::log

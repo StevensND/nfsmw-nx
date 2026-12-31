@@ -95,6 +95,10 @@ class SharedMemory {
   // regions in those pages.
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
 
+  // Port 2046 (brazuca-nx): whether every page of the range is valid: uploaded, and not written by the CPU since. The answer stays true only
+  // while the caller holds the global critical region.
+  bool IsRangeValid(uint32_t start, uint32_t length);
+
  protected:
   SharedMemory(memory::Memory& memory);
   // Call in implementation-specific initialization.

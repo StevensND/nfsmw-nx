@@ -72,14 +72,14 @@ class Export {
     kVariable = 1,
   };
 
+  // Port 1468 (host code round, 2026-12-27; idea 6663): `name` is one of the program's constants (the export tables'); it was
+  // copied into 96 bytes of every entry, 2,900 times at each start.
   Export(uint16_t ordinal, Type type, const char* name, ExportTag::type tags = 0)
-      : ordinal(ordinal), type(type), tags(tags), function_data({0}) {
-    rex::string::copy_truncating(this->name, name, rex::countof(this->name));
-  }
+      : ordinal(ordinal), type(type), name(name), tags(tags), function_data({0}) {}
 
   uint16_t ordinal;
   Type type;
-  char name[96];
+  const char* name;
   ExportTag::type tags;
 
   bool is_implemented() const {
@@ -106,12 +106,10 @@ class ExportResolver {
 
     const std::string& module_name() const { return module_name_; }
     const std::vector<Export*>& exports_by_ordinal() const { return *exports_by_ordinal_; }
-    const std::vector<Export*>& exports_by_name() const { return exports_by_name_; }
 
    private:
     std::string module_name_;
     const std::vector<Export*>* exports_by_ordinal_ = nullptr;
-    std::vector<Export*> exports_by_name_;
   };
 
   ExportResolver();
@@ -119,7 +117,6 @@ class ExportResolver {
 
   void RegisterTable(const std::string_view module_name, const std::vector<Export*>* exports);
   const std::vector<Table>& tables() const { return tables_; }
-  const std::vector<Export*>& all_exports_by_name() const { return all_exports_by_name_; }
 
   Export* GetExportByOrdinal(const std::string_view module_name, uint16_t ordinal);
 
@@ -127,7 +124,6 @@ class ExportResolver {
 
  private:
   std::vector<Table> tables_;
-  std::vector<Export*> all_exports_by_name_;
 };
 
 }  // namespace rex::runtime

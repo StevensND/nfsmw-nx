@@ -31,6 +31,8 @@ class ThreadState {
 
   static void Bind(ThreadState* thread_state);
   static ThreadState* Get();
+  // Port 1484: Bind, returning what Get gave before it (one look for the thread's variable instead of two).
+  static ThreadState* Exchange(ThreadState* thread_state);
   static uint32_t GetThreadID();
 
  private:

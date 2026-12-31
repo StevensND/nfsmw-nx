@@ -62,11 +62,14 @@
  */
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string_view>
 #include <vector>
+
+#include <rex/hot_data.h>  // port 1699
 
 namespace rex::filesystem {
 class FileHandle;
@@ -101,7 +104,12 @@ struct XmoSound {
 bool XmoSoundKnown(uint32_t id);
 // Base port 259: whether any NAME.xmo / NAME.xmop has been registered (XmaContext::DecodeXmoFrame asks this first, so a
 // game without them pays one load a frame, not a walk of the packet's tag bits).
+#if defined(__SWITCH__)
+REX_IN_PROGRAM extern std::atomic<bool> g_any_xmo_sound;  // (port 1699: a load in line)
+[[gnu::always_inline]] inline bool AnyXmoSound() { return LoadPlain(g_any_xmo_sound); }
+#else
 bool AnyXmoSound();
+#endif
 // The sound with this id, its Opus data read if it is not held (the game's read of the file's data reads it, on the
 // game's thread); null if unknown or unreadable.
 std::shared_ptr<const XmoSound> FindXmoSound(uint32_t id);

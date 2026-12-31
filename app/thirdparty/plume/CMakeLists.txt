@@ -132,12 +132,8 @@ if(PLUME_PLATFORM_SWITCH)
 
     # nfsmw-nx (2026-12-01): no Vulkan driver in the Switch build at all (Mesa's NVK taken out; the parent links stubs
     # that answer "not available": sdk/src/ui/switch_vulkan_stubs.c); the deko3d back end below is the only one.
-    # Port 194 (TFU-nx's): libzstd only when the switch-zstd portlib is installed (Renut decompresses with its own
-    # copy, renut_zstd).
-    if(EXISTS "${PLUME_SWITCH_PORTLIBS_ROOT}/portlibs/switch/lib/libzstd.a")
-        target_link_libraries(plume PUBLIC zstd)
-    endif()
-    # Port 901 (ncaa14-nx, 2026-12-08): libz the same way (only when the switch-zlib portlib is installed).
+    # Port 1495: no libzstd of devkitPro's (Renut has its own copy, renut_zstd).
+    # Port 901 (ncaa14-nx, 2026-12-08): libz only when the switch-zlib portlib is installed.
     if(EXISTS "${PLUME_SWITCH_PORTLIBS_ROOT}/portlibs/switch/lib/libz.a")
         target_link_libraries(plume PUBLIC z)
     endif()
@@ -158,7 +154,8 @@ if(PLUME_PLATFORM_SWITCH)
         endif()
         target_sources(plume PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/plume_deko3d.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/plume_deko3d_commands.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/plume_deko3d_commands.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/plume_deko3d_raw_compute.cpp")  # port 1340
         target_compile_definitions(plume PUBLIC PLUME_DEKO3D=1)
         # blur-nx (2026-11-18, the map-load crashes): libnx's gpfifo kickoff ioctl wrapped, so nvservices' refusals
         # of a GPU submission are logged and the submission sent again in parts (plume_deko3d.cpp,

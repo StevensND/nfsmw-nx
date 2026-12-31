@@ -702,6 +702,10 @@ shader_atomic_float_minmax(const _mesa_glsl_parse_state *state)
 
 /******************************************************************************/
 
+namespace lists {
+struct row;
+}
+
 namespace {
 
 /**
@@ -730,12 +734,38 @@ public:
     */
    gl_shader *shader;
 
+   /* Port 1940: the function of that name with all its signatures, made now
+    * if nothing has named it before; NULL: there is none.
+    */
+   ir_function *named(const char *name);
+
+   /* Port 1940: for the lists. A function whose name is not the wanted one is
+    * passed over.
+    */
+   template<unsigned N>
+   void add_function(const char *name, const lists::row (&rows)[N])
+   {
+      add_function(name, rows, N - 1);  /* (without the NULL) */
+   }
+   void add_function(const char *name, const lists::row *rows, unsigned count);
+
+   /**
+    * Create new functions for all known image built-ins and types.
+    * If \p glsl is \c true, use the GLSL built-in names and emit code
+    * to call into the actual compiler intrinsic.  If \p glsl is
+    * false, emit a function prototype with no body for each image
+    * intrinsic name.
+    */
+   void add_image_functions(bool glsl);
+
 private:
    void *mem_ctx;
 
+   /* Port 1940: the name that the lists shall make now; NULL: every one. */
+   const char *wanted;
+
    void create_shader();
-   void create_intrinsics();
-   void create_builtins();
+   ir_function_signature *make(const lists::row &r);
 
    /**
     * IR builder helpers:
@@ -767,8 +797,6 @@ private:
     */
    ir_call *call(ir_function *f, ir_variable *ret, exec_list params);
 
-   /** Create a new function and add the given signatures. */
-   void add_function(const char *name, ...);
 
    typedef ir_function_signature *(builtin_builder::*image_prototype_ctr)(const glsl_type *image_type,
                                                                           unsigned num_arguments,
@@ -784,15 +812,6 @@ private:
                            unsigned num_arguments,
                            unsigned flags,
                            enum ir_intrinsic_id id);
-
-   /**
-    * Create new functions for all known image built-ins and types.
-    * If \p glsl is \c true, use the GLSL built-in names and emit code
-    * to call into the actual compiler intrinsic.  If \p glsl is
-    * false, emit a function prototype with no body for each image
-    * intrinsic name.
-    */
-   void add_image_functions(bool glsl);
 
    ir_function_signature *new_sig(const glsl_type *return_type,
                                   builtin_available_predicate avail,
@@ -1090,7 +1109,7 @@ enum image_function_flags {
  *  @{
  */
 builtin_builder::builtin_builder()
-   : shader(NULL)
+   : shader(NULL), wanted(NULL)
 {
    mem_ctx = NULL;
 }
@@ -1113,7 +1132,7 @@ builtin_builder::find(_mesa_glsl_parse_state *state,
     */
    state->uses_builtin_functions = true;
 
-   ir_function *f = shader->symbols->get_function(name);
+   ir_function *f = named(name);
    if (f == NULL)
       return NULL;
 
@@ -1123,19 +1142,6 @@ builtin_builder::find(_mesa_glsl_parse_state *state,
       return NULL;
 
    return sig;
-}
-
-void
-builtin_builder::initialize()
-{
-   /* If already initialized, don't do it again. */
-   if (mem_ctx != NULL)
-      return;
-
-   mem_ctx = ralloc_context(NULL);
-   create_shader();
-   create_intrinsics();
-   create_builtins();
 }
 
 void
@@ -1161,12 +1167,281 @@ builtin_builder::create_shader()
 
 /** @} */
 
+/* Port 1940 (host code round, 2026-12-28): Mesa's two lists below, line for line,
+ * as constant data instead of code. create_intrinsics() and create_builtins()
+ * were 64 KB of calls that made every built-in function of GLSL, each for all
+ * its types, when the first shader named one: some 4.5 MB of small blocks, kept
+ * for good by a resident front end, of which a game's shaders name two or three
+ * dozen functions. Here a function is made when it is first named
+ * (builtin_builder::named).
+ *
+ * In this namespace the names that the lists use are numbers: a type
+ * (glsl_type::vec4_type), what makes a function available (v130), and a maker of
+ * signatures (_texture(...) is seven bytes that say with what to call
+ * builtin_builder::_texture). make() has the calls. What a shader finds is the
+ * same: a function always comes with all its signatures, in the lists' order;
+ * an intrinsic that a function's body calls is made on the way.
+ */
+namespace lists {
+
+#define LIST_TYPES(X) \
+   X(uint) X(int) X(float) X(uvec2) X(vec2) X(vec3) X(vec4) X(ivec2) X(ivec3) \
+   X(ivec4) X(uvec3) X(uvec4) X(double) X(dvec2) X(dvec3) X(dvec4) X(int64_t) \
+   X(i64vec2) X(i64vec3) X(i64vec4) X(uint64_t) X(u64vec2) X(u64vec3) \
+   X(u64vec4) X(bvec2) X(bvec3) X(bvec4) X(bool) X(mat2) X(mat3) X(mat4) \
+   X(mat2x3) X(mat2x4) X(mat3x2) X(mat3x4) X(mat4x2) X(mat4x3) X(dmat2) \
+   X(dmat3) X(dmat4) X(dmat2x3) X(dmat2x4) X(dmat3x2) X(dmat3x4) X(dmat4x2) \
+   X(dmat4x3) X(sampler1D) X(isampler1D) X(usampler1D) X(sampler2D) \
+   X(isampler2D) X(usampler2D) X(sampler3D) X(isampler3D) X(usampler3D) \
+   X(samplerCube) X(isamplerCube) X(usamplerCube) X(sampler1DShadow) \
+   X(sampler2DShadow) X(samplerCubeShadow) X(sampler1DArray) \
+   X(isampler1DArray) X(usampler1DArray) X(sampler2DArray) X(isampler2DArray) \
+   X(usampler2DArray) X(sampler1DArrayShadow) X(sampler2DArrayShadow) \
+   X(samplerCubeArray) X(isamplerCubeArray) X(usamplerCubeArray) \
+   X(samplerCubeArrayShadow) X(sampler2DRect) X(isampler2DRect) \
+   X(usampler2DRect) X(sampler2DRectShadow) X(samplerBuffer) \
+   X(isamplerBuffer) X(usamplerBuffer) X(sampler2DMS) X(isampler2DMS) \
+   X(usampler2DMS) X(sampler2DMSArray) X(isampler2DMSArray) \
+   X(usampler2DMSArray) X(samplerExternalOES)
+#define LIST_AVAILS(X) \
+   X(shader_atomic_counters) X(buffer_atomics_supported) \
+   X(NV_shader_atomic_float_supported) \
+   X(shader_atomic_counter_ops_or_v460_desktop) \
+   X(INTEL_shader_atomic_float_minmax_supported) X(shader_image_load_store) \
+   X(compute_shader) X(compute_shader_supported) \
+   X(supports_arb_fragment_shader_interlock) X(shader_clock) \
+   X(vote_or_v460_desktop) X(always_available) X(fp64) X(v130) \
+   X(gpu_shader5_es) X(int64) X(shader_integer_mix) X(int64_fp64) \
+   X(shader_packing_or_es3_or_gpu_shader5) X(shader_packing_or_es3) \
+   X(shader_packing_or_es31_or_gpu_shader5) X(v120) X(v140_or_es3) \
+   X(texture_cube_map_array) X(texture_buffer) X(texture_multisample) \
+   X(texture_multisample_array) X(shader_samples) X(texture_external_es3) \
+   X(v130_fs_only) X(fs_texture_cube_map_array) X(v130_desktop) X(gs_streams) \
+   X(texture_query_lod) X(v400_fs_only) X(texture_query_levels) \
+   X(texture_samples_identical) X(texture_samples_identical_array) X(v110) \
+   X(v110_fs_only) X(texture_array) X(fs_texture_array) X(tex1d_lod) \
+   X(texture_array_lod) X(fs_only) X(texture_external) X(lod_exists_in_stage) \
+   X(tex3d) X(fs_tex3d) X(tex3d_lod) X(texture_rectangle) X(v110_lod) \
+   X(shader_texture_lod) X(shader_texture_lod_and_rect) X(texture_texture4) \
+   X(texture_gather_or_es31) X(gpu_shader5) X(texture_gather_cube_map_array) \
+   X(gpu_shader5_or_es31) X(gpu_shader5_or_OES_texture_cube_map_array) \
+   X(texture_gather_only_or_es31) X(es31_not_gs5) \
+   X(shader_atomic_counter_ops) X(v460_desktop) X(shader_atomic_float_add) \
+   X(shader_atomic_float_minmax) X(shader_atomic_float_exchange) \
+   X(shader_clock_int64) X(supports_nv_fragment_shader_interlock) X(vote) \
+   X(integer_functions_supported)
+/* The makers by their arguments: a type T, an availability A, an intrinsic's
+ * number I or name N, an opcode O, flags F.
+ */
+#define MAKERS_V(X) \
+   X(_ftransform) X(_EmitVertex) X(_EndPrimitive) X(_barrier) \
+   X(_ballot_intrinsic) X(_ballot) X(_dk_h2op_intrinsic) X(_dk_h2op)
+#define MAKERS_T(X) \
+   X(_radians) X(_degrees) X(_sin) X(_cos) X(_tan) X(_asin) X(_acos) \
+   X(_atan2) X(_atan) X(_sinh) X(_cosh) X(_tanh) X(_asinh) X(_acosh) \
+   X(_atanh) X(_pow) X(_exp) X(_log) X(_exp2) X(_log2) X(_floatBitsToInt) \
+   X(_floatBitsToUint) X(_intBitsToFloat) X(_uintBitsToFloat) X(_any) X(_all) \
+   X(_not) X(_dFdx) X(_dFdy) X(_fwidth) X(_dFdxCoarse) X(_dFdyCoarse) \
+   X(_fwidthCoarse) X(_dFdxFine) X(_dFdyFine) X(_fwidthFine) X(_noise1) \
+   X(_noise2) X(_noise3) X(_noise4) X(_bitfieldExtract) X(_bitfieldInsert) \
+   X(_bitfieldReverse) X(_bitCount) X(_findLSB) X(_findMSB) X(_uaddCarry) \
+   X(_usubBorrow) X(_mulExtended) X(_interpolateAtCentroid) \
+   X(_interpolateAtOffset) X(_interpolateAtSample) X(_min3) X(_max3) X(_mid3) \
+   X(_read_first_invocation_intrinsic) X(_read_first_invocation) \
+   X(_read_invocation_intrinsic) X(_read_invocation)
+#define MAKERS_TT(X) \
+   X(_ldexp) X(_frexp) X(_dfrexp)
+#define MAKERS_A(X) \
+   X(_packUnorm2x16) X(_packSnorm2x16) X(_packUnorm4x8) X(_packSnorm4x8) \
+   X(_unpackUnorm2x16) X(_unpackSnorm2x16) X(_unpackUnorm4x8) \
+   X(_unpackSnorm4x8) X(_packHalf2x16) X(_unpackHalf2x16) X(_packDouble2x32) \
+   X(_unpackDouble2x32) X(_packInt2x32) X(_unpackInt2x32) X(_packUint2x32) \
+   X(_unpackUint2x32)
+#define MAKERS_AT(X) \
+   X(_sqrt) X(_inversesqrt) X(_abs) X(_sign) X(_floor) X(_trunc) X(_round) \
+   X(_roundEven) X(_ceil) X(_fract) X(_modf) X(_isnan) X(_isinf) \
+   X(_doubleBitsToInt64) X(_doubleBitsToUint64) X(_int64BitsToDouble) \
+   X(_uint64BitsToDouble) X(_length) X(_distance) X(_dot) X(_cross) \
+   X(_normalize) X(_faceforward) X(_reflect) X(_refract) X(_matrixCompMult) \
+   X(_outerProduct) X(_determinant_mat2) X(_determinant_mat3) \
+   X(_determinant_mat4) X(_inverse_mat2) X(_inverse_mat3) X(_inverse_mat4) \
+   X(_transpose) X(_lessThan) X(_lessThanEqual) X(_greaterThan) \
+   X(_greaterThanEqual) X(_equal) X(_notEqual) X(_textureSamples) \
+   X(_textureCubeArrayShadow) X(_textureQueryLevels) X(_fma) \
+   X(_EmitStreamVertex) X(_EndStreamPrimitive) X(_shader_clock_intrinsic) \
+   X(_shader_clock)
+#define MAKERS_ATT(X) \
+   X(_mod) X(_min) X(_max) X(_clamp) X(_mix_lrp) X(_step) X(_smoothstep) \
+   X(_textureSize) X(_textureQueryLod) X(_textureSamplesIdentical) \
+   X(_mix_sel)
+#define MAKERS_ATTTT(X) \
+   X(_texelFetch)
+#define MAKERS_AI(X) \
+   X(_atomic_counter_intrinsic) X(_atomic_counter_intrinsic1) \
+   X(_atomic_counter_intrinsic2) X(_memory_barrier_intrinsic) \
+   X(_invocation_interlock_intrinsic) X(_vote_intrinsic)
+#define MAKERS_ATI(X) \
+   X(_atomic_intrinsic2) X(_atomic_intrinsic3)
+#define MAKERS_NA(X) \
+   X(_atomic_counter_op) X(_atomic_counter_op1) X(_atomic_counter_op2) \
+   X(_memory_barrier) X(_invocation_interlock) X(_vote)
+#define MAKERS_NAT(X) \
+   X(_atomic_op2) X(_atomic_op3)
+#define MAKERS_OATTTF(X) \
+   X(_texture)
+#define MAKERS_INT64(X) \
+   X(idiv64) X(imod64) X(sign64) X(udiv64) X(umod64) X(umul64)
+
+struct glsl_type {
+   enum id : unsigned char {
+      no_type,
+#define X(NAME) NAME##_type,
+      LIST_TYPES(X)
+#undef X
+   };
+};
+typedef glsl_type::id type;
+
+enum avail : unsigned char {
+   no_avail,
+#define X(NAME) NAME,
+   LIST_AVAILS(X)
+#undef X
+};
+
+enum maker : unsigned char {
+#define X(NAME) k##NAME,
+   MAKERS_V(X)
+   MAKERS_T(X)
+   MAKERS_TT(X)
+   MAKERS_A(X)
+   MAKERS_AT(X)
+   MAKERS_ATT(X)
+   MAKERS_ATTTT(X)
+   MAKERS_AI(X)
+   MAKERS_ATI(X)
+   MAKERS_NA(X)
+   MAKERS_NAT(X)
+   MAKERS_OATTTF(X)
+   MAKERS_INT64(X)
+#undef X
+   k_end
+};
+
+struct row {
+   unsigned char maker, avail, t0, t1, t2, x, y;
+   constexpr row(enum maker maker, int avail = 0, int t0 = 0, int t1 = 0, int t2 = 0,
+                 int x = 0, int y = 0)
+      : maker(maker), avail(avail), t0(t0), t1(t1), t2(t2), x(x), y(y) { }
+   constexpr row(const void *) : row(k_end) { }  /* the NULL that ends a list */
+};
+static_assert(int(ir_intrinsic_dk_h2op) < 256, "an intrinsic's number is a byte");
+
+/* The intrinsics that the functions' bodies call. */
+static constexpr char names[][42] = {
+   "__intrinsic_atomic_read", "__intrinsic_atomic_increment",
+   "__intrinsic_atomic_predecrement", "__intrinsic_atomic_add",
+   "__intrinsic_atomic_sub", "__intrinsic_atomic_min",
+   "__intrinsic_atomic_max", "__intrinsic_atomic_and",
+   "__intrinsic_atomic_or", "__intrinsic_atomic_xor",
+   "__intrinsic_atomic_exchange", "__intrinsic_atomic_comp_swap",
+   "__intrinsic_memory_barrier", "__intrinsic_group_memory_barrier",
+   "__intrinsic_memory_barrier_atomic_counter",
+   "__intrinsic_memory_barrier_buffer", "__intrinsic_memory_barrier_image",
+   "__intrinsic_memory_barrier_shared",
+   "__intrinsic_begin_invocation_interlock",
+   "__intrinsic_end_invocation_interlock", "__intrinsic_vote_any",
+   "__intrinsic_vote_all", "__intrinsic_vote_eq",
+};
+constexpr bool same(const char *a, const char *b)
+{
+   return *a == *b && (!*a || same(a + 1, b + 1));
+}
+int no_such_name();  /* (in a list: the compiler stops) */
+constexpr int name_no(const char *name, unsigned i = 0)
+{
+   return i == ARRAY_SIZE(names) ? no_such_name()
+      : same(names[i], name) ? int(i) : name_no(name, i + 1);
+}
+
+#define X(NAME) constexpr row NAME() { return row(k##NAME); }
+MAKERS_V(X)
+#undef X
+#define X(NAME) constexpr row NAME(type t0) { return row(k##NAME, 0, t0); }
+MAKERS_T(X)
+#undef X
+#define X(NAME) constexpr row NAME(type t0, type t1) { return row(k##NAME, 0, t0, t1); }
+MAKERS_TT(X)
+#undef X
+#define X(NAME) constexpr row NAME(avail a) { return row(k##NAME, a); }
+MAKERS_A(X)
+#undef X
+#define X(NAME) constexpr row NAME(avail a, type t0) { return row(k##NAME, a, t0); }
+MAKERS_AT(X)
+#undef X
+#define X(NAME) constexpr row NAME(avail a, type t0, type t1) { return row(k##NAME, a, t0, t1); }
+MAKERS_ATT(X)
+#undef X
+#define X(NAME) constexpr row NAME(avail a, type t0, type t1, type t2, type t3 = type(0)) { return row(k##NAME, a, t0, t1, t2, t3); }
+MAKERS_ATTTT(X)
+#undef X
+#define X(NAME) constexpr row NAME(avail a, ir_intrinsic_id id) { return row(k##NAME, a, 0, 0, 0, id); }
+MAKERS_AI(X)
+#undef X
+#define X(NAME) constexpr row NAME(avail a, type t0, ir_intrinsic_id id) { return row(k##NAME, a, t0, 0, 0, id); }
+MAKERS_ATI(X)
+#undef X
+#define X(NAME) constexpr row NAME(const char *name, avail a) { return row(k##NAME, a, 0, 0, 0, name_no(name)); }
+MAKERS_NA(X)
+#undef X
+#define X(NAME) constexpr row NAME(const char *name, avail a, type t0) { return row(k##NAME, a, t0, 0, 0, name_no(name)); }
+MAKERS_NAT(X)
+#undef X
+#define X(NAME) constexpr row NAME(ir_texture_opcode op, avail a, type t0, type t1, type t2, int flags = 0) { return row(k##NAME, a, t0, t1, t2, flags, op); }
+MAKERS_OATTTF(X)
+#undef X
+constexpr int mem_ctx = 0;
+namespace generate_ir {
+#define X(NAME) constexpr row NAME(int, avail a) { return row(k##NAME, a); }
+MAKERS_INT64(X)
+#undef X
+}
+
+static const ::glsl_type *
+type_of(unsigned id)
+{
+   switch (id) {
+#define X(NAME) case glsl_type::NAME##_type: return ::glsl_type::NAME##_type;
+   LIST_TYPES(X)
+#undef X
+   default: return NULL;
+   }
+}
+
+static builtin_available_predicate
+avail_of(unsigned id)
+{
+   switch (id) {
+#define X(NAME) case NAME: return ::NAME;
+   LIST_AVAILS(X)
+#undef X
+   default: return NULL;
+   }
+}
+
+#define add_function(NAME, ...)                                               \
+   do {                                                                       \
+      static constexpr row rows[] = { __VA_ARGS__ };                          \
+      b.add_function(NAME, rows);                                             \
+   } while (0)
+#define add_image_functions(GLSL) b.add_image_functions(GLSL)
+
 /**
  * Create ir_function and ir_function_signature objects for each
  * intrinsic.
  */
-void
-builtin_builder::create_intrinsics()
+static void
+create_intrinsics(builtin_builder &b)
 {
    add_function("__intrinsic_atomic_read",
                 _atomic_counter_intrinsic(shader_atomic_counters,
@@ -1375,8 +1650,8 @@ builtin_builder::create_intrinsics()
  *
  * Contains a list of every available built-in.
  */
-void
-builtin_builder::create_builtins()
+static void
+create_builtins(builtin_builder &b)
 {
 #define F(NAME)                                 \
    add_function(#NAME,                          \
@@ -3493,28 +3768,109 @@ builtin_builder::create_builtins()
 #undef FIU2_MIXED
 }
 
+#undef add_function
+#undef add_image_functions
+} /* namespace lists */
+
 void
-builtin_builder::add_function(const char *name, ...)
+builtin_builder::initialize()
 {
-   va_list ap;
+   /* If already initialized, don't do it again. */
+   if (mem_ctx != NULL)
+      return;
+
+   mem_ctx = ralloc_context(NULL);
+   create_shader();
+#ifdef UAM_ALL_BUILTINS_AT_ONCE  /* port 1940: every function now, as Mesa has it */
+   lists::create_intrinsics(*this);
+   lists::create_builtins(*this);
+#endif
+}
+
+/* Port 1940. Every caller holds builtins_lock, as initialize()'s do: another
+ * thread finds a function when it is whole (add_function() puts it into the
+ * table last).
+ */
+ir_function *
+builtin_builder::named(const char *name)
+{
+   ir_function *f = shader->symbols->get_function(name);
+#ifndef UAM_ALL_BUILTINS_AT_ONCE
+   if (f == NULL) {
+      const char *const outer = wanted;  /* the function whose body calls it */
+      wanted = name;
+      lists::create_intrinsics(*this);
+      lists::create_builtins(*this);
+      wanted = outer;
+      f = shader->symbols->get_function(name);
+   }
+#endif
+   return f;
+}
+
+ir_function_signature *
+builtin_builder::make(const lists::row &r)
+{
+   const builtin_available_predicate a = lists::avail_of(r.avail);
+   const glsl_type *const t0 = lists::type_of(r.t0);
+   const glsl_type *const t1 = lists::type_of(r.t1);
+   const glsl_type *const t2 = lists::type_of(r.t2);
+
+   switch (r.maker) {
+#define X(NAME) case lists::k##NAME: return NAME();
+   MAKERS_V(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(t0);
+   MAKERS_T(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(t0, t1);
+   MAKERS_TT(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(a);
+   MAKERS_A(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(a, t0);
+   MAKERS_AT(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(a, t0, t1);
+   MAKERS_ATT(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(a, t0, t1, t2, lists::type_of(r.x));
+   MAKERS_ATTTT(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(a, ir_intrinsic_id(r.x));
+   MAKERS_AI(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(a, t0, ir_intrinsic_id(r.x));
+   MAKERS_ATI(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(lists::names[r.x], a);
+   MAKERS_NA(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(lists::names[r.x], a, t0);
+   MAKERS_NAT(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return NAME(ir_texture_opcode(r.y), a, t0, t1, t2, r.x);
+   MAKERS_OATTTF(X)
+#undef X
+#define X(NAME) case lists::k##NAME: return generate_ir::NAME(mem_ctx, a);
+   MAKERS_INT64(X)
+#undef X
+   }
+   unreachable("a row of the lists without a maker");
+}
+
+void
+builtin_builder::add_function(const char *name, const lists::row *rows,
+                              unsigned count)
+{
+   if (wanted != NULL && strcmp(wanted, name) != 0)
+      return;
 
    ir_function *f = new(mem_ctx) ir_function(name);
 
-   va_start(ap, name);
-   while (true) {
-      ir_function_signature *sig = va_arg(ap, ir_function_signature *);
-      if (sig == NULL)
-         break;
-
-      if (false) {
-         exec_list stuff;
-         stuff.push_tail(sig);
-         validate_ir_tree(&stuff);
-      }
-
-      f->add_signature(sig);
-   }
-   va_end(ap);
+   for (unsigned i = 0; i < count; i++)
+      f->add_signature(make(rows[i]));
 
    shader->symbols->add_function(f);
 }
@@ -3527,6 +3883,9 @@ builtin_builder::add_image_function(const char *name,
                                     unsigned flags,
                                     enum ir_intrinsic_id intrinsic_id)
 {
+   if (wanted != NULL && strcmp(wanted, name) != 0)  /* port 1940 */
+      return;
+
    static const glsl_type *const types[] = {
       glsl_type::image1D_type,
       glsl_type::image2D_type,
@@ -5985,7 +6344,7 @@ builtin_builder::_atomic_counter_op(const char *intrinsic,
    MAKE_SIG(glsl_type::uint_type, avail, 1, counter);
 
    ir_variable *retval = body.make_temp(glsl_type::uint_type, "atomic_retval");
-   body.emit(call(shader->symbols->get_function(intrinsic), retval,
+   body.emit(call(named(intrinsic), retval,
                   sig->parameters));
    body.emit(ret(retval));
    return sig;
@@ -6016,7 +6375,7 @@ builtin_builder::_atomic_counter_op1(const char *intrinsic,
       parameters.push_tail(new(mem_ctx) ir_dereference_variable(neg_data));
 
       ir_function *const func =
-         shader->symbols->get_function("__intrinsic_atomic_add");
+         named("__intrinsic_atomic_add");
       ir_instruction *const c = call(func, retval, parameters);
 
       assert(c != NULL);
@@ -6024,7 +6383,7 @@ builtin_builder::_atomic_counter_op1(const char *intrinsic,
 
       body.emit(c);
    } else {
-      body.emit(call(shader->symbols->get_function(intrinsic), retval,
+      body.emit(call(named(intrinsic), retval,
                      sig->parameters));
    }
 
@@ -6042,7 +6401,7 @@ builtin_builder::_atomic_counter_op2(const char *intrinsic,
    MAKE_SIG(glsl_type::uint_type, avail, 3, counter, compare, data);
 
    ir_variable *retval = body.make_temp(glsl_type::uint_type, "atomic_retval");
-   body.emit(call(shader->symbols->get_function(intrinsic), retval,
+   body.emit(call(named(intrinsic), retval,
                   sig->parameters));
    body.emit(ret(retval));
    return sig;
@@ -6058,7 +6417,7 @@ builtin_builder::_atomic_op2(const char *intrinsic,
    MAKE_SIG(type, avail, 2, atomic, data);
 
    ir_variable *retval = body.make_temp(type, "atomic_retval");
-   body.emit(call(shader->symbols->get_function(intrinsic), retval,
+   body.emit(call(named(intrinsic), retval,
                   sig->parameters));
    body.emit(ret(retval));
    return sig;
@@ -6075,7 +6434,7 @@ builtin_builder::_atomic_op3(const char *intrinsic,
    MAKE_SIG(type, avail, 3, atomic, data1, data2);
 
    ir_variable *retval = body.make_temp(type, "atomic_retval");
-   body.emit(call(shader->symbols->get_function(intrinsic), retval,
+   body.emit(call(named(intrinsic), retval,
                   sig->parameters));
    body.emit(ret(retval));
    return sig;
@@ -6269,7 +6628,7 @@ builtin_builder::_image(image_prototype_ctr prototype,
 
    if (flags & IMAGE_FUNCTION_EMIT_STUB) {
       ir_factory body(&sig->body, mem_ctx);
-      ir_function *f = shader->symbols->get_function(intrinsic_name);
+      ir_function *f = named(intrinsic_name);
 
       if (flags & IMAGE_FUNCTION_RETURNS_VOID) {
          body.emit(call(f, NULL, sig->parameters));
@@ -6302,7 +6661,7 @@ builtin_builder::_memory_barrier(const char *intrinsic_name,
                                  builtin_available_predicate avail)
 {
    MAKE_SIG(glsl_type::void_type, avail, 0);
-   body.emit(call(shader->symbols->get_function(intrinsic_name),
+   body.emit(call(named(intrinsic_name),
                   NULL, sig->parameters));
    return sig;
 }
@@ -6324,7 +6683,7 @@ builtin_builder::_ballot()
    MAKE_SIG(glsl_type::uint64_t_type, shader_ballot, 1, value);
    ir_variable *retval = body.make_temp(glsl_type::uint64_t_type, "retval");
 
-   body.emit(call(shader->symbols->get_function("__intrinsic_ballot"),
+   body.emit(call(named("__intrinsic_ballot"),
                   retval, sig->parameters));
    body.emit(ret(retval));
    return sig;
@@ -6347,7 +6706,7 @@ builtin_builder::_read_first_invocation(const glsl_type *type)
    MAKE_SIG(type, shader_ballot, 1, value);
    ir_variable *retval = body.make_temp(type, "retval");
 
-   body.emit(call(shader->symbols->get_function("__intrinsic_read_first_invocation"),
+   body.emit(call(named("__intrinsic_read_first_invocation"),
                   retval, sig->parameters));
    body.emit(ret(retval));
    return sig;
@@ -6375,7 +6734,7 @@ builtin_builder::_dk_h2op()
    ir_variable *c = in_var(glsl_type::uint_type, "c");
    MAKE_SIG(glsl_type::uint_type, always_available, 4, ctl, a, b, c);
    ir_variable *retval = body.make_temp(glsl_type::uint_type, "retval");
-   body.emit(call(shader->symbols->get_function("__intrinsic_dk_h2op"), retval, sig->parameters));
+   body.emit(call(named("__intrinsic_dk_h2op"), retval, sig->parameters));
    body.emit(ret(retval));
    return sig;
 }
@@ -6399,7 +6758,7 @@ builtin_builder::_read_invocation(const glsl_type *type)
    MAKE_SIG(type, shader_ballot, 2, value, invocation);
    ir_variable *retval = body.make_temp(type, "retval");
 
-   body.emit(call(shader->symbols->get_function("__intrinsic_read_invocation"),
+   body.emit(call(named("__intrinsic_read_invocation"),
                   retval, sig->parameters));
    body.emit(ret(retval));
    return sig;
@@ -6418,7 +6777,7 @@ builtin_builder::_invocation_interlock(const char *intrinsic_name,
                                        builtin_available_predicate avail)
 {
    MAKE_SIG(glsl_type::void_type, avail, 0);
-   body.emit(call(shader->symbols->get_function(intrinsic_name),
+   body.emit(call(named(intrinsic_name),
                   NULL, sig->parameters));
    return sig;
 }
@@ -6439,7 +6798,7 @@ builtin_builder::_shader_clock(builtin_available_predicate avail,
 
    ir_variable *retval = body.make_temp(glsl_type::uvec2_type, "clock_retval");
 
-   body.emit(call(shader->symbols->get_function("__intrinsic_shader_clock"),
+   body.emit(call(named("__intrinsic_shader_clock"),
                   retval, sig->parameters));
 
    if (type == glsl_type::uint64_t_type) {
@@ -6470,7 +6829,7 @@ builtin_builder::_vote(const char *intrinsic_name,
 
    ir_variable *retval = body.make_temp(glsl_type::bool_type, "retval");
 
-   body.emit(call(shader->symbols->get_function(intrinsic_name),
+   body.emit(call(named(intrinsic_name),
                   retval, sig->parameters));
    body.emit(ret(retval));
    return sig;
@@ -6522,7 +6881,7 @@ _mesa_glsl_has_builtin_function(_mesa_glsl_parse_state *state, const char *name)
    ir_function *f;
    bool ret = false;
    mtx_lock(&builtins_lock);
-   f = builtins.shader->symbols->get_function(name);
+   f = builtins.named(name);
    if (f != NULL) {
       foreach_in_list(ir_function_signature, sig, &f->signatures) {
          if (sig->is_builtin_available(state)) {
@@ -6536,10 +6895,14 @@ _mesa_glsl_has_builtin_function(_mesa_glsl_parse_state *state, const char *name)
    return ret;
 }
 
-gl_shader *
-_mesa_glsl_get_builtin_function_shader()
+ir_function *
+_mesa_glsl_get_builtin_function(const char *name)
 {
-   return builtins.shader;
+   ir_function *f;
+   mtx_lock(&builtins_lock);
+   f = builtins.named(name);
+   mtx_unlock(&builtins_lock);
+   return f;
 }
 
 

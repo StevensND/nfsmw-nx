@@ -60,9 +60,12 @@ std::string VirtualKeyToString(VirtualKey vk);
  * @param default_key  Default key name (e.g. "Backtick", "F3").
  * @param description  Human-readable description for the settings UI.
  * @param callback     Function to invoke when the bound key is pressed.
+ * @param opens        kDeveloper: a window for whoever works on the port (port 1970): its key does nothing, and goes on to the
+ *                     game, unless developer_windows is true.
  */
+enum class BindOpens : bool { kPlayer, kDeveloper };
 void RegisterBind(std::string_view name, std::string_view default_key, std::string_view description,
-                  std::function<void()> callback);
+                  std::function<void()> callback, BindOpens opens = BindOpens::kPlayer);
 
 /**
  * Remove a previously registered keybind.

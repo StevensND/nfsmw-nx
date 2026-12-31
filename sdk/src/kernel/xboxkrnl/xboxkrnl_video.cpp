@@ -30,6 +30,7 @@
 #include <rex/types.h>
 #include <rex/runtime.h>
 #include <rex/thread.h>
+#include <rex/system/display_registers.h>  // port 2070: the blanks' grid
 #include <rex/system/export_resolver.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/kernel_state.h>
@@ -318,7 +319,8 @@ u32 VdEnableDisableClockGating_entry(u32 enabled) {
 
 // asura-nx (v1.0.0): with no GPU emulation (Renut), a host thread calls the guest's graphics interrupt callback as a
 // vblank (r3 = 0) every 16.67 ms, and the read-pointer write-back address is kept (unused). Off: the calls are ignored
-// with a warning, as before.
+// with a warning, as before. Port 2070 (2026-12-28): the blanks lie on a grid of the video mode's rate (each came 16.67 ms
+// after the last call's end), and the register the handler asks first says that it is one (rex/system/display_registers.h).
 REXCVAR_DEFINE_BOOL(asura_vd_interrupt_fallback, false, "Kernel",
                     "Without a GPU emulation (Renut), VdSetGraphicsInterruptCallback's callback is run as a 60 Hz "
                     "vblank from a host thread (asura-nx). false: the call is ignored, as before. Read when called")
@@ -353,6 +355,14 @@ void VdSetGraphicsInterruptCallback_entry(u32 callback, mapped_void user_data) {
             assert_not_null(thread);
             thread->set_name("GPU VSync Fallback");
             thread->SetActiveCpu(2);
+            namespace grid = rex::system::display_registers;
+            const auto now_ns = [] {
+              return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count());
+            };
+            const int64_t period = grid::PeriodNs(double(GetConfiguredVideoModeRefreshRate()));
+            int64_t due = now_ns() + period;
             while (g_vblank_running.load(std::memory_order_acquire)) {
               uint32_t cb = g_vblank_callback.load(std::memory_order_acquire);
               uint32_t ud = g_vblank_user_data.load(std::memory_order_acquire);
@@ -360,7 +370,11 @@ void VdSetGraphicsInterruptCallback_entry(u32 callback, mapped_void user_data) {
                 uint64_t args[] = {0, ud};
                 ks->function_dispatcher()->ExecuteInterrupt(thread->thread_state(), cb, args, 2);
               }
-              rex::thread::Sleep(std::chrono::microseconds(16666));
+              const int64_t now = now_ns();
+              if (now < due) {
+                rex::thread::Sleep(std::chrono::microseconds((due - now) / 1000 + 1));
+              }
+              due = grid::NextDue(due, now_ns(), period);
             }
             return 0;
           }));

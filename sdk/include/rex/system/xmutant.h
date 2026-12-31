@@ -30,7 +30,7 @@ class XMutant : public XObject {
 
   X_STATUS ReleaseMutant(uint32_t priority_increment, bool abandon, bool wait);
 
-  bool Save(stream::ByteStream* stream) override;
+  bool Save(stream::ByteStream* stream);
   static object_ref<XMutant> Restore(KernelState* kernel_state, stream::ByteStream* stream);
 
  protected:

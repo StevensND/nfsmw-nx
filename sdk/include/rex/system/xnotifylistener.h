@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 
@@ -52,21 +53,43 @@ class XNotifyListener : public XObject {
   void Initialize(uint64_t mask, uint32_t max_version);
 
   void EnqueueNotification(XNotificationID id, uint32_t data);
-  bool DequeueNotification(XNotificationID* out_id, uint32_t* out_data);
-  bool DequeueNotification(XNotificationID id, uint32_t* out_data);
+  // Port 1466 (host code round, 2026-12-27; idea 6653): an empty listener, what a game that asks every frame finds, is
+  // answered from the count alone, without the global critical region: false, and nothing changed, as before. The count is
+  // written in the region; a notification queued by another thread at the same moment is met by the next call, as when
+  // that thread had entered the region second.
+  // Port 1694 (host code round, 2026-12-27): no listener holds anything, what a game that asks every frame finds nearly always: every
+  // question's answer is then no, whichever listener is asked and whether there is one, so XNotifyGetNext need not look for it (the handle
+  // table, a reference taken and given back, two objects' lines). As port 1466's count, a moment old at most.
+  static bool NothingAnywhere() { return waiting_anywhere_.load(std::memory_order_relaxed) == 0; }
+  bool DequeueNotification(XNotificationID* out_id, uint32_t* out_data) {
+    return waiting_.load(std::memory_order_relaxed) && DequeueWaiting(out_id, out_data);
+  }
+  bool DequeueNotification(XNotificationID id, uint32_t* out_data) {
+    return waiting_.load(std::memory_order_relaxed) && DequeueWaiting(id, out_data);
+  }
 
-  bool Save(stream::ByteStream* stream) override;
+  bool Save(stream::ByteStream* stream);
   static object_ref<XNotifyListener> Restore(KernelState* kernel_state, stream::ByteStream* stream);
 
  protected:
   rex::thread::WaitHandle* GetWaitHandle() override { return wait_handle_.get(); }
 
  private:
+  bool DequeueWaiting(XNotificationID* out_id, uint32_t* out_data);
+  bool DequeueWaiting(XNotificationID id, uint32_t* out_data);
+  void CountWaiting() {
+    const uint32_t now = uint32_t(notifications_.size()), before = waiting_.load(std::memory_order_relaxed);
+    waiting_.store(now, std::memory_order_relaxed);
+    waiting_anywhere_.fetch_add(now - before, std::memory_order_relaxed);
+  }
+  static std::atomic<uint32_t> waiting_anywhere_;  // the sum of every listener's waiting_
+
   std::unique_ptr<rex::thread::Event> wait_handle_;
   rex::thread::global_critical_region global_critical_region_;
   std::vector<std::pair<XNotificationID, uint32_t>> notifications_;
   uint64_t mask_ = 0;
   uint32_t max_version_ = 0;
+  std::atomic<uint32_t> waiting_{0};  // notifications_.size(), written in the region (port 1466)
 };
 
 }  // namespace rex::system

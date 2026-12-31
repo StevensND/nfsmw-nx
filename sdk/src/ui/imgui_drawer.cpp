@@ -28,6 +28,7 @@
 #endif
 
 #include <imgui.h>
+#include <imgui_internal.h>  // port 1496: ErrorCallback
 
 namespace rex {
 namespace ui {
@@ -193,6 +194,15 @@ void ImGuiDrawer::Initialize() {
   // No mouse or keyboard: the menus are driven with the controller and the touch
   // screen (switch_imgui_input.h).
   nx::ConfigureNavigation(io);
+  // Port 1496 (host code round, 2026-12-27): ImGui's debug tools are not in this build (sdk/thirdparty/CMakeLists.txt), and
+  // with them went the tooltip that names a wrong use it has recovered from (a Begin without its End): the log has it now.
+  internal_state_->ErrorCallback = [](ImGuiContext*, void*, const char* message) {
+    static int written = 0;  // (such a fault comes back every frame)
+    if (written < 32) {
+      ++written;
+      REXLOG_ERROR("ImGui: {}", message ? message : "?");
+    }
+  };
 #endif
 
   AddFontsToAtlas();  // blur-nx (2026-11-18): also RebuildFonts's
@@ -476,11 +486,7 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
     if (!wanted) {
 #if REX_PLATFORM_SWITCH
       ImGui::SetCurrentContext(internal_state_);
-      const float to_logical = PhysicalToLogical(window_);
-      nx::UiEntry entry;
-      nx::ReadUiEntry(entry, float(window_->GetActualPhysicalWidth()) / 1280.0f * to_logical,
-                      float(window_->GetActualPhysicalHeight()) / 720.0f * to_logical);
-      nx::TrackShortcuts(entry.connected_gamepad ? entry.buttons : 0, state_entry);
+      nx::TrackShortcuts(nx::ReadUiButtons(), state_entry);  // port 1696
 #endif
       last_frame_time_ticks_ = rex::chrono::Clock::QueryHostTickCount();
       return;

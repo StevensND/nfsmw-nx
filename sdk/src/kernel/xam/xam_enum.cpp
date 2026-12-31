@@ -34,6 +34,14 @@ REXCVAR_DEFINE_BOOL(xam_create_enumerator_empty, true, "Kernel",
                     "refusing with INVALID_PARAMETER: a host has no custom soundtrack, marketplace list or the like, and "
                     "a title that builds one (NCAA Football 14's playlist) takes the handle. false: refused, as before");
 
+// Port 2002 (splatterhouse-nx, youlaX, its test 9, 2026-12-24).
+REXCVAR_DEFINE_BOOL(xam_enumerate_inline, true, "Kernel",
+                    "XamEnumerate with an overlapped is done on the calling thread and still returns ERROR_IO_PENDING (what a "
+                    "console's call does that ends before the return): it only copies items that are listed already. "
+                    "Splatterhouse's menu, which asks for the state once a frame, stayed black when the list came late or not "
+                    "at all; the one dispatch thread may also sleep in a dialog's answer. false: by the dispatch thread, as "
+                    "before");
+
 namespace rex {
 namespace kernel {
 namespace xam {
@@ -72,6 +80,14 @@ uint32_t xeXamEnumerate(uint32_t handle, uint32_t flags, mapped_void buffer_ptr,
     return result;
   } else if (overlapped_ptr) {
     assert_true(!items_returned);
+    static const bool complete_inline = REXCVAR_GET(xam_enumerate_inline);
+    if (complete_inline) {  // port 2002
+      uint32_t extended_error = 0;
+      uint32_t length = 0;
+      const X_RESULT result = run(extended_error, length);
+      REX_KERNEL_STATE()->CompleteOverlappedImmediateEx(overlapped_ptr, result, extended_error, length);
+      return X_ERROR_IO_PENDING;
+    }
     REX_KERNEL_STATE()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
     return X_ERROR_IO_PENDING;
   } else {

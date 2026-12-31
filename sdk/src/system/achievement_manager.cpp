@@ -13,12 +13,15 @@
 
 #include <algorithm>
 #include <chrono>
-#include <fstream>
+#include <cstdio>
 #include <string>
 #include <utility>
 
 #include <fmt/format.h>
 #include <rex/cvar.h>  // port 632
+#include <rex/filesystem.h>  // port 1297
+#include <rex/filesystem/no_throw.h>  // port 2071
+#include <rex/filesystem/rename_rule.h>  // port 1297
 #include <rex/logging.h>
 #include <toml++/toml.hpp>
 
@@ -55,15 +58,19 @@ bool AchievementManager::RegisterAchievement(AchievementInfo info) {
     return false;
 
   std::lock_guard lock(mutex_);
+  PutAchievement(std::move(info));
+  return true;
+}
+
+// Port 1468 (host code round, 2026-12-27; idea 6670): what RegisterAchievement and ReplaceAchievements both spelled out.
+[[gnu::noinline]] void AchievementManager::PutAchievement(AchievementInfo&& info) {
   auto existing =
       std::find_if(achievements_.begin(), achievements_.end(),
                    [&](const AchievementInfo& current) { return current.id == info.id; });
-  if (existing != achievements_.end()) {
-    *existing = std::move(info);
-  } else {
-    achievements_.push_back(std::move(info));
+  if (existing == achievements_.end()) {
+    existing = achievements_.emplace(existing);
   }
-  return true;
+  *existing = std::move(info);
 }
 
 void AchievementManager::RegisterAchievements(std::span<const AchievementInfo> achievements) {
@@ -78,17 +85,20 @@ void AchievementManager::ReplaceAchievements(std::vector<AchievementInfo> achiev
   for (auto& achievement : achievements) {
     if (RefuseIdZero(achievement.id))  // port 632
       continue;
-    auto existing =
-        std::find_if(achievements_.begin(), achievements_.end(),
-                     [&](const AchievementInfo& current) { return current.id == achievement.id; });
-    if (existing != achievements_.end()) {
-      *existing = std::move(achievement);
-    } else {
-      achievements_.push_back(std::move(achievement));
-    }
+    PutAchievement(std::move(achievement));
   }
   REXSYS_DEBUG("Achievement store: loaded {} entries", achievements_.size());
 }
+
+namespace {
+// One value of an [[achievements]] table, as LoadMetadataFile reads them (port 1468, idea 6670).
+[[gnu::noinline]] uint32_t TomlNumber(const toml::table& entry, const char* name) {
+  return static_cast<uint32_t>(entry[name].value_or<int64_t>(0));
+}
+[[gnu::noinline]] void TomlText(const toml::table& entry, const char* name, std::string& out) {
+  out = entry[name].value_or<std::string>("");
+}
+}  // namespace
 
 bool AchievementManager::LoadMetadataFile(const std::filesystem::path& path) {
   try {
@@ -107,14 +117,14 @@ bool AchievementManager::LoadMetadataFile(const std::filesystem::path& path) {
       }
 
       AchievementInfo info;
-      info.id = static_cast<uint32_t>((*entry)["id"].value_or<int64_t>(0));
-      info.label = (*entry)["label"].value_or<std::string>("");
-      info.description = (*entry)["description"].value_or<std::string>("");
-      info.unachieved_description = (*entry)["unachieved_description"].value_or<std::string>("");
-      info.icon_path = (*entry)["icon_path"].value_or<std::string>("");
-      info.image_id = static_cast<uint32_t>((*entry)["image_id"].value_or<int64_t>(0));
-      info.gamerscore = static_cast<uint32_t>((*entry)["gamerscore"].value_or<int64_t>(0));
-      info.flags = static_cast<uint32_t>((*entry)["flags"].value_or<int64_t>(0));
+      info.id = TomlNumber(*entry, "id");
+      TomlText(*entry, "label", info.label);
+      TomlText(*entry, "description", info.description);
+      TomlText(*entry, "unachieved_description", info.unachieved_description);
+      TomlText(*entry, "icon_path", info.icon_path);
+      info.image_id = TomlNumber(*entry, "image_id");
+      info.gamerscore = TomlNumber(*entry, "gamerscore");
+      info.flags = TomlNumber(*entry, "flags");
       if (RegisterAchievement(std::move(info))) {
         ++loaded;
       }
@@ -237,7 +247,14 @@ void AchievementManager::LoadUnlockState() {
     std::lock_guard lock(mutex_);
     save_path = unlock_save_path_;
   }
-  if (save_path.empty() || !std::filesystem::exists(save_path)) {
+  if (!save_path.empty() && rex::filesystem::Missing(save_path)) {
+    // Port 1297: a save that was cut off (the power) between its two renames left the last whole file beside this name.
+    std::filesystem::path aside = save_path;
+    aside += rex::filesystem::kReplacedSuffix;
+    std::error_code none;
+    std::filesystem::rename(aside, save_path, none);
+  }
+  if (save_path.empty() || rex::filesystem::Missing(save_path)) {
     return;
   }
 
@@ -281,6 +298,55 @@ void AchievementManager::LoadUnlockState() {
   }
 }
 
+bool WriteTextFileByTmp(const std::filesystem::path& path, std::string_view text, const char* who) {
+  std::error_code ec;
+  const std::filesystem::path folder = path.parent_path();
+  if (!folder.empty()) {
+    std::filesystem::create_directories(folder, ec);
+  }
+  if (ec) {
+    REXSYS_WARN("{}: cannot create {}: {}", who, folder.string(), ec.message());
+    return false;
+  }
+
+  std::filesystem::path temporary_path = path;
+  temporary_path += ".tmp";
+  // Port 1297 (2026-12-27): a card that is full was not noticed, and the cut text took the good file's place: the last bytes
+  // (all of a short text) reach the file when it is closed, and only the close says that they did not.
+  FILE* const file = rex::filesystem::OpenFile(temporary_path, "wb");
+  const bool written = file && std::fwrite(text.data(), 1, text.size(), file) == text.size();
+  const bool closed = file && std::fclose(file) == 0;
+  if (!written || !closed) {
+    REXSYS_WARN("{}: cannot write {}", who, temporary_path.string());
+    if (file) {
+      std::filesystem::remove(temporary_path, ec);  // a cut text: the card gets its room back
+    }
+    return false;
+  }
+
+  // The file before is only deleted when the new one has its name (it was deleted first); a folder is never replaced.
+  if (std::filesystem::is_directory(path, ec)) {
+    ec = std::make_error_code(std::errc::is_a_directory);
+  } else if (rex::filesystem::ReplaceByRename(
+                 temporary_path, path,
+                 [&ec](const std::filesystem::path& from, const std::filesystem::path& to) {
+                   std::error_code error;
+                   std::filesystem::rename(from, to, error);
+                   if (error) {
+                     ec = error;
+                   }
+                   return !error;
+                 },
+                 [](const std::filesystem::path& aside) {
+                   std::error_code none;
+                   std::filesystem::remove(aside, none);
+                 })) {
+    return true;
+  }
+  REXSYS_WARN("{}: rename failed: {}", who, ec.message());
+  return false;
+}
+
 void AchievementManager::SaveUnlockState() const {
   std::lock_guard save_lock(save_mutex_);
 
@@ -295,38 +361,12 @@ void AchievementManager::SaveUnlockState() const {
     return;
   }
 
-  std::error_code ec;
-  if (!save_path.parent_path().empty()) {
-    std::filesystem::create_directories(save_path.parent_path(), ec);
-  }
-  if (ec) {
-    REXSYS_WARN("Achievement save: cannot create {}: {}", save_path.parent_path().string(),
-                ec.message());
-    return;
-  }
-
   std::string content = "# Achievement unlock state - managed by ReXGlue runtime\n\n";
   for (const auto& [id, filetime] : unlocked) {
     content += fmt::format("[unlocked.{}]\nfiletime = {}\n\n", id, filetime);
   }
 
-  std::filesystem::path temporary_path = save_path;
-  temporary_path += ".tmp";
-  {
-    std::ofstream file(temporary_path, std::ios::binary);
-    if (!file) {
-      REXSYS_WARN("Achievement save: cannot write {}", temporary_path.string());
-      return;
-    }
-    file << content;
-  }
-
-  std::filesystem::remove(save_path, ec);
-  ec.clear();
-  std::filesystem::rename(temporary_path, save_path, ec);
-  if (ec) {
-    REXSYS_WARN("Achievement save: rename failed: {}", ec.message());
-  }
+  WriteTextFileByTmp(save_path, content, "Achievement save");
 }
 
 void AchievementManager::DispatchCallbacks(

@@ -16,7 +16,9 @@ namespace banjo::renderdoc { void GameFrame(); }  // me/banjo_renderdoc.cpp (ban
 // Port 258: the FPS overlay's "Shown" counter, one tick per image the player sees (renut_engine/display_sync.cpp, port
 // 196; a weak empty one stands in there for a port without this file).
 void RenutCountShownFrame() {
-    static FPSCounter *const shown_counter = fpsManager.GetCreateCounter("Shown");
+    static FPSCounter *shown_counter;  // (one thread, port 1691: no guard)
+    if (!shown_counter) [[unlikely]]
+        shown_counter = fpsManager.GetCreateCounter("Shown");
     shown_counter->Tick();
 }
 

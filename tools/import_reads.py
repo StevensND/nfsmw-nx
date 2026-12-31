@@ -44,14 +44,13 @@ def source_files(root):
 def matching(text, i, open_c, close_c):
     """The index just after the bracket closing the one at text[i] (None: unbalanced)."""
     depth = 0
-    for k in range(i, len(text)):
-        c = text[k]
-        if c == open_c:
+    for m in re.compile('[%s%s]' % (re.escape(open_c), re.escape(close_c))).finditer(text, i):  # (port 1045: not every character)
+        if m.group() == open_c:
             depth += 1
-        elif c == close_c:
+        else:
             depth -= 1
             if depth == 0:
-                return k + 1
+                return m.end()
     return None
 
 
@@ -88,6 +87,20 @@ def is_precise(t):
     return t in ('float', 'double')
 
 
+def same_texts(scan):
+    """Port 1045: import_reads() and hook_reads() scan the same sources, one after the other: the second scan of equal texts is the
+    first one's result (which nobody changes)."""
+    last = []
+
+    def scan_or_last(texts):
+        texts = list(texts)
+        if not last or last[0] != texts:
+            last[:] = [texts, scan(texts)]
+        return last[1]
+    return scan_or_last
+
+
+@same_texts
 def entry_signatures(texts):
     """{function name: [parameter lists]} of every definition `name(params) ... {` in the sources."""
     sigs = {}
@@ -267,10 +280,18 @@ def import_reads(root=ROOT):
 CTX_FUNC = re.compile(r'\b(\w+)\s*\(\s*(?:\[\[[^\]]*\]\]\s*)?(?:const\s+)?(?:rex::ppc::)?PPCContext\s*([&*])\s*(\w+)')
 
 
+# (ports 1672 to 1677's FullCall<NtSetEvent_entry>(ctx, base): the entry function is a parameter of the helper's template)
+TEMPLATE_HEAD = re.compile(r'\btemplate\s*<([^<>]*)>[^;{}]*$')
+
+
+@same_texts
 def context_functions(texts):
-    """{function name: [(context parameter name, '&' or '*', body)]} of every definition taking a PPCContext first."""
+    """{function name: [(context parameter name, '&' or '*', body, all its parameters' texts, its template's parameters' names)]} of
+    every definition taking a PPCContext first."""
     out = {}
     for text in texts:
+        if 'PPCContext' not in text:  # (port 1045)
+            continue
         for m in CTX_FUNC.finditer(text):
             start = text.rfind('(', 0, m.end())
             end = matching(text, start, '(', ')')
@@ -283,8 +304,100 @@ def context_functions(texts):
             b1 = matching(text, b0, '{', '}')
             if b1 is None:
                 continue
-            out.setdefault(m.group(1), []).append((m.group(3), m.group(2), text[b0 + 1:b1 - 1]))
+            head = TEMPLATE_HEAD.search(text, max(text.rfind(';', 0, m.start()), text.rfind('}', 0, m.start()), 0), m.start())
+            out.setdefault(m.group(1), []).append((m.group(3), m.group(2), text[b0 + 1:b1 - 1], split_params(text[start + 1:end - 1]),
+                                                   tuple(re.split(r'\W+', q.split('=')[0].strip())[-1] for q in head.group(1).split(','))
+                                                   if head else ()))
     return out
+
+
+COMMENT_OR_STRING = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.S)
+
+
+LABEL = re.compile(r'\bcase\b|\bdefault\s*:|[;{})]\s*\w+\s*:(?!:)')
+
+
+def statement_end(text, i):
+    """The index just after the statement that begins at text[i]: a block, or up to the first ; outside brackets (None: neither, or
+    one with a statement of its own behind its head, which this does not read)."""
+    m = re.compile(r'\s*').match(text, i)
+    i = m.end()
+    if text[i:i + 1] == '{':
+        return matching(text, i, '{', '}')
+    if re.match(r'(?:if|else|for|while|do|switch|case|default|try|return\s*\{)\b', text[i:]):
+        return None
+    depth = 0
+    for k in range(i, len(text)):
+        if text[k] in '([{':
+            depth += 1
+        elif text[k] in ')]}':
+            depth -= 1
+            if depth < 0:
+                return None
+        elif text[k] == ';' and depth == 0:
+            return k + 1
+    return None
+
+
+BOOL_PARAM = re.compile(r'(?:\[\[[^\]]*\]\]\s*)?(?:const\s+)?bool\s+(\w+)\s*(?:=.*)?$', re.S)
+
+
+def by_value_everywhere(body, name, ctx_funcs):
+    """Is `name` never handed to something that might take it by reference: as an argument it only goes to the functions of ctx_funcs
+    that take a bool there."""
+    for m in re.finditer(r'(?<=[(,])\s*%s\s*(?=[,)])' % re.escape(name), body):
+        depth, place, k = 0, 0, m.start() - 1
+        while k >= 0 and not (body[k] in '([{' and depth == 0):
+            depth += (body[k] in ')]}') - (body[k] in '([{')
+            place += body[k] == ',' and depth == 0
+            k -= 1
+        call = re.search(r'(\w+)\s*(?:<[\w:,\s]*>\s*)?$', body[:max(k, 0)]) if k >= 0 and body[k] == '(' else None
+        if not call:
+            return False
+        if call.group(1) in ('if', 'while', 'switch'):
+            continue
+        defs = ctx_funcs.get(call.group(1))
+        if not defs or any(place >= len(d[3]) or not BOOL_PARAM.match(d[3][place]) for d in defs):
+            return False
+    return True
+
+
+def without_untaken(body, name, value, ctx_funcs):
+    """`body` of a function whose bool parameter `name` its caller gives as the constant `value`: the constant in the name's place, and
+    without what then never runs: the statement of `if (name && ..)` for false (`if (!name && ..)` for true) and the unchosen side of
+    `name ? a : b`. A body that might change the parameter, or a form this does not read, stays as it is (more reads, never fewer)."""
+    body = COMMENT_OR_STRING.sub(lambda m: ' ' if m.group()[0] == '/' else m.group(), body)
+    n = re.escape(name)
+    if re.search(r'&\s*%s\b(?!\s*&)|(?:\+\+|--)\s*%s\b|\b%s\s*(?:\+\+|--|(?:[-+*/%%|&^]|<<|>>)?=(?!=))|[\w>*&]\s+%s\s*[;,=({\[]' % (n, n, n, n),
+                 re.sub(r'\b(?:return|case|else)\s+%s\b|&&\s*%s\b' % (n, n), '', body)) or not by_value_everywhere(body, name, ctx_funcs):
+        return body  # (assigned, its address taken, declared anew, or perhaps handed on by reference)
+    body = re.sub(r'\b%s\b' % n, 'true' if value else 'false', body)  # (handed on, it is the same constant there)
+    n = 'true' if value else 'false'
+    never = r'!\s*true' if value else 'false'
+    head = re.compile(r'\bif\s*\(\s*%s\s*(?=&&|\))' % never)
+    at = 0
+    while True:
+        m = head.search(body, at)
+        if not m:
+            break
+        at = m.end()
+        end = matching(body, body.index('(', m.start()), '(', ')')
+        if end is None:
+            continue
+        cond = body[m.end():end - 1]
+        depth, plain = 0, True  # (an || at the condition's own level could still make it true)
+        for k, c in enumerate(cond):
+            depth += c in '([{'
+            depth -= c in ')]}'
+            plain = plain and not (depth == 0 and (cond.startswith('||', k) or c in '?,'))
+        stop = statement_end(body, end) if plain else None
+        if stop is None or re.match(r'\s*else\b', body[stop:]) or LABEL.search(body, end, stop):  # (a label: a jump may enter)
+            continue
+        body = body[:m.start()] + ';' + body[stop:]
+        at = m.start()
+    side = r'[\w.\->\s]+?'
+    return re.sub(r'(?<=[(,=])(\s*)%s\s*\?\s*(%s)\s*:\s*(%s)\s*(?=[),;])' % (n, side, side),
+                  lambda m: m.group(1) + (m.group(2) if value else m.group(3)), body)
 
 
 def body_reads(body, ctx, kind, ctx_funcs, depth, guests=None):
@@ -292,7 +405,7 @@ def body_reads(body, ctx, kind, ctx_funcs, depth, guests=None):
     the functions it hands the context to (their definitions taking a PPCContext first); None when it hands the context
     on any other way, to a function not found, or too deep. guests (a set, game-code idea 107): a call of a guest
     function, (__imp__)sub_X(ctx, ...), adds X there instead of making the body unknown."""
-    if depth > 4:
+    if depth > 8:  # (it was 4: port 1462's spin-lock exports go six deep. A chain that goes round ends here, unknown)
         return None
     access = r'\.' if kind == '&' else r'->'
     reg = re.compile(r'\b%s\s*%s\s*(r\d+|f\d+|v\d+|cr\d|ctr|xer|lr|fpscr|msr|reserved)\b' % (re.escape(ctx), access))
@@ -306,7 +419,8 @@ def body_reads(body, ctx, kind, ctx_funcs, depth, guests=None):
             regs |= got
     rest = SHIM.sub(lambda s: '' if s.group(2) == ctx else s.group(0), rest)
     rest = HOST_WORDS.sub(lambda s: '' if s.group(1) == ctx else s.group(0), rest)
-    calls = re.compile(r'\b(\w+)\s*\(\s*[&*]?\s*%s\s*[,)]' % re.escape(ctx))
+    # (a template's instance too: port 1467's PrintAll<StringFormatData, u8>(ctx, ..))
+    calls = re.compile(r'\b(\w+)\s*(?:<(\s*[\w:]+(?:\s*(?:,|!=|==)\s*[\w:]+)*\s*)>\s*)?\(\s*[&*]?\s*%s\s*[,)]' % re.escape(ctx))
     for c in calls.finditer(rest):
         g = re.match(r'^(?:__imp__)?sub_([0-9A-F]{8})$', c.group(1))
         if g and guests is not None:
@@ -315,7 +429,17 @@ def body_reads(body, ctx, kind, ctx_funcs, depth, guests=None):
         defs = ctx_funcs.get(c.group(1))
         if not defs:
             return None
-        for name, sub_kind, sub in defs:
+        end = matching(rest, rest.index('(', c.start()), '(', ')')
+        args = split_params(rest[rest.index('(', c.start()) + 1:end - 1]) if end else []
+        given = [q.strip() for q in c.group(2).split(',')] if c.group(2) else []
+        for name, sub_kind, sub, params, names in defs:
+            for q, a in zip(names, given):  # (a template's own parameter in its body: what this instance is given)
+                if q and re.fullmatch(r'[\w:]+', a) and q not in (name, ctx):
+                    sub = re.sub(r'\b%s\b' % re.escape(q), a, sub)
+            for p, a in zip(params, args):  # (a constant given for a flag: what it switches off reads nothing here)
+                flag = BOOL_PARAM.match(p) if a in ('true', 'false') else None
+                if flag:
+                    sub = without_untaken(sub, flag.group(1), a == 'true', ctx_funcs)
             got = body_reads(sub, name, sub_kind, ctx_funcs, depth + 1, guests)
             if got is None:
                 return None

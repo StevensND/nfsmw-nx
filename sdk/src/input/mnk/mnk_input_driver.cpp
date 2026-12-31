@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <utility>
 
 // Port 159 (from fnxf_xiii): the keyboard as a pad also for XInputGetKeystroke (the keybind_* keys become VK_PAD_*
 // keystroke events, with the SDL driver's repeat: 400 ms, then every 100 ms), and the packet number advanced only when
@@ -227,6 +228,12 @@ static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_v
     }
   }
   return false;
+}
+
+// Port 1910: the one device, or none.
+bool MnkInputDriver::LookForDevices() {
+  const bool there = IsEnabled();
+  return std::exchange(was_there_, there) != there;
 }
 
 void MnkInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {

@@ -32,6 +32,8 @@
 #include <rex/kernel/xam/xsession_info.h>  // port 528
 #include <rex/kernel/xboxkrnl/error.h>
 #include <rex/kernel/xboxkrnl/threading.h>
+#include <rex/net/guest_sockaddr.h>  // port 1034
+#include <rex/net/socket.h>
 #include <rex/logging.h>
 #include <rex/hook.h>
 #include <rex/types.h>
@@ -41,6 +43,7 @@
 #include <rex/system/xsocket.h>
 #include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
+#include "select_set.h"  // port 1222
 
 #if REX_PLATFORM_WIN32
 // NOTE: must be included last as it expects windows.h to already be included.
@@ -54,6 +57,7 @@
 #endif
 
 REXCVAR_DECLARE(bool, net_offline_sockets);  // system/xsocket.cpp (port 55)
+REXCVAR_DECLARE(bool, net_host_sockaddr_exact);  // system/xsocket.cpp (port 1034)
 // Port 605 (kanelynch-nx, c06723c, 2026-12-06): see NetDll_WSARecvFrom_entry and NetDll_WSAWaitForMultipleEvents_entry.
 REXCVAR_DEFINE_BOOL(net_overlapped_exact, true, "Kernel",
                     "XNet as on the console: on an offline socket (net_offline_sockets) an overlapped WSARecvFrom is "
@@ -62,6 +66,11 @@ REXCVAR_DEFINE_BOOL(net_overlapped_exact, true, "Kernel",
                     "fWaitAll is false, takes its milliseconds as milliseconds and returns the event's index or "
                     "WSA_WAIT_TIMEOUT (Kane & Lynch's System Link host hung on each). false: as before (the receive "
                     "fails, the two exports are stubs, the wait as it was)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2074 (tf2rotf-nx): select_set.h.
+REXCVAR_DEFINE_BOOL(net_select_empty_invalid, true, "Kernel",
+                    "NetDll_select with no socket in any set answers -1 with WSAEINVAL at once, as Winsock does. false: "
+                    "the host's select is asked (on the Switch it sleeps for the time given, with none for ever)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DECLARE(bool, mw3_xgi_session_info);  // kernel/xam/apps/xgi_app.cpp (port 528)
 
@@ -261,6 +270,7 @@ u32 NetDll_XNetRandom_entry(u32 caller, mapped_void buffer_ptr, u32 length) {
     rex::kernel::FillGuestRandom(static_cast<void *>(buffer_ptr), length);
   else
     std::memset(buffer_ptr, 0xBB, length);
+  rex::memory::MarkExportWrite(buffer_ptr.host_address(), length);  // port 1737
 
   return 0;
 }
@@ -354,7 +364,9 @@ int TakeDatagram(XSocket* socket, const PendingRecv& call) {
   for (const auto& b : call.buffers) {
     if (offset >= uint32_t(got)) break;
     const uint32_t n = std::min(b.second, uint32_t(got) - offset);
-    std::memcpy(REX_KERNEL_MEMORY()->TranslateVirtual(b.first), data.data() + offset, n);
+    uint8_t* const to = REX_KERNEL_MEMORY()->TranslateVirtual(b.first);
+    std::memcpy(to, data.data() + offset, n);
+    rex::memory::MarkExportWrite(to, n);  // port 1737
     offset += n;
   }
   if (call.from) {
@@ -866,6 +878,14 @@ REXCVAR_DEFINE_BOOL(guest_network, false, "Kernel",
                     "Let the game open network sockets (Xbox Live / system link). false = no network, as with the "
                     "cable unplugged");
 
+// Port 1034 (burnout-nx): after a call on a host socket failed, its Winsock error for the game. False: not known (an offline
+// socket, or net_host_sockaddr_exact off): the caller sets what it set before.
+static bool SetHostSocketError(const XSocket* socket) {
+  if (socket->offline() || !socket->last_error()) return false;
+  XThread::SetLastError(socket->last_error());
+  return true;
+}
+
 u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
   // port 55: net_offline_sockets gives the game sockets without a host socket (XSocket::Initialize) instead.
   if (!REXCVAR_GET(guest_network) && !REXCVAR_GET(net_offline_sockets)) {
@@ -912,7 +932,7 @@ i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
   }
 
   auto ret = socket->Shutdown(how);
-  if (ret == -1) {
+  if (ret == -1 && !SetHostSocketError(socket.get())) {
 #if REX_PLATFORM_WIN32
     uint32_t error_code = WSAGetLastError();
     XThread::SetLastError(error_code);
@@ -933,6 +953,7 @@ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optnam
   }
 
   X_STATUS status = socket->SetOption(level, optname, optval_ptr, optlen);
+  if (XFAILED(status)) SetHostSocketError(socket.get());
   return XSUCCEEDED(status) ? 0 : -1;
 }
 
@@ -946,7 +967,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
 
   X_STATUS status = socket->IOControl(cmd, arg_ptr);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    if (!SetHostSocketError(socket.get())) XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
     return -1;
   }
 
@@ -965,7 +986,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
   N_XSOCKADDR_IN native_name(name);
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    if (!SetHostSocketError(socket.get())) XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
     return -1;
   }
 
@@ -983,7 +1004,7 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
   N_XSOCKADDR native_name(name);
   X_STATUS status = socket->Connect(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    if (!SetHostSocketError(socket.get())) XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
     return -1;
   }
 
@@ -1000,7 +1021,7 @@ u32 NetDll_listen_entry(u32 caller, u32 socket_handle, i32 backlog) {
 
   X_STATUS status = socket->Listen(backlog);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    if (!SetHostSocketError(socket.get())) XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
     return -1;
   }
 
@@ -1032,6 +1053,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
 
     return new_socket->handle();
   } else {
+    SetHostSocketError(socket.get());
     return -1;
   }
 }
@@ -1045,23 +1067,22 @@ struct host_set {
   uint32_t count;
   object_ref<XSocket> sockets[64];
 
-  void Load(const x_fd_set* guest_set) {
-    assert_true(guest_set->fd_count < 64);
-    this->count = guest_set->fd_count;
-    for (uint32_t i = 0; i < this->count; ++i) {
-      auto socket_handle = static_cast<X_HANDLE>(guest_set->fd_array[i]);
-      if (socket_handle == -1) {
-        this->count = i;
-        break;
-      }
-      // Convert from Xenia -> native
-      auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
-      if (!socket) {
-        this->count = i;
-        break;
-      }
-      this->sockets[i] = socket;
+  // Port 1222 (select_set.h): false when one of the handles is no socket; WSAENOTSOCK is set then.
+  bool Load(const x_fd_set* guest_set) {
+    this->count = 0;
+    const int taken = LoadSelectSet(
+        guest_set->fd_count, [&](uint32_t i) { return uint32_t(guest_set->fd_array[i]); },
+        [&](uint32_t i, uint32_t handle) {
+          // Convert from Xenia -> native
+          this->sockets[i] = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(handle);
+          return bool(this->sockets[i]);
+        });
+    if (taken < 0) {
+      XThread::SetLastError(0x2736);  // WSAENOTSOCK
+      return false;
     }
+    this->count = uint32_t(taken);
+    return true;
   }
 
   void Store(x_fd_set* guest_set) {
@@ -1075,15 +1096,34 @@ struct host_set {
   void Store(fd_set* native_set) {
     FD_ZERO(native_set);
     for (uint32_t i = 0; i < this->count; ++i) {
+      if (!Selectable(this->sockets[i].get())) continue;
       FD_SET(this->sockets[i]->native_handle(), native_set);
     }
+  }
+
+  // Port 1034: a POSIX fd_set is a bit for each descriptor: one without (an offline or closed socket) wrote outside it.
+  static bool Selectable([[maybe_unused]] const XSocket* socket) {
+#if REX_PLATFORM_WIN32
+    return true;  // an array of handles: select says no itself, as before
+#else
+    return socket->native_handle() < uint64_t(FD_SETSIZE);
+#endif
+  }
+
+  int Highest(int so_far) const {
+    for (uint32_t i = 0; i < this->count; ++i) {
+      if (Selectable(this->sockets[i].get())) {
+        so_far = rex::net::HighestPlusOne(so_far, int64_t(this->sockets[i]->native_handle()));
+      }
+    }
+    return so_far;
   }
 
   void UpdateFrom(fd_set* native_set) {
     uint32_t new_count = 0;
     for (uint32_t i = 0; i < this->count; ++i) {
       auto socket = this->sockets[i];
-      if (FD_ISSET(socket->native_handle(), native_set)) {
+      if (Selectable(socket.get()) && FD_ISSET(socket->native_handle(), native_set)) {
         this->sockets[new_count++] = socket;
       }
     }
@@ -1097,20 +1137,24 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
   host_set host_readfds = {};
   fd_set native_readfds = {};
   if (readfds) {
-    host_readfds.Load(readfds);
+    if (!host_readfds.Load(readfds)) return -1;  // port 1222
     host_readfds.Store(&native_readfds);
   }
   host_set host_writefds = {};
   fd_set native_writefds = {};
   if (writefds) {
-    host_writefds.Load(writefds);
+    if (!host_writefds.Load(writefds)) return -1;
     host_writefds.Store(&native_writefds);
   }
   host_set host_exceptfds = {};
   fd_set native_exceptfds = {};
   if (exceptfds) {
-    host_exceptfds.Load(exceptfds);
+    if (!host_exceptfds.Load(exceptfds)) return -1;
     host_exceptfds.Store(&native_exceptfds);
+  }
+  if (SelectOfNothing(host_readfds.count, host_writefds.count, host_exceptfds.count) && REXCVAR_GET(net_select_empty_invalid)) {
+    XThread::SetLastError(kWsaEInval);  // port 2074; the guest's sets stay as they are
+    return -1;
   }
   timeval* timeout_in = nullptr;
   timeval timeout;
@@ -1121,8 +1165,15 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
                                              reinterpret_cast<int32_t*>(&timeout.tv_usec));
     timeout_in = &timeout;
   }
+  // Port 1034 (burnout-nx).
+  if (REXCVAR_GET(net_host_sockaddr_exact)) {
+    nfds = host_exceptfds.Highest(host_writefds.Highest(host_readfds.Highest(0)));
+  }
   int ret = select(nfds, readfds ? &native_readfds : nullptr, writefds ? &native_writefds : nullptr,
                    exceptfds ? &native_exceptfds : nullptr, timeout_in);
+  if (ret < 0 && REXCVAR_GET(net_host_sockaddr_exact)) {
+    XThread::SetLastError(rex::net::last_error_wsa());
+  }
   if (readfds) {
     host_readfds.UpdateFrom(&native_readfds);
     host_readfds.Store(readfds);
@@ -1140,6 +1191,14 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
   return ret;
 }
 
+// Port 1737: the store cards of what a receive wrote. (Windows cuts a datagram that is too long, fills the buffer and answers -1.)
+static void MarkReceived(const mapped_void& buffer, uint32_t length, int ret, [[maybe_unused]] bool offline) {
+#if REX_PLATFORM_WIN32
+  if (ret < 0 && !offline) ret = int(std::min<uint32_t>(length, INT32_MAX));
+#endif
+  if (ret > 0) rex::memory::MarkExportWrite(buffer.host_address(), std::min(uint32_t(ret), length));
+}
+
 u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags) {
   auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
   if (!socket) {
@@ -1148,7 +1207,10 @@ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
     return -1;
   }
 
-  return socket->Recv(buf_ptr, buf_len, flags);
+  const int ret = socket->Recv(buf_ptr, buf_len, flags);
+  MarkReceived(buf_ptr, buf_len, ret, socket->offline());
+  if (ret < 0) SetHostSocketError(socket.get());
+  return ret;
 }
 
 u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len,
@@ -1167,6 +1229,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   uint32_t native_fromlen = fromlen_ptr ? fromlen_ptr.value() : 0;
   int ret =
       socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
+  MarkReceived(buf_ptr, buf_len, ret, socket->offline());
 
   if (from_ptr) {
     from_ptr->sin_family = native_from.sin_family;
@@ -1184,6 +1247,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
       XThread::SetLastError(socket->last_error());
       return ret;
     }
+    if (SetHostSocketError(socket.get())) return ret;  // port 1034
 // TODO: Better way of getting the error code
 #if REX_PLATFORM_WIN32
     uint32_t error_code = WSAGetLastError();
@@ -1204,7 +1268,9 @@ u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
     return -1;
   }
 
-  return socket->Send(buf_ptr, buf_len, flags);
+  const int ret = socket->Send(buf_ptr, buf_len, flags);
+  if (ret < 0) SetHostSocketError(socket.get());
+  return ret;
 }
 
 u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags,
@@ -1217,7 +1283,9 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
   }
 
   N_XSOCKADDR_IN native_to(to_ptr);
-  return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  const int ret = socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  if (ret < 0) SetHostSocketError(socket.get());
+  return ret;
 }
 
 u32 NetDll___WSAFDIsSet_entry(u32 socket_handle, ppc_ptr_t<x_fd_set> fd_set) {

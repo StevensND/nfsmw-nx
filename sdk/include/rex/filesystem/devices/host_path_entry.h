@@ -40,7 +40,8 @@ class HostPathEntry : public Entry {
   };
   static HostPathEntry* Create(Device* device, Entry* parent,
                                const std::filesystem::path& full_path,
-                               rex::filesystem::FileInfo file_info, const IndexHint* hint = nullptr);
+                               rex::filesystem::FileInfo file_info, const IndexHint* hint = nullptr,
+                               bool overrides = true);  // false (port 1950): a player's mod, not the app's own copy of the file
 
   const std::filesystem::path& host_path() const { return host_path_; }
   // rr6-nx (2026-11-10): host_path_ is an LZ4 block file (NAME.lz4b, rex/filesystem/lz4_blocks.h) shown as NAME with
@@ -86,6 +87,11 @@ class HostPathEntry : public Entry {
     children_complete_ = false;
   }
 
+  // Port 1950 (rex/filesystem/mods.h), while the tree is made and nobody has an entry of it: `child` in the place of this folder's file of the
+  // same name (under the name as the game spells it), or behind the others; a folder that is in the tree alone, with nothing in it.
+  void PutChild(std::unique_ptr<HostPathEntry> child);
+  HostPathEntry* AddFolder(std::string_view name);
+
   X_STATUS Open(uint32_t desired_access, File** out_file) override;
   bool Truncate() override;
 
@@ -118,7 +124,7 @@ class HostPathEntry : public Entry {
   std::unique_ptr<Entry> CreateEntryInternal(const std::string_view name,
                                              uint32_t attributes) override;
   bool DeleteEntryInternal(Entry* entry) override;
-  X_STATUS RenameEntryInternal(const std::vector<std::string_view>& path_parts) override;
+  X_STATUS RenameEntryInternal(const std::vector<std::string_view>& path_parts, bool replace_existing) override;
 
   std::filesystem::path host_path_;
   bool children_complete_ = false;

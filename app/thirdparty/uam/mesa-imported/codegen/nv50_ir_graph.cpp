@@ -26,6 +26,8 @@
 #include <stack>
 #include "codegen/nv50_ir.h"
 
+extern "C" unsigned nv50_ir_get_banjo_flags2();  // port 1759
+
 namespace nv50_ir {
 
 Graph::Graph()
@@ -261,11 +263,26 @@ public:
       nodes[graph->getSize()] = 0;
 
       // TODO: argh, use graph->sequence instead of tag and just raise it by > 1
-      for (IteratorRef it = graph->iteratorDFS(); !it->end(); it->next())
-         reinterpret_cast<Graph::Node *>(it->get())->tag = 0;
+      IteratorRef all = graph->iteratorDFS();
+      for (; !all->end(); all->next())
+         reinterpret_cast<Graph::Node *>(all->get())->tag = 0;
 
-      if (graph->getRoot())
-         search(graph->getRoot(), graph->nextSequence());
+      if (graph->getRoot()) {
+         const int sequence = graph->nextSequence();
+         search(graph->getRoot(), sequence);
+         // Port 1759 (Mesa's fault, 2026-12-27; nv50_ir_set_banjo_flags2 bit 8192: as Mesa): a node with a forward edge that is met
+         // before its last cross edge fits neither of search()'s rules (the count of all its edges by a forward one, the first of
+         // them by a cross one) and was left out: with a return after a loop in main() that is the shader's last block, never
+         // emitted, and the jumps to it went to the shader's start: the GPU ran for ever. What is reachable and was left out is
+         // taken now, behind the rest. Nothing left out: the same order as before.
+         if (!(nv50_ir_get_banjo_flags2() & 8192u)) {
+            for (all->reset(); !all->end(); all->next()) {
+               Graph::Node *node = reinterpret_cast<Graph::Node *>(all->get());
+               if (node->getSequence() < sequence)
+                  search(node, sequence);
+            }
+         }
+      }
    }
 
    ~CFGIterator()

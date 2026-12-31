@@ -26,6 +26,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guest_image  # noqa: E402  (port 1043)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repository root
 APP = os.path.join(ROOT, 'app')
 GEN = os.path.join(APP, 'generated')
@@ -42,24 +45,51 @@ SOURCES = [os.path.join(APP, 'src'), os.path.join(SDK, 'src'), os.path.join(SDK,
 # because of a comment in cvar_menu.cpp). The .txt files (localized.txt among them) are still read whole; the tomls and CMakeLists.txt
 # without their # comments (2026-10-19).
 CODE_SUFFIXES = ('.cpp', '.cc', '.c', '.h', '.hpp', '.inc')
+# Batch 9, idea 5700 (2026-12-27): lists for a tool, which name functions and replace none: the prefetch, silent-store and skip rules (an
+# address of a load and its function; tools/leaf_dead_stores.py's RULE_FILES, which that step leaves out of its scan already), the addresses
+# two renderers share (tools/d3d/d3d_record_hooks.py reads them), and Renut's handlers of the UNHOOKED forms, which no build registers.
+# Read as hooks, a load's rule kept every call of the function it names on the weak alias: out of the callers' copies, and with registers
+# handed over at its return for a hook nobody wrote. (localized*.txt and hand.txt stay: a copy or a native does stand in for those.)
+# RENUT_LISTS_AS_HOOKS=1: read as hooks, as before.
+LISTS_AS_HOOKS = os.environ.get('RENUT_LISTS_AS_HOOKS', '0') == '1'
+NAMING_LISTS = [os.path.normcase(os.path.join(APP, 'src', *p)) for p in (
+    ('cpu', 'hot', 'prefetch_ahead.txt'), ('cpu', 'hot', 'prefetch_ab.txt'), ('cpu', 'hot', 'prefetch_rules.txt'),
+    ('cpu', 'hot', 'silent_stores.txt'), ('cpu', 'hot', 'skip_rules.txt'), ('me', 'banjo_renut_shared.txt'))]
 
 
 def CodeOnly(text):
     text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
     text = re.sub(r'//[^\n]*', ' ', text)
+    if not LISTS_AS_HOOKS:  # (idea 5700: a handler that compiles and is registered nowhere)
+        text = re.sub(r'\bBANJO_RENUT_UNHOOKED_HOOK\w*\(\s*sub_[0-9A-Fa-f]{8}', ' ', text)
     return re.sub(r'__imp__sub_[0-9A-Fa-f]{8}', ' ', text)
 
 
-def code_address_re(gen):
-    """renut-ultimate (2026-11-16, port 144; tw2de_nx's): the guest code addresses the hook sources name: 82xxxxxx, and
-    83xxxxxx too when the game's code runs there (its function table, <project>_init.cpp, has entries at 0x83000000 and
-    above: TW2's sub_833C2518 ...); a hook there was not seen, so its calls went past it. A tree without such entries
-    reads the sources as before (an 83xxxxxx number there is not a function)."""
-    import glob as _glob
-    for p in _glob.glob(os.path.join(gen, '*_init.cpp')):
-        if re.search(r'\{ 0x83[0-9A-Fa-f]{6},', open(p, encoding='utf-8', errors='ignore').read()):
-            return r'(?<![0-9A-Fa-f])(8[23][0-9A-Fa-f]{6})(?![0-9A-Fa-f])'
-    return r'(?<![0-9A-Fa-f])(82[0-9A-Fa-f]{6})(?![0-9A-Fa-f])'
+code_address_re = guest_image.code_address_re  # (port 144; port 1043: and code from 84000000 on)
+
+
+# Port 1038 (clos2-nx, 2026-12-25): sources that name functions and replace none. app/src/renut_branch_thunks.inc (port 688) lists a
+# game's `b target` thunks: each is registered at its own address and runs its target, which stays the generated function. The code
+# generator's own sources, which no game runs, name the save / restore helpers they look for in an image, and functions in their
+# comments. Read as hooks, here and in the scans by name (dead_ctx_defs.hooked_names, call_reloads.hooked_named, localize_native's
+# Hooks, stale_mentions), the thunks' targets and those helpers looked replaced: their calls stayed weak and out of the callers'
+# copies, and a function that ends in such a helper (nearly all with a frame, in a game whose registers stay in ctx) read "every
+# register": 4,854 calls and 4,768 copy members lost in Dragon Age II. tools/leaf_dead_stores.py's address_taken() still reads the
+# thunk list: a thunk's target can be entered from anywhere. RENUT_THUNKS_AS_HOOKS=1: read as hooks, as before.
+NAMES_ONLY = [os.path.normcase(os.path.abspath(p)) for p in (os.path.join(APP, 'src', 'renut_branch_thunks.inc'),
+                                                             os.path.join(SDK, 'src', 'codegen'),
+                                                             os.path.join(SDK, 'include', 'rex', 'codegen'))]
+THUNKS_AS_HOOKS = os.environ.get('RENUT_THUNKS_AS_HOOKS', '0') == '1'
+
+
+def names_only(path):
+    """Port 1038: does this source only name functions (NAMES_ONLY; idea 5700: NAMING_LISTS)?"""
+    if not LISTS_AS_HOOKS and os.path.normcase(os.path.abspath(path)) in NAMING_LISTS:
+        return True
+    if THUNKS_AS_HOOKS:
+        return False
+    path = os.path.normcase(os.path.abspath(path))
+    return any(path == p or path.startswith(p + os.sep) for p in NAMES_ONLY)
 
 
 def hooked(gen=GEN):
@@ -76,6 +106,8 @@ def hooked(gen=GEN):
             # hooks and calls nothing. Read as hooks, its 267 names kept the job roots' calls weak and out of the copies (243 of
             # Beautiful Katamari's copies gone at the next regeneration). RENUT_HOT_OPT_NAMED=1: read, as before the fix.
             if os.path.basename(path) == 'banjo_hot_opt.inc' and os.environ.get('RENUT_HOT_OPT_NAMED', '0') != '1':
+                continue
+            if names_only(path):  # port 1038
                 continue
             try:
                 text = open(path, encoding='utf-8', errors='ignore').read()

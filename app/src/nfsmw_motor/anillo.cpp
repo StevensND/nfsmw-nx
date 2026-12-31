@@ -25,6 +25,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <iterator>
+#include <optional>
 #include <thread>
 
 #include <rex/cvar.h>  // port 161
@@ -260,21 +262,38 @@ DK_NFSMW_GANCHO_CRUDO(sub_825989D8) {
   __imp__sub_825989D8(ctx, base);
   if (!Listo())
     return;
-  render_thread::QueueFrame([frontal, resuelto, swap] {
+  // What the Swap hands to the render thread, in a ring (port 1696): QueueFrame returns with kMaxFramesAhead frames unfinished at most.
+  struct alignas(64) DatosSwap {
+    u32 frontal, resuelto;
+    uint64_t swap;
+    std::optional<d3d::TextureFetchConstant> formato;  // port 1252
+  };
+  static DatosSwap datos[8];
+  static_assert(std::size(datos) >= render_thread::kMaxFramesAhead + 2);
+  DatosSwap &estos = datos[swap % std::size(datos)];
+  estos.frontal = frontal;
+  estos.resuelto = resuelto;
+  estos.swap = swap;
+  // Port 1252: the front buffer's header as the game gives it (it can be another than the resolve's).
+  estos.formato.reset();
+  if (const auto *cabecera = PresentResolvedAliasOn() ? GuestPtr<const d3d::BaseTexture>(frontal) : nullptr)
+    estos.formato = cabecera->Format;
+  render_thread::QueueFrame([](void *arg) {
+    const DatosSwap &d = *static_cast<const DatosSwap *>(arg);
+    const uint64_t swap = d.swap;
+    const bool despues = BookkeepingAfterPresent();  // port 161
     PresentImage image;
     {
-      // Measures the acquire inside busy only if there is contention.
-      std::unique_lock lock(State().mutex);
+      std::lock_guard lock(State().mutex);
+      const u32 frontal = d.formato ? PresentTextureVaLocked(d.frontal, *d.formato) : d.frontal;
       image = FrontBufferImageLocked(frontal);
       // Diagnostics of the first image: ten Swaps in a row of every 600 (the game may alternate front buffers: one of
       // every 60 only sees the even ones), with the buffer, whether there is an image and whether it is a resolve's
       // destination.
       static uint32_t swaps = 0;
       if (swaps++ % 600 < 10) {
-        REXLOG_INFO("[deko3d_d3d] Swap {}: búfer frontal {:08X} (último resolve a {:08X}) -> {}{} ({}x{})", swaps - 1,
-                    frontal, resuelto,
-                    image.texture ? "imagen" : "SIN IMAGEN", "",
-                    image.width, image.height);
+        REXLOG_INFO("[deko3d_d3d] Swap {}: búfer frontal {:08X} (último resolve a {:08X}) -> {} ({}x{})", swaps - 1,
+                    d.frontal, d.resuelto, image.texture ? "imagen" : "SIN IMAGEN", image.width, image.height);
       }
       if (image.texture)
         State().last_front_buffer = frontal;
@@ -283,36 +302,25 @@ DK_NFSMW_GANCHO_CRUDO(sub_825989D8) {
       // the GPU and the display first, and the bookkeeping runs while the GPU draws it (fnxf_xiii: 15-37 ms spikes
       // there held the submit back). It still comes before the next frame's commands (one render thread). The
       // resolution latch stays before the present: the swapchain follows it (05/11, live 720p/1080p).
-      if (!BookkeepingAfterPresent()) {
+      if (!despues) {
         AdvanceTextureFrameLocked();
         AdvanceStreamCacheFrameLocked();
       }
       LatchResolutionScaleLocked();
     }
-    if (!BookkeepingAfterPresent()) {
-      MaybeReportMemory();
-      // What the base's Swap does with memory at each frame (the heap).
-      ReleaseIdlePrebuiltPipelines();
-      ReleaseSpareBuffersWhenHeapShort();
-    }
+    if (!despues)
+      MaybeLookAtHeap();  // port 1699: the memory report, the unused pipelines and the spare buffers
     Video::NotePresentingSwap(swap);
     Video::Present(image.texture ? &image : nullptr);
-    {
-      // Also covers the wait to synchronise the pipeline list.
-      std::unique_lock lock(State().mutex);
-      SyncPipelineListLocked();
-      if (BookkeepingAfterPresent()) {  // port 161
-        AdvanceTextureFrameLocked();
-        AdvanceStreamCacheFrameLocked();
-      }
+    if (despues) {
+      std::lock_guard lock(State().mutex);
+      AdvanceTextureFrameLocked();
+      AdvanceStreamCacheFrameLocked();
     }
-    if (BookkeepingAfterPresent()) {
-      MaybeReportMemory();  // port 161
-      ReleaseIdlePrebuiltPipelines();  // like the base's Swap
-      ReleaseSpareBuffersWhenHeapShort();
-    }
+    if (despues)
+      MaybeLookAtHeap();
     rex::latency::NotePresented(swap);
     banjo::display_sync::NotePresented(swap);  // like the base's Swap
-  });
+  }, &estos);
   RunReadyCallbacks();
 }

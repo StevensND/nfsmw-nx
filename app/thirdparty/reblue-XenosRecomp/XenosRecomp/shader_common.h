@@ -117,6 +117,23 @@
 #define RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X)
 #endif
 
+// Port 1762 (svr2007-nx, seaman-271, 2026-12-27): NORMAL3 beside NORMAL2: 8 of SmackDown vs. Raw 2007's vertex shaders blend four normals
+// (NORMAL0-3); with no row for the last it had no vk::location and DXC refused the SPIR-V, as NORMAL2's had. Location 30, so not with a
+// set that takes it. A port switch like those, off by default (every pipeline would get one more zero-stream attribute;
+// svr2007-nx: 1, with NORMAL2 1); with a set that takes 30 on, or without NORMAL2, it is an error, not a silent drop of the row.
+#ifndef RENUT_VERTEX_INPUT_NORMAL3
+#define RENUT_VERTEX_INPUT_NORMAL3 0
+#endif
+#if RENUT_VERTEX_INPUT_NORMAL3 && (!RENUT_VERTEX_INPUT_NORMAL2 || RENUT_VERTEX_INPUTS_POSITION5_7 || RENUT_VERTEX_INPUTS_POSITION5_6 || \
+                                   RENUT_VERTEX_INPUTS_COLORS || (defined(RENUT_VERTEX_INPUT_PSIZE) && RENUT_VERTEX_INPUT_PSIZE))
+#error "RENUT_VERTEX_INPUT_NORMAL3 needs RENUT_VERTEX_INPUT_NORMAL2 and shares location 30 with POSITION5_7, POSITION5_6, COLORS and PSIZE"
+#endif
+#if RENUT_VERTEX_INPUT_NORMAL3
+#define RENUT_VERTEX_INPUT_NORMAL3_ROW(X) X(Normal, 3, 30)
+#else
+#define RENUT_VERTEX_INPUT_NORMAL3_ROW(X)
+#endif
+
 // Port 820 (mua-nx 53c8f885, 2026-12-04): PSIZE0-2, which Marvel: Ultimate Alliance's particle vertex shader
 // (vs_a20bfb80aaf6c745, shaders/particle.igb) reads as vertex inputs: with no rows they had no vk::location and DXC refused
 // the SPIR-V (the pgr3-nx failure above), so the shader was left out of the cache and its particle draws were skipped.
@@ -178,6 +195,7 @@
     RENUT_VERTEX_INPUTS_29_31(X) \
     RENUT_VERTEX_INPUT_NORMAL2_ROW(X) \
     RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X) \
+    RENUT_VERTEX_INPUT_NORMAL3_ROW(X) \
     RENUT_VERTEX_INPUT_PSIZE_ROWS(X)
 
 // SPEC_CONSTANTS_ONLY keeps the HLSL below out of host C++ TUs, which IntelliSense would otherwise parse.
@@ -950,22 +968,34 @@ float4 tfetch3DGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, f
 }
 
 // Fetches with denormalized coordinates (texCoordDenorm) address texels; sample with UVs instead.
+// Port 1141 (cars2-nx, Bizzero's b99c5cb12, 2026-12-26): a whole coordinate is a texel's edge, and after this division and the
+// GPU's own multiplication by the size it can fall on the texel before. Cars 2's skinning reads row r of bone b's matrix at
+// (b, r) of a 41x3 texture: 121 of those 123 came from the wrong texel on an AMD GPU. The Xenos takes a texel coordinate as it
+// is. 1.5/1024 of a texel more (3/8 of the step a GPU filters by) settles it, as rounding_offset does for every fetch in the
+// SDK's own translators (sdk/src/graphics/pipeline/shader/dxbc_translator_fetch.cpp: it saw NVIDIA take the left / upper texel
+// too, even where a mul in the shader gave the right one, so Maxwell is not trusted here either). Only these fetches: with
+// normalized coordinates it would cost a size query per fetch. RENUT_RECOMP_TEXEL_NUDGE=0 in the translator's environment
+// defines the plain form ahead of this file: the text as before.
+#ifndef RENUT_TEXEL_NUDGE
+#define RENUT_TEXEL_NUDGE(texCoord) ((texCoord) + 1.5 / 1024.0)
+#endif
+
 float2 texelToUV1D(uint resourceDescriptorIndex, float texCoord)
 {
     // 1D textures are uploaded as 2D with a height of 1.
-    return float2(texCoord / getTexture2DSize(resourceDescriptorIndex).x, 0.5);
+    return float2(RENUT_TEXEL_NUDGE(texCoord) / getTexture2DSize(resourceDescriptorIndex).x, 0.5);
 }
 
 float2 texelToUV2D(uint resourceDescriptorIndex, float2 texCoord)
 {
-    return texCoord / getTexture2DSize(resourceDescriptorIndex);
+    return RENUT_TEXEL_NUDGE(texCoord) / getTexture2DSize(resourceDescriptorIndex);
 }
 
 float3 texelToUV3D(uint resourceDescriptorIndex, float3 texCoord)
 {
     if (isStackedTexture(resourceDescriptorIndex))
-        return texCoord / float3(getStackedTextureDimensions(resourceDescriptorIndex));
-    return texCoord / getTexture3DSize(resourceDescriptorIndex);
+        return RENUT_TEXEL_NUDGE(texCoord) / float3(getStackedTextureDimensions(resourceDescriptorIndex));
+    return RENUT_TEXEL_NUDGE(texCoord) / getTexture3DSize(resourceDescriptorIndex);
 }
 
 // getCompTexLOD: the LOD the hardware would select for a fetch at this coordinate (result in .x).
@@ -1842,6 +1872,9 @@ float4 tfetchTexcoord(uint swappedTexcoords, float4 value, uint semanticIndex)
 float4 cube(float4 value, inout CubeMapData cubeMapData)
 {
     uint index = cubeMapData.cubeMapIndex;
+#if defined(RENUT_RECOMP) && defined(RENUT_CUBE_WRAP)
+    index &= 15u;  // port 1202 (fh1-nx): the array's 16 places by turns (the translator defines this where a loop can pass them)
+#endif
 #if defined(RENUT_RECOMP) && defined(RENUT_CUBE_SLOTS)
     // pgr3-nx (2026-12-02): slot `index` of the registers (see CubeMapData); index < RENUT_CUBE_SLOTS here.
     RENUT_CUBE_SET(0);

@@ -61,6 +61,11 @@ struct TimerQueueWaitItem {
   clock::time_point due_;
   clock::duration interval_;  // zero if not recurring
   std::atomic<State> state_;
+  // Port 1465: the queue's (timer_queue.cpp).
+  void LeaveCallback(State state);
+  std::atomic<bool> waited_for_{false};  // Disarm waits, or has waited, for a callback's end
+  TimerQueueWaitItem* next_ = nullptr;
+  std::shared_ptr<TimerQueueWaitItem> queued_;  // itself, from QueueTimer until it is out of the queue
 };
 
 std::weak_ptr<TimerQueueWaitItem> QueueTimerOnce(std::function<void(void*)> callback,
@@ -74,5 +79,19 @@ std::weak_ptr<TimerQueueWaitItem> QueueTimerRecurring(std::function<void(void*)>
                                                       void* userdata,
                                                       TimerQueueWaitItem::clock::time_point due,
                                                       TimerQueueWaitItem::clock::duration interval);
+
+// Port 1673 (host code round 2, 2026-12-27; ideas 7740 to 7743): one function called at one steady interval on a thread of its own:
+// the kernel's millisecond (KeTimeStampBundle), the only timer most games have, which was a thousand wake-ups a second of the
+// timer queue's thread on the game's cores with all that a general timer needs (0.14 ms a frame). Here a call is a sleep, a
+// look at the counter and the function; and with the system core granted (four cores) it is there, not on the game's.
+// The calls keep to the interval: a late one does not move the next; more than a second behind (the console slept), they
+// go on from now, as the timer queue's.
+class IntervalThread {
+ public:
+  // nullptr: not on this platform, switched off (switch_interval_thread) or no thread to be had: use a timer.
+  static std::unique_ptr<IntervalThread> Start(std::chrono::milliseconds interval, void (*call)(void*), void* arg);
+  // The function is not running and is not called again once this has returned.
+  virtual ~IntervalThread() = default;
+};
 
 }  // namespace rex::thread

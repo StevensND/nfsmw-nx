@@ -1,0 +1,49 @@
+// Port 2060 (CMAA2): the edges of a block of 4 x 4 pixels, a bit each: bit y * 4 + x is the edge at the pixel's right, bit 16 + y * 4 + x the one below it.
+// Intel's rule: a step in brightness, less a tenth of the greatest of the four steps that meet it at its two ends, is over 0.07.
+// FOUR(x, y): the brightness of the four pixels there, by the shader that has this.
+layout(binding = 0) uniform sampler2D t_colour;  // point, clamped
+layout(binding = 12, std430) writeonly buffer Cmaa2Found { uint head[8]; };
+layout(location = 0) out uint o_edges;
+void main()
+{
+    vec2 at = gl_FragCoord.xy * pic.xy - pic.xy;  // the block's middle (an empty block lies before the first)
+    if (gl_FragCoord.x + gl_FragCoord.y < 3.5)  // the first block: the two draws of what will be found (DkDrawIndirectData)
+    {
+        head[0] = 0u; head[1] = 1u; head[2] = 0u; head[3] = 0u;
+        head[4] = 0u; head[5] = 1u; head[6] = 0u; head[7] = 0u;
+    }
+    // the pixels -1 to 4 across and down: a gather is (left below, right below, right above, left above)
+    vec4 g00 = FOUR(-2, -2), g10 = FOUR(0, -2), g20 = FOUR(2, -2);
+    vec4 g01 = FOUR(-2, 0), g11 = FOUR(0, 0), g21 = FOUR(2, 0);
+    vec4 g02 = FOUR(-2, 2), g12 = FOUR(0, 2), g22 = FOUR(2, 2);
+#define ROW(n, a, b, c, l, r) float n##0 = a.l, n##1 = a.r, n##2 = b.l, n##3 = b.r, n##4 = c.l, n##5 = c.r;
+    ROW(a, g00, g10, g20, w, z) ROW(b, g00, g10, g20, x, y)
+    ROW(c, g01, g11, g21, w, z) ROW(d, g01, g11, g21, x, y)
+    ROW(e, g02, g12, g22, w, z) ROW(f, g02, g12, g22, x, y)
+    // v: from a pixel to the one at its right; h: to the one below
+#define V(n) float v##n##0 = abs(n##1 - n##0), v##n##1 = abs(n##2 - n##1), v##n##2 = abs(n##3 - n##2), v##n##3 = abs(n##4 - n##3), v##n##4 = abs(n##5 - n##4);
+    V(b) V(c) V(d) V(e) V(f)
+#define H(m, n) float h##m##1 = abs(n##1 - m##1), h##m##2 = abs(n##2 - m##2), h##m##3 = abs(n##3 - m##3), h##m##4 = abs(n##4 - m##4), h##m##5 = abs(n##5 - m##5);
+    H(a, b) H(b, c) H(c, d) H(d, e) H(e, f)
+    // the greater of the two steps down that meet at a pixel (p), and of the two across (q)
+#define P(m, n) float p##n##1 = max(h##m##1, h##n##1), p##n##2 = max(h##m##2, h##n##2), p##n##3 = max(h##m##3, h##n##3), p##n##4 = max(h##m##4, h##n##4), p##n##5 = max(h##m##5, h##n##5);
+    P(a, b) P(b, c) P(c, d) P(d, e)
+#define Q(n) float q##n##1 = max(v##n##0, v##n##1), q##n##2 = max(v##n##1, v##n##2), q##n##3 = max(v##n##2, v##n##3), q##n##4 = max(v##n##3, v##n##4);
+    Q(b) Q(c) Q(d) Q(e) Q(f)
+    uint found = 0u;
+#define FOURMAX(a, b, c, d) max(max(a, b), max(c, d))
+    float most_down = max(FOURMAX(pc1, pc2, pc3, pc4), FOURMAX(pe1, pe2, pe3, pe4));
+    float most_across = max(FOURMAX(qb2, qc2, qd2, qe2), FOURMAX(qb4, qc4, qd4, qe4));
+    if (max(most_down, most_across) > edg.z)  // (most blocks have no step that is great enough)
+    {
+#define EDGE(step, m, n, at_bit) (step > max(m, n) * edg.w + edg.z ? 1u << at_bit : 0u)
+#define ACROSS(n, y) (EDGE(v##n##1, p##n##1, p##n##2, (y * 4)) | EDGE(v##n##2, p##n##2, p##n##3, (y * 4 + 1)) | EDGE(v##n##3, p##n##3, p##n##4, (y * 4 + 2)) | EDGE(v##n##4, p##n##4, p##n##5, (y * 4 + 3)))
+#define DOWN(m, n, y) (EDGE(h##m##1, q##m##1, q##n##1, (y * 4 + 16)) | EDGE(h##m##2, q##m##2, q##n##2, (y * 4 + 17)) | EDGE(h##m##3, q##m##3, q##n##3, (y * 4 + 18)) | EDGE(h##m##4, q##m##4, q##n##4, (y * 4 + 19)))
+        found = ACROSS(b, 0) | ACROSS(c, 1) | ACROSS(d, 2) | ACROSS(e, 3) | DOWN(b, c, 0) | DOWN(c, d, 1) | DOWN(d, e, 2) | DOWN(e, f, 3);
+        if (gl_FragCoord.x > end.x)
+            found &= rest.x;
+        if (gl_FragCoord.y > end.y)
+            found &= rest.y;
+    }
+    o_edges = found;
+}

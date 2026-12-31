@@ -39,10 +39,13 @@ LOOP_ONE = os.environ.get('RENUT_GEN_CARD_RUNS_LOOP_ONE', '1') != '0'
 # A direct call of a guest function: (__imp__)sub_X(ctx, base), REX_INL(sub_X)(ctx, base), inl_sub_X(ctx, base).
 CALLEE = re.compile(r'\b(__imp__)?(sub_[0-9A-F]{8})\(ctx, base\)|\bREX_INL\((sub_[0-9A-F]{8})\)\(ctx, base\)|'
                     r'\binl_(sub_[0-9A-F]{8})\(ctx, base\)')
+# 2026-12-28: a call of a guest function that has a name of its own (a port's functions toml: banjo-nx names 4,433), not the register save
+# and restore stubs. Neither of the lists below knew it: such a call stood without its flush, and its caller counted as quiet.
+NAMED = r'\b(?!sub_[0-9A-F]{8}\(|inl_sub_|__imp__|__save|__rest)[A-Za-z_]\w*\(ctx, base\)'
 # What can tell another thread about stores in a function's own body (its direct calls are followed).
 SYNC_BODY = re.compile(r'\bREX_GUEST_(?:SYNC|LWSYNC|EIEIO|CAS\w*)\(|atomic_thread_fence|\bREX_CALL_INDIRECT|\bREX_PROMOTED|'
                        r'\bppc_trap\(|\bREX_TRAP|__builtin_trap|\bREX_UNIMPLEMENTED\b|ExecuteTrap|\bREX_KERNEL|\bREX_HOST|'
-                       r'setjmp|longjmp|\bREX_MM_|\breserved\b')
+                       r'setjmp|longjmp|\bREX_MM_|\breserved\b|' + NAMED)
 # renut-ultimate (2026-12-10, game-code idea 141; docs/game-code-ideas.md): an import call synchronises unless
 # tools/localize_native.py's NO_FLUSH_IMPORTS (game-code idea 140: TLS, IRQL, the acquire sides, the status and
 # string helpers) names it: such a call is no flush point in a generated function's run, and a function whose tree
@@ -87,10 +90,13 @@ SKIP = re.compile(r'\bREX_MM_|setjmp|longjmp|REX_CARD_RUN_|rex_card_run')
 # inline forms, whose fallback call is their argument: the statement wrapped whole.)
 SYNC = re.compile(r'\bREX_MUSTTAIL\b|\bREX_INL\w*\(|\binl_sub_[0-9A-F]{8}\(|\bREX_MEM(?:SET|CPY)_CONST\(|'
                   r'\breturn\b|\b(?:__imp__)?sub_[0-9A-F]{8}\(|\b__imp__\w+\(|\bREX_CALL_INDIRECT\w*\(|'
-                  r'\bREX_GUEST_(?:SYNC|LWSYNC|EIEIO)\(|\batomic_thread_fence\b|\bppc_trap\(|\bREX_TRAP\w*\(|'
-                  r'__builtin_trap|\bREX_UNIMPLEMENTED\b|ExecuteTrap|\bREX_KERNEL\w*\(|\bREX_HOST\w*\(')
+                  r'\bREX_GUEST_(?:SYNC|LWSYNC|EIEIO)\(|(?:\bstd::)?\batomic_thread_fence\b|\bppc_trap\(|\bREX_TRAP\w*\(|'
+                  r'__builtin_trap|\bREX_UNIMPLEMENTED\b|ExecuteTrap|\bREX_KERNEL\w*\(|\bREX_HOST\w*\(|' + NAMED)
 # a sync token is a statement's start when what comes before it on the line ends a statement, a label or a condition
-STARTS = re.compile(r'(?:^\s*|[{};]\s*|\belse\s+|:\s*|\)\s*(?:\[\[(?:un)?likely\]\]\s*)?)$')
+# Port 1049 (cars2-nx F6, 2026-12-26): the last colon of `std::` read as a label's, so a fence of a tree whose fences are still the
+# generator's (tools/guest_fences.py not run) became `std::{ REX_CARD_FLUSH_G(); atomic_thread_fence(..); }`, 9,629 broken lines there. The
+# token now begins at `std::`, so the flush stands in front of the whole fence (the peer's fix alone left such a fence without its flush).
+STARTS = re.compile(r'(?:^\s*|[{};]\s*|\belse\s+|(?<!:):\s*|\)\s*(?:\[\[(?:un)?likely\]\]\s*)?)$')
 PUSH = ['#pragma push_macro("REX_CARD")', '#pragma push_macro("REX_GUEST_CAS_C")', '#if REX_GEN_CARD_RUNS_ON',
         '#undef REX_CARD', '#define REX_CARD(ea) REX_CARD_RUN_G(ea)', '#undef REX_GUEST_CAS_C',
         '#define REX_GUEST_CAS_C(ea, p, e, d) REX_GUEST_CAS_RUN_G(ea, p, e, d)', '#endif']
@@ -147,7 +153,7 @@ def wrap_line(line, quiet=frozenset()):
         if not STARTS.search(before):
             # e.g. `REX_PROMOTED_CALL(0x.., sub_X)` names a function without calling it: the call is the statement
             # that starts later on the line; anything else (a call inside an expression) is unknown here.
-            if re.match(r'\bsub_[0-9A-F]{8}\(', line[m.start():]) or line[m.start():].startswith('return'):
+            if re.match(r'\bsub_[0-9A-F]{8}\(|return|' + NAMED, line[m.start():]):
                 return None
             out += line[pos:m.end()]
             pos = m.end()

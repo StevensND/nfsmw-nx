@@ -109,7 +109,7 @@ struct Walk {
     return ErrorCode::ok;
 }
 
-ErrorCode walk_directory(
+[[gnu::cold]] ErrorCode walk_directory(
     Walk& walk,
     const std::uint32_t relative_offset,
     const std::uint32_t depth,
@@ -179,7 +179,7 @@ ErrorCode walk_directory(
 
 }
 
-ErrorCode enumerate_resources(const std::span<const std::uint8_t> image, ResourceTable& out) {
+[[gnu::cold]] ErrorCode enumerate_resources(const std::span<const std::uint8_t> image, ResourceTable& out) {
     out.resources.clear();
     out.named_entries_skipped = 0;
 

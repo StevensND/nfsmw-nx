@@ -126,18 +126,31 @@ constexpr uint32_t bit_count(T v) {
   return static_cast<uint32_t>(std::popcount(v));
 }
 
-// lzcnt - count leading zeros.
+// lzcnt - count leading zeros, tzcnt - count trailing zeros.
 // Returns the size of the input operand if value is zero.
-uint8_t lzcnt(uint8_t v);
+#if REX_PLATFORM_WIN32
+uint8_t lzcnt(uint8_t v);  // (math_msvc.cpp)
 uint8_t lzcnt(uint16_t v);
 uint8_t lzcnt(uint32_t v);
 uint8_t lzcnt(uint64_t v);
 
-// tzcnt - count trailing zeros.
 uint8_t tzcnt(uint8_t v);
 uint8_t tzcnt(uint16_t v);
 uint8_t tzcnt(uint32_t v);
 uint8_t tzcnt(uint64_t v);
+#else
+// Port 1493 (host code round, 2026-12-27; agent I's find): in place, one or two instructions each. They were functions of
+// math_gcc.cpp, a call for each and, for bit_scan_forward, a trip of the answer through the stack.
+inline uint8_t lzcnt(uint8_t v) { return static_cast<uint8_t>(std::countl_zero(v)); }
+inline uint8_t lzcnt(uint16_t v) { return static_cast<uint8_t>(std::countl_zero(v)); }
+inline uint8_t lzcnt(uint32_t v) { return static_cast<uint8_t>(std::countl_zero(v)); }
+inline uint8_t lzcnt(uint64_t v) { return static_cast<uint8_t>(std::countl_zero(v)); }
+
+inline uint8_t tzcnt(uint8_t v) { return static_cast<uint8_t>(std::countr_zero(v)); }
+inline uint8_t tzcnt(uint16_t v) { return static_cast<uint8_t>(std::countr_zero(v)); }
+inline uint8_t tzcnt(uint32_t v) { return static_cast<uint8_t>(std::countr_zero(v)); }
+inline uint8_t tzcnt(uint64_t v) { return static_cast<uint8_t>(std::countr_zero(v)); }
+#endif
 inline uint8_t lzcnt(int8_t v) {
   return lzcnt(static_cast<uint8_t>(v));
 }
@@ -167,8 +180,19 @@ inline uint8_t tzcnt(int64_t v) {
 // Search the value from least significant bit (LSB) to the most significant bit
 // (MSB) for a set bit (1).
 // Returns false if no bits are set and the output index is invalid.
+#if REX_PLATFORM_WIN32
 bool bit_scan_forward(uint32_t v, uint32_t* out_first_set_index);
 bool bit_scan_forward(uint64_t v, uint32_t* out_first_set_index);
+#else
+inline bool bit_scan_forward(uint32_t v, uint32_t* out_first_set_index) {  // (0 writes UINT32_MAX, as before port 1493)
+  *out_first_set_index = v ? static_cast<uint32_t>(std::countr_zero(v)) : UINT32_MAX;
+  return v != 0;
+}
+inline bool bit_scan_forward(uint64_t v, uint32_t* out_first_set_index) {
+  *out_first_set_index = v ? static_cast<uint32_t>(std::countr_zero(v)) : UINT32_MAX;
+  return v != 0;
+}
+#endif
 inline bool bit_scan_forward(int32_t v, uint32_t* out_first_set_index) {
   return bit_scan_forward(static_cast<uint32_t>(v), out_first_set_index);
 }

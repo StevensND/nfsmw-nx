@@ -127,6 +127,11 @@ RexSwitchHandle RexSwitchHandleFor(pthread_t thread);
 
 int RexSwitchPauseThread(pthread_t thread);
 int RexSwitchResumeThread(pthread_t thread);
+/*
+ * Port 1822: a thread that RexSwitchPauseThread has stopped: whether it stands in a wait at whose end the kernel makes it a lock's
+ * owner, although it is stopped: a taken lock (svcArbitrateLock), or a condition with this mutex (NULL: none).
+ */
+int RexSwitchPausedInLockWait(pthread_t thread, const pthread_mutex_t* mutex);
 
 /*
  * --- the priority scheme -------------------------------------------------
@@ -267,6 +272,9 @@ void RexSwitchThrottleSystemCoreSlice(uint64_t active_ticks);
 /* Records the idle ticks of the calling thread's core (InfoType_IdleTickCount, which only a thread on that core can
  * read; a thread on the system core calls it, and it reads at most every 100 ms). */
 void RexSwitchSampleCoreIdle(void);
+/* Port 1223: every core of the process, one after the other: the calling thread goes to each and comes back. For a thread
+ * above the game's (the profiler's, 0x2A, once a report): below them it would wait for its turn on a full core. */
+void RexSwitchSampleEveryCoreIdle(void);
 /* The last sample of `core`: its idle ticks and when (system ticks). False before the first one. The idle share
  * between two reads is (idle1 - idle0) / (at1 - at0). */
 bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned long long* at_ticks);
@@ -293,11 +301,14 @@ uint64_t RexSwitchStacksTaken(void);
 /* sasrt-nx (2026-11-10; port 65, thread_event_address_wait): an event's blocked threads sleep on a 32-bit word.
  * WaitIfEqual: svcWaitForAddress (wait while *word == value, at most ns; false when it timed out);
  * WakeAddress: svcSignalToAddress (wake up to count threads waiting on word). */
-bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns);
-void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count);
+[[gnu::nothrow]] bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns);  // (nothrow: port 1464)
+[[gnu::nothrow]] void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count);
 /* blur-nx (2026-11-12, CPU batch 3): switch_thread_priorities. Gives the thread 'handle' the priority of the first
  * table entry whose prefix starts 'name'; returns that priority, or -1 (no entry, or the call failed). */
 int RexSwitchApplyNamedPriority(unsigned handle, const char* name);
+/* Port 1313 (PES18-NX): the calling thread reads a file. One that switch_thread_priorities raised and
+ * switch_thread_priorities_until_read names goes back to the game's 0x3B, once; true when it did. */
+bool RexSwitchReaderGivesPriorityBack(void);
 /* How many threads switch_thread_priorities has set (for the log). */
 unsigned RexSwitchNamedPrioritiesApplied(void);
 

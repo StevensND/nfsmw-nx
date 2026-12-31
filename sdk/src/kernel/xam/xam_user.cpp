@@ -17,10 +17,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/input/input.h>
@@ -32,10 +33,14 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/string.h>
+#include <rex/system/flags.h>  // port 1226: user_country, EffectiveLanguage, EffectiveCountry
 #include <rex/system/kernel_state.h>
+#include <rex/system/language_country.h>  // port 1226
 #include <rex/system/xam/gamer_picture.h>  // pokersmash-nx (2026-11-25): XamReadTileToTexture's picture
+#include <rex/system/xam/profile_setting_rule.h>  // port 1019
 #include <rex/system/xam/user_profile.h>
 #include <rex/system/xenumerator.h>
+#include <rex/system/xmemory.h>  // port 1735: MarkStoreCardsHost
 #include <rex/system/xio.h>
 #include <rex/system/xthread.h>
 #include <rex/system/thread_state.h>
@@ -102,6 +107,15 @@ REXCVAR_DEFINE_BOOL(pokersmash_profile_binary_limit, true, "Kernel",
                     "profile setting holds (XPROFILE_SETTING_MAX_SIZE, 1,000 bytes) instead of copying that many bytes "
                     "from guest memory. false: any size copied, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 1019 (sims3-nx, Zumoly, 2026-12-26): The Sims 3 writes 1,024 bytes to its 1,000-byte title settings; the console keeps
+// what the id reserves. Without the cut such a setting was left out here (the limit above: the game's options never kept), and
+// a longer value already on the card was copied 24 bytes past the reader's buffer.
+REXCVAR_DEFINE_BOOL(xam_profile_cut_to_id_size, true, "Kernel",
+                    "A binary or text profile setting is cut to the bytes its id reserves (bits 16 to 27), when written and "
+                    "when read, and never fills more than is left in the reader's buffer; each cut is logged once per "
+                    "setting. false: a longer one is left out when written (over 1,000 bytes) and copied whole when read, "
+                    "as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(xam_guest_profiles, false, "Kernel",
                     "Players 2 to 4 signed in by xam_guest_signin / xam_guest_signin_on_connect are local profiles of "
                     "their own (named Player 2 to Player 4, no guest flag), for a game that takes no guest as a "
@@ -125,7 +139,30 @@ uint32_t setMakeLanguage(uint64_t LanguageCode, int* Language);
 }
 #endif
 
+REXCVAR_DEFINE_BOOL(user_country_from_language, true, "Kernel",
+                    "The country the game is told follows the language (System: the console's own, with its region) while "
+                    "user_country is not set by hand. false: user_country alone, the United States by default, as before. "
+                    "Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex::system {
+namespace {
+int g_switch_language = -1;  // port 1226: libnx's SetLanguage, when the language comes from the console
+}
+
+uint32_t EffectiveCountry() {  // port 1226 (rex/system/language_country.h)
+  static const uint32_t country = [] {
+    const uint32_t language = EffectiveLanguage();  // first: it reads g_switch_language
+    const uint32_t set = REXCVAR_GET(user_country);
+    if (!REXCVAR_GET(user_country_from_language) || rex::cvar::GetFlagSource("user_country") != rex::cvar::Source::kDefault)
+      return set;
+    const uint32_t c = CountryOfSwitchLanguage(g_switch_language, language);
+    REXLOG_INFO("country: {} (user_country_from_language)", c);
+    return c;
+  }();
+  return country;
+}
+
 uint32_t EffectiveLanguage() {
   static const uint32_t language = [] {
     // The Xbox 360's language IDs (XLanguage) by the names the key takes.
@@ -167,8 +204,10 @@ uint32_t EffectiveLanguage() {
       uint64_t code = 0;
       int lang = -1;
       if (setGetSystemLanguage(&code) == 0 && setMakeLanguage(code, &lang) == 0 && lang >= 0 &&
-          lang < int(std::size(kFromSwitch)))
+          lang < int(std::size(kFromSwitch))) {
         id = kFromSwitch[lang];
+        g_switch_language = lang;
+      }
       setExit();
     }
 #endif
@@ -220,27 +259,50 @@ uint64_t GuestXuid(uint32_t user_index) {
 }
 
 // "Name(1)", as the console names guests; at most 15 characters. ilomilo-nx (xam_guest_profiles): "Player 2".
+// (Port 1479: a guest is 1, 2 or 3, one digit; std::to_string and four strings put together made 2.9 KB of it.)
 std::string GuestName(uint32_t user_index) {
-  if (REXCVAR_GET(xam_guest_profiles)) return "Player " + std::to_string(user_index + 1);
-  std::string name = REX_KERNEL_STATE()->user_profile()->name();
-  if (name.size() > 12) name.resize(12);
-  return name + "(" + std::to_string(user_index) + ")";
+  std::string name;
+  if (REXCVAR_GET(xam_guest_profiles)) {
+    name = "Player ";
+    name += char('0' + user_index + 1);
+    return name;
+  }
+  name.assign(REX_KERNEL_STATE()->user_profile()->name(), 0, 12);
+  name += '(';
+  name += char('0' + user_index);
+  name += ')';
+  return name;
 }
 
 // culdcept-nx (2026-11-19, xam_user_trace): one line when the answer to (question, user) changes.
-void TraceUser(const char* what, uint32_t user_index, uint64_t answer, uint64_t detail = 0) {
-  if (!REXCVAR_GET(xam_user_trace) || user_index == 0 || user_index > 4) return;  // 4: user 0 (the caller trace)
+// Port 1479 (host code round, 2026-12-27): games ask the sign-in questions every frame, so the test of the key is at the question and the
+// trace, off by default, out of its way; what was said last is a list, a handful of (question, user).
+[[gnu::cold, gnu::noinline]] void TraceUserNow(const char* what, uint32_t user_index, uint64_t answer, uint64_t detail) {
+  if (user_index == 0 || user_index > 4) return;  // 4: user 0 (the caller trace)
+  struct Last {
+    std::string what;
+    uint32_t user;
+    uint64_t answer;
+    int64_t when;
+  };
   static std::mutex mutex;
-  static std::map<std::pair<std::string, uint32_t>, std::pair<uint64_t, int64_t>> last;
+  static std::vector<Last> last;
   std::lock_guard<std::mutex> lock(mutex);
-  const auto key = std::make_pair(std::string(what), user_index);
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now().time_since_epoch()).count();
-  const auto it = last.find(key);
+  Last* entry = nullptr;
+  for (Last& one : last) {
+    if (one.user == user_index && one.what == what) entry = &one;
+  }
   // Logged when the answer changes, and otherwise at most once a second while the game keeps asking.
-  if (it != last.end() && it->second.first == (answer ^ (detail << 1)) && now - it->second.second < 1000) return;
-  last[key] = {answer ^ (detail << 1), now};
+  if (entry && entry->answer == (answer ^ (detail << 1)) && now - entry->when < 1000) return;
+  if (!entry) entry = &last.emplace_back(Last{what, user_index, 0, 0});
+  entry->answer = answer ^ (detail << 1);
+  entry->when = now;
   REXKRNL_INFO("[usertrace] {}(user {}) -> {:X} ({:X})", what, user_index, answer, detail);
+}
+inline void TraceUser(const char* what, uint32_t user_index, uint64_t answer, uint64_t detail = 0) {
+  if (REXCVAR_GET(xam_user_trace)) [[unlikely]] TraceUserNow(what, user_index, answer, detail);
 }
 
 // Signs in every connected controller beyond the first that is not signed in yet; the mask of all signed-in users.
@@ -263,12 +325,12 @@ uint32_t SignInGuests() {
 // after the game's sign-in screen is signed in as a guest too, and the game told (XN_SYS_SIGNINCHANGED), as a player
 // signing in through the Guide would. The lobby opens the sign-in screen once; a pad switched on after it had no profile
 // and its presses were ignored. Checked from XamInputGetState, at most every half second.
-std::atomic<bool> g_signin_screen_shown{false};
-
 }  // namespace
+std::atomic<bool> g_signin_screen_shown{false};  // (port 1694: read by xam_input.cpp too)
 
-void SignInLateGuests() {
-  if (!g_signin_screen_shown.load(std::memory_order_relaxed) || !REXCVAR_GET(xam_guest_signin)) return;
+// Port 1472 (host code round, 2026-12-27): SignInLateGuests and AutoSignInGuests are asked at every controller read; only their first
+// tests are in them, the rest is behind. (Port 1694: and those are in xam_input.cpp, in line.)
+[[gnu::cold, gnu::noinline]] void LateGuests() {
   static std::atomic<int64_t> next_ms{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -289,8 +351,7 @@ void SignInLateGuests() {
 // and the game is told as the sign-in screen would tell it. ilomilo-nx (2026-11-25): ilomilo's "play together" is the
 // same (its controller poll, sub_821C9418, skips a controller whose player is not in the signed-in mask); it asks
 // XamUserGetSigninInfo every frame, so that asks here too.
-void AutoSignInGuests() {
-  if (!REXCVAR_GET(xam_guest_signin_on_connect) || !REXCVAR_GET(xam_guest_signin)) return;
+[[gnu::noinline]] void ConnectedGuests() {
   static std::atomic<int64_t> next_ms{0};
   const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -308,6 +369,10 @@ void AutoSignInGuests() {
     REXKRNL_INFO("[XAM] signed in on connect: users {:04b}; the game told (XN_SYS_SIGNINCHANGED)", mask);
     REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, mask);  // XN_SYS_SIGNINCHANGED
   }
+}
+static void AutoSignInGuests() {
+  if (!REXCVAR_GET(xam_guest_signin_on_connect) || !REXCVAR_GET(xam_guest_signin)) return;
+  ConnectedGuests();
 }
 
 i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
@@ -343,6 +408,19 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
   return result;
 }
 
+// culdcept-nx: the guest caller, once a second per (user, caller). (Port 1479: apart, games ask every frame.)
+[[gnu::cold, gnu::noinline]] static void TraceSigninCaller(uint32_t user_index, uint32_t signin_state) {
+  if (user_index >= 4) return;
+  auto* ppc = rex::runtime::current_ppc_context();
+  const uint32_t lr = uint32_t(ppc->lr);
+  // The caller's caller: a leaf-framed wrapper (stwu -96, lr saved at -8 of the caller's r1) keeps it at r1 + 88.
+  const uint32_t r1 = uint32_t(ppc->r1.u32);
+  const uint32_t up = r1 ? rex::memory::load_and_swap<uint32_t>(REX_KERNEL_MEMORY()->TranslateVirtual(r1 + 88)) : 0;
+  char what[64];
+  std::snprintf(what, sizeof(what), "XamUserGetSigninState from %08X < %08X", lr, up);
+  TraceUserNow(what, user_index == 0 ? 4 : user_index, signin_state, 0);
+}
+
 u32 XamUserGetSigninState_entry(u32 user_index) {
   uint32_t signin_state = 0;
   if (user_index < 4) {
@@ -356,16 +434,7 @@ u32 XamUserGetSigninState_entry(u32 user_index) {
       }
     }
   }
-  if (REXCVAR_GET(xam_user_trace) && user_index < 4) {  // culdcept-nx: the guest caller, once a second per (user, caller)
-    auto* ppc = rex::runtime::current_ppc_context();
-    const uint32_t lr = uint32_t(ppc->lr);
-    // The caller's caller: a leaf-framed wrapper (stwu -96, lr saved at -8 of the caller's r1) keeps it at r1 + 88.
-    const uint32_t r1 = uint32_t(ppc->r1.u32);
-    const uint32_t up = r1 ? rex::memory::load_and_swap<uint32_t>(REX_KERNEL_MEMORY()->TranslateVirtual(r1 + 88)) : 0;
-    char what[64];
-    std::snprintf(what, sizeof(what), "XamUserGetSigninState from %08X < %08X", lr, up);
-    TraceUser(what, user_index == 0 ? 4 : user_index, signin_state);
-  }
+  if (REXCVAR_GET(xam_user_trace)) [[unlikely]] TraceSigninCaller(user_index, signin_state);
   TraceUser("XamUserGetSigninState", user_index, signin_state);
   return signin_state;
 }
@@ -462,6 +531,41 @@ typedef struct {
   rex::be<uint32_t> settings_ptr;
 } X_USER_READ_PROFILE_SETTINGS;
 static_assert_size(X_USER_READ_PROFILE_SETTINGS, 8);
+
+// Port 1019: one line per setting and direction.
+static void LogProfileCut(const char* what, uint32_t setting_id, size_t size, size_t kept) {
+  static std::mutex mutex;
+  static std::set<std::pair<const char*, uint32_t>> said;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!said.emplace(what, setting_id).second) return;
+  }
+  REXKRNL_WARN("Profile setting {:08X} {}: {} bytes cut to {} (xam_profile_cut_to_id_size)", setting_id, what, size, kept);
+}
+
+// Port 1019: `setting` into the caller's buffer, at most `room` bytes and what its id reserves. The stored value stays whole.
+static void AppendProfileSetting(UserProfile::Setting* setting, size_t room, X_USER_PROFILE_SETTING_DATA* data,
+                                 UserProfile::SettingByteStream* stream) {
+  using namespace rex::system::xam;
+  const uint32_t id = setting->setting_id;
+  if (setting->type == UserProfile::Setting::Type::BINARY) {
+    const auto& value = static_cast<UserProfile::BinarySetting*>(setting)->value;
+    if (const size_t kept = CutForRead(id, value.size(), room); kept < value.size()) {
+      LogProfileCut("read", id, value.size(), kept);
+      UserProfile::BinarySetting(id, std::vector<uint8_t>(value.begin(), value.begin() + kept)).Append(data, stream);
+      return;
+    }
+  } else if (setting->type == UserProfile::Setting::Type::WSTRING) {
+    const auto& value = static_cast<UserProfile::UnicodeSetting*>(setting)->value;
+    const size_t bytes = value.empty() ? 0 : (value.size() + 1) * 2;
+    if (const size_t kept = CutForRead(id, bytes, room); kept < bytes) {
+      LogProfileCut("read", id, bytes, kept);
+      UserProfile::UnicodeSetting(id, value.substr(0, CutString(value.size(), kept))).Append(data, stream);
+      return;
+    }
+  }
+  setting->Append(data, stream);
+}
 
 // https://github.com/oukiar/freestyledash/blob/master/Freestyle/Tools/Generic/xboxtools.cpp
 uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, uint32_t xuid_count,
@@ -581,6 +685,8 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
 
   UserProfile::SettingByteStream out_stream(REX_KERNEL_MEMORY()->HostToGuestVirtual(buffer), buffer,
                                             buffer_size, needed_header_size);
+  static const bool cut = REXCVAR_GET(xam_profile_cut_to_id_size);  // port 1019
+  size_t reserved_after = needed_data_size;                         // for the settings still to come
   for (uint32_t n = 0; n < setting_count; ++n) {
     uint32_t setting_id = setting_ids[n];
     auto setting = user_profile->GetSetting(setting_id);
@@ -594,8 +700,14 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
     }
     out_setting->setting_id = setting_id;
 
+    reserved_after -= std::min<size_t>(reserved_after, ProfileSettingReserved(setting_id));
     if (setting && setting->is_set) {
-      setting->Append(&out_setting->data, &out_stream);
+      const size_t used = out_stream.offset() + reserved_after;
+      if (cut) {
+        AppendProfileSetting(setting, used < buffer_size ? buffer_size - used : 0, &out_setting->data, &out_stream);
+      } else {
+        setting->Append(&out_setting->data, &out_stream);
+      }
     }
     ++out_setting;
   }
@@ -665,6 +777,11 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
       case UserProfile::Setting::Type::BINARY: {
         uint8_t* binary_ptr = REX_KERNEL_MEMORY()->TranslateVirtual(setting.data.binary.ptr);
         size_t binary_size = setting.data.binary.size;
+        static const bool cut = REXCVAR_GET(xam_profile_cut_to_id_size);  // port 1019
+        if (const size_t kept = CutToReserved(setting.setting_id, binary_size); cut && kept < binary_size) {
+          LogProfileCut("written", setting.setting_id, binary_size, kept);
+          binary_size = kept;
+        }
         // pokersmash-nx (2026-11-25, pokersmash_profile_binary_limit): a profile setting holds at most 1,000 bytes
         // (XPROFILE_SETTING_MAX_SIZE); a larger size (a bad record) is logged and that setting left out, the others
         // written, rather than that many bytes copied from guest memory.
@@ -724,6 +841,13 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
                 const uint32_t count = uint32_t(setting.data.unicode.size) / 2;
                 for (uint32_t i = 0; i < count && uint16_t(chars[i]); ++i)
                   str.push_back(char16_t(uint16_t(chars[i])));
+                // Port 1019: with its closing zero, what the id reserves.
+                const size_t bytes = (str.size() + 1) * 2;
+                if (const size_t kept = CutToReserved(setting.setting_id, bytes);
+                    kept < bytes && REXCVAR_GET(xam_profile_cut_to_id_size)) {
+                  LogProfileCut("written", setting.setting_id, bytes, kept);
+                  str.resize(CutString(str.size(), kept));
+                }
               }
               user_profile->AddSetting(
                   std::make_unique<xam::UserProfile::UnicodeSetting>(setting.setting_id, str));
@@ -1001,6 +1125,23 @@ u32 XamUserCreateStatsEnumerator_entry(u32 title_id, u32 type, u64 pivot, u32 nu
   return X_ERROR_FUNCTION_FAILED;
 }
 
+// Port 1479: one achievement into the list, whichever of the two places below it comes from.
+[[gnu::noinline]] static void AddAchievement(XStaticAchievementEnumerator* e, uint32_t id, const std::string& label,
+                                             const std::string& description, const std::string& unachieved,
+                                             uint32_t image_id, uint32_t gamerscore, uint32_t flags) {
+  // ACHIEVED | ACHIEVED_ONLINE flags the game checks to consider an achievement earned.
+  constexpr uint32_t kAchievedFlags = 0x00030000;
+  auto item = XStaticAchievementEnumerator::AchievementDetails{
+      id, rex::string::to_utf16(label), rex::string::to_utf16(description), rex::string::to_utf16(unachieved),
+      image_id, gamerscore, {0, 0}, flags};
+  if (const uint64_t ft = REX_KERNEL_STATE()->GetAchievementUnlockTime(id)) {
+    item.flags |= kAchievedFlags;
+    item.unlock_time.unk_0 = static_cast<uint32_t>(ft & 0xFFFF'FFFF);
+    item.unlock_time.unk_4 = static_cast<uint32_t>(ft >> 32);
+  }
+  e->AppendItem(std::move(item));
+}
+
 u32 XamUserCreateAchievementEnumerator_entry(u32 title_id, u32 user_index, u32 xuid, u32 flags,
                                              u32 offset, u32 count, mapped_u32 buffer_size_ptr,
                                              mapped_u32 handle_ptr) {
@@ -1028,19 +1169,6 @@ u32 XamUserCreateAchievementEnumerator_entry(u32 title_id, u32 user_index, u32 x
     return result;
   }
 
-  // ACHIEVED | ACHIEVED_ONLINE flags the game checks to consider an achievement earned.
-  constexpr uint32_t kAchievedFlags = 0x00030000;
-
-  auto fill_unlock = [](XStaticAchievementEnumerator::AchievementDetails& item, uint32_t id,
-                        const rex::system::KernelState* ks) {
-    uint64_t ft = ks->GetAchievementUnlockTime(id);
-    if (ft) {
-      item.flags |= kAchievedFlags;
-      item.unlock_time.unk_0 = static_cast<uint32_t>(ft & 0xFFFF'FFFF);
-      item.unlock_time.unk_4 = static_cast<uint32_t>(ft >> 32);
-    }
-  };
-
   const auto* ks = REX_KERNEL_STATE();
 
   // Prefer the runtime store (populated from TOML or XDBF at boot) so that
@@ -1048,17 +1176,8 @@ u32 XamUserCreateAchievementEnumerator_entry(u32 title_id, u32 user_index, u32 x
   const auto store = ks->loaded_achievements();
   if (!store.empty()) {
     for (const auto& info : store) {
-      auto item = XStaticAchievementEnumerator::AchievementDetails{
-          info.id,
-          rex::string::to_utf16(info.label),
-          rex::string::to_utf16(info.description),
-          rex::string::to_utf16(info.unachieved_description),
-          info.image_id,
-          info.gamerscore,
-          {0, 0},
-          info.flags};
-      fill_unlock(item, info.id, ks);
-      e->AppendItem(item);
+      AddAchievement(e.get(), info.id, info.label, info.description, info.unachieved_description, info.image_id,
+                     info.gamerscore, info.flags);
     }
   } else {
     const util::XdbfGameData db = ks->title_xdbf();
@@ -1066,17 +1185,10 @@ u32 XamUserCreateAchievementEnumerator_entry(u32 title_id, u32 user_index, u32 x
       const XLanguage language =
           db.GetExistingLanguage(static_cast<XLanguage>(rex::system::EffectiveLanguage()));
       for (const util::XdbfAchievementTableEntry& entry : db.GetAchievements()) {
-        auto item = XStaticAchievementEnumerator::AchievementDetails{
-            entry.id,
-            rex::string::to_utf16(db.GetStringTableEntry(language, entry.label_id)),
-            rex::string::to_utf16(db.GetStringTableEntry(language, entry.description_id)),
-            rex::string::to_utf16(db.GetStringTableEntry(language, entry.unachieved_id)),
-            entry.image_id,
-            entry.gamerscore,
-            {0, 0},
-            entry.flags};
-        fill_unlock(item, entry.id, ks);
-        e->AppendItem(item);
+        AddAchievement(e.get(), entry.id, db.GetStringTableEntry(language, entry.label_id),
+                       db.GetStringTableEntry(language, entry.description_id),
+                       db.GetStringTableEntry(language, entry.unachieved_id), entry.image_id, entry.gamerscore,
+                       entry.flags);
       }
     }
   }
@@ -1139,6 +1251,10 @@ u32 XamReadTileToTexture_entry(u32 unknown, u32 title_id, u64 tile_id, u32 user_
         }
     }
   }
+  // Port 1735: a host write of guest memory marks its store cards (xmemory.h), after the bytes and behind a store barrier, as
+  // port 992's do: the renderer kept a copy of the texture as it was before.
+  std::atomic_thread_fence(std::memory_order_release);
+  rex::memory::MarkStoreCardsHost(buffer_ptr.host_address(), size);
 
   if (overlapped_ptr) {
     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr, X_ERROR_SUCCESS);

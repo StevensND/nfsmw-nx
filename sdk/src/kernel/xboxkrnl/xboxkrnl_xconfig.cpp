@@ -95,7 +95,7 @@ X_STATUS xeExGetXConfigSetting(uint16_t category, uint16_t setting, void* buffer
           break;
         case 0x000E:  // XCONFIG_USER_COUNTRY
           setting_size = 1;
-          value[0] = static_cast<uint8_t>(REXCVAR_GET(user_country));
+          value[0] = static_cast<uint8_t>(rex::system::EffectiveCountry());  // port 1226
           break;
         case 0x0019:  // XCONFIG_USER_PC_FLAGS
           setting_size = 1;

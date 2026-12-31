@@ -344,7 +344,7 @@ u32 MoveFileA_entry(mapped_string lpExistingFileName, mapped_string lpNewFileNam
     return 0;
   }
 
-  X_STATUS rename_status = src_entry->Rename(rex::to_path(dst));
+  X_STATUS rename_status = src_entry->Rename(rex::to_path(dst), /*replace_existing=*/false);  // port 1015
   if (rename_status != X_STATUS_SUCCESS) {
     REXKRNL_DEBUG("rexcrt_MoveFileA: rename failed '{}' -> '{}': {:#x}", src, dst, rename_status);
     return 0;

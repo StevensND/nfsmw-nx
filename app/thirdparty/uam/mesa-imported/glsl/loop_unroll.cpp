@@ -23,6 +23,8 @@
 
 #include "compiler/glsl_types.h"
 #include "loop_analysis.h"
+
+extern "C" unsigned nv50_ir_get_banjo_flags2(void);  /* nv50_ir_peephole.cpp */
 #include "ir_hierarchical_visitor.h"
 
 #include "main/mtypes.h"
@@ -221,7 +223,14 @@ loop_unroll_visitor::simple_unroll(ir_loop *ir, int iterations)
     * the loop, or it the exit branch contains instructions. This ensures we
     * execute any instructions before the terminator or in its exit branch.
     */
-   if (limit_if != first_ir->as_if() || exit_branch_has_instructions)
+   /* Port 1209 (found with the random shaders of tools/tests/uam_exact_forms_test.py, 2026-12-26; Mesa's bug): a loop
+    * without a limiting terminator is `do { ... } while (false)` and runs once. With an `if` as its first instruction the
+    * test above was true (NULL is not that `if`) and its body ran TWICE: x = x * a + b under an `if` gave the result of two
+    * passes. (nv50_ir_set_banjo_flags2 bit 4096: Mesa's rule. Port 1203's patch 20 also takes these loops before they come
+    * here.)
+    */
+   if ((limit_if || (nv50_ir_get_banjo_flags2() & 4096u)) &&
+       (limit_if != first_ir->as_if() || exit_branch_has_instructions))
       iterations++;
 
    for (int i = 0; i < iterations; i++) {

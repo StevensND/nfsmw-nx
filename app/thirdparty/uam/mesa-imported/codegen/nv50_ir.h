@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "codegen/unordered_set.h"
+#include "codegen/nv50_ir_pool.h" // port 1186
 #include "codegen/nv50_ir_util.h"
 #include "codegen/nv50_ir_graph.h"
 
@@ -685,6 +686,10 @@ private:
    Instruction *insn;
 };
 
+// Port 1186 (mf2_nx, MasaGratoR): an instruction's and a function's operands, their blocks from the pool (nv50_ir_pool.h)
+typedef std::deque<ValueDef, PoolAllocator<ValueDef> > ValueDefDeque;
+typedef std::deque<ValueRef, PoolAllocator<ValueRef> > ValueRefDeque;
+
 class Value
 {
 public:
@@ -716,12 +721,15 @@ public:
 
    static inline Value *get(Iterator&);
 
-   unordered_set<ValueRef *> uses;
-   std::list<ValueDef *> defs;
-   typedef unordered_set<ValueRef *>::iterator UseIterator;
-   typedef unordered_set<ValueRef *>::const_iterator UseCIterator;
-   typedef std::list<ValueDef *>::iterator DefIterator;
-   typedef std::list<ValueDef *>::const_iterator DefCIterator;
+   // Port 1186 (mf2_nx, MasaGratoR): their nodes from the pool (nv50_ir_pool.h)
+   typedef unordered_set<ValueRef *, std::hash<ValueRef *>, std::equal_to<ValueRef *>, PoolAllocator<ValueRef *> > UseSet;
+   typedef std::list<ValueDef *, PoolAllocator<ValueDef *> > DefList;
+   UseSet uses;
+   DefList defs;
+   typedef UseSet::iterator UseIterator;
+   typedef UseSet::const_iterator UseCIterator;
+   typedef DefList::iterator DefIterator;
+   typedef DefList::const_iterator DefCIterator;
 
    int id;
    Storage reg;
@@ -944,8 +952,8 @@ public:
    BasicBlock *bb;
 
 protected:
-   std::deque<ValueDef> defs; // no gaps !
-   std::deque<ValueRef> srcs; // no gaps !
+   ValueDefDeque defs; // no gaps !
+   ValueRefDeque srcs; // no gaps !
 
    // instruction specific methods:
    // (don't want to subclass, would need more constructors and memory pools)
@@ -1235,8 +1243,8 @@ public:
    bool convertToSSA();
 
 public:
-   std::deque<ValueDef> ins;
-   std::deque<ValueRef> outs;
+   ValueDefDeque ins;
+   ValueRefDeque outs;
    std::deque<Value *> clobbers;
 
    Graph cfg;

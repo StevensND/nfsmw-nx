@@ -29,6 +29,7 @@
 #include <unordered_map>
 
 extern "C" unsigned nv50_ir_get_banjo_flags();  // banjo-nx (nv50_ir_peephole.cpp)
+extern "C" void nv50_ir_banjo_acts(unsigned flag);  // port 1941 (nv50_ir_peephole.cpp)
 
 #include "codegen/nv50_ir.h"
 #include "codegen/nv50_ir_util.h"
@@ -2163,8 +2164,10 @@ Converter::fetchSrc(tgsi::Instruction::SrcRegister src, int c, Value *ptr)
             const uint32_t key = uint32_t(idx) << 2 | uint32_t(swz);
             for (auto it = interpCache.rbegin(); it != interpCache.rend(); ++it) {
                auto found = it->find(key);
-               if (found != it->end())
+               if (found != it->end()) {
+                  nv50_ir_banjo_acts(8);  // port 1941: no second interpolation here
                   return found->second;
+               }
             }
             Value *v = interpolate(src, c, NULL);
             if (interpCache.empty())

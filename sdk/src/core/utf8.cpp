@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <iterator>
 #include <locale>
+#include <memory>
 #include <numeric>
 #include <tuple>
 #include <utility>
@@ -29,16 +30,17 @@ inline bool is_utf8_cont(uint8_t b) noexcept {
   return (b & 0xC0u) == 0x80u;
 }
 
-// Decodes one UTF-8 sequence at [p, end). Never throws: invalid or truncated
-// bytes yield PEP-383 surrogate-escaped 0xDC00 | byte with length 1.
-inline std::pair<uint32_t, std::ptrdiff_t> decode_utf8_at(citer p, citer end) noexcept {
-  if (p >= end) {
-    return {0u, 0};
-  }
+// Port 1490 (host code round, 2026-12-27): what the texts here are made of nearly always, plain ASCII, is decided in line at
+// each use as before; the rest of the decoding, of the step back and of the writing is one function each (it was in line at
+// each of some fifty uses: this file was 38 KB). The answers are the same for every input: tools/tests/utf8_test.py.
+struct Decoded {
+  uint32_t first;  // the code point
+  uint32_t second;  // the bytes it took
+};
+
+// The bytes at p, p < end and *p above 0x7F.
+[[gnu::noinline]] Decoded decode_multi_byte(const char* p, const char* end) noexcept {
   const uint8_t b0 = static_cast<uint8_t>(*p);
-  if (b0 <= 0x7Fu) {
-    return {uint32_t(b0), 1};
-  }
   const std::ptrdiff_t avail = end - p;
   if (b0 >= 0xC2u && b0 <= 0xDFu) {
     if (avail >= 2) {
@@ -77,6 +79,30 @@ inline std::pair<uint32_t, std::ptrdiff_t> decode_utf8_at(citer p, citer end) no
   return {0xDC00u | uint32_t(b0), 1};
 }
 
+// Decodes one UTF-8 sequence at [p, end). Never throws: invalid or truncated
+// bytes yield PEP-383 surrogate-escaped 0xDC00 | byte with length 1.
+inline Decoded decode_utf8_at(citer p, citer end) noexcept {
+  if (p >= end) {
+    return {0u, 0};
+  }
+  const uint8_t b0 = static_cast<uint8_t>(*p);
+  if (b0 <= 0x7Fu) [[likely]] {
+    return {uint32_t(b0), 1};
+  }
+  return decode_multi_byte(std::to_address(p), std::to_address(end));
+}
+
+// How many bytes the sequence that ends at `it` takes; `begin` < `it`, and the last byte is a continuation byte.
+[[gnu::noinline]] uint32_t step_back_multi_byte(const char* it, const char* begin) noexcept {
+  const std::ptrdiff_t max_back = std::min<std::ptrdiff_t>(it - begin, 4);
+  for (std::ptrdiff_t len = max_back; len >= 2; --len) {
+    if (static_cast<uint8_t>(it[-len]) > 0x7Fu && decode_multi_byte(it - len, it).second == len) {
+      return uint32_t(len);
+    }
+  }
+  return 1;
+}
+
 class SafeUtf8Iter {
  public:
   using iterator_category = std::bidirectional_iterator_tag;
@@ -109,14 +135,12 @@ class SafeUtf8Iter {
     if (it_ <= begin_) {
       return *this;
     }
-    const std::ptrdiff_t max_back = std::min<std::ptrdiff_t>(it_ - begin_, 4);
-    for (std::ptrdiff_t len = max_back; len >= 2; --len) {
-      if (decode_utf8_at(it_ - len, it_).second == len) {
-        it_ -= len;
-        return *this;
-      }
+    // A sequence of two bytes or more ends in a continuation byte; anything else is a step of one.
+    if (!is_utf8_cont(static_cast<uint8_t>(it_[-1]))) [[likely]] {
+      --it_;
+    } else {
+      it_ -= step_back_multi_byte(std::to_address(it_), std::to_address(begin_));
     }
-    --it_;
     return *this;
   }
 
@@ -135,25 +159,34 @@ class SafeUtf8Iter {
   citer end_{};
 };
 
-void append_safe(uint32_t cp, std::string& out) {
-  if (cp >= 0xDC80u && cp <= 0xDCFFu) {
-    out.push_back(static_cast<char>(cp & 0xFFu));
-  } else if (cp <= 0x7Fu) {
-    out.push_back(static_cast<char>(cp));
-  } else if (cp <= 0x7FFu) {
-    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+[[gnu::noinline]] void append_multi_byte(uint32_t cp, std::string& out) {
+  char bytes[4];
+  size_t n;
+  if (cp <= 0x7FFu) {
+    bytes[0] = static_cast<char>(0xC0u | (cp >> 6));
+    n = 2;
   } else if (cp <= 0xFFFFu && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
-    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-  } else if (cp <= 0x10FFFFu && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
-    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    bytes[0] = static_cast<char>(0xE0u | (cp >> 12));
+    bytes[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+    n = 3;
+  } else if (cp > 0xFFFFu && cp <= 0x10FFFFu) {
+    bytes[0] = static_cast<char>(0xF0u | (cp >> 18));
+    bytes[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+    bytes[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+    n = 4;
   } else {
     out.append("\xEF\xBF\xBD", 3);
+    return;
+  }
+  bytes[n - 1] = static_cast<char>(0x80u | (cp & 0x3Fu));
+  out.append(bytes, n);
+}
+
+void append_safe(uint32_t cp, std::string& out) {
+  if (cp <= 0x7Fu || (cp >= 0xDC80u && cp <= 0xDCFFu)) [[likely]] {
+    out.push_back(static_cast<char>(cp & 0xFFu));
+  } else {
+    append_multi_byte(cp, out);
   }
 }
 

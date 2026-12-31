@@ -17,8 +17,11 @@
 #include <system_error>
 #include <vector>
 
+#include <rex/cold_sort.h>  // port 1499
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/device_path_rule.h>  // port 2072
+#include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/filesystem/opus_pcm.h>  // rr6-nx (2026-11-21): a package's P.opcm is not a package
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
@@ -146,7 +149,7 @@ std::string ListEntry(const std::string &file_name, uintmax_t size) {
 } // namespace
 
 void SetUserDataRoot(const fs::path &root) {
-    g_user_data_root = root;
+    g_user_data_root = root.empty() ? root : rex::filesystem::PathFrom({}, root);  // port 2072
 }
 
 void InstallPackages(rex::Runtime *runtime) {
@@ -169,9 +172,9 @@ void InstallPackages(rex::Runtime *runtime) {
         RNUT_INFO("DLC: katamari_dlc_unlock_packs = false: the accessory, character and special accessory packs "
                   "are kept from the game");
     }
-    fs::path folder = rex::to_path(REXCVAR_GET(renut_dlc_folder));
-    if (folder.is_relative())
-        folder = rex::filesystem::GetExecutableFolder() / folder;  // banjo-nx: next to the NRO / exe
+    // banjo-nx: next to the NRO / exe; port 2072: or a whole path, "sdmc:/x" too.
+    const fs::path folder =
+        rex::filesystem::PathFrom(rex::filesystem::GetExecutableFolder(), rex::to_path(REXCVAR_GET(renut_dlc_folder)));
     std::error_code ec;
     fs::create_directories(folder, ec);
 
@@ -180,11 +183,16 @@ void InstallPackages(rex::Runtime *runtime) {
     // <file>) and the folder is pointed at where they lie, not copied. rr6-nx (2026-11-21): a package's P.opcm (its music
     // as Opus, rex/filesystem/opus_pcm.h) is not a package: the package P beside it is registered, and its reads go
     // through P.opcm (StfsContainerDevice).
-    for (const auto &entry : fs::recursive_directory_iterator(folder, fs::directory_options::skip_permission_denied, ec))
-        if (entry.is_regular_file(ec) && entry.path().filename() != kInstalledList &&
-            !rex::filesystem::HasOpusPcmSuffix(rex::path_to_utf8(entry.path().filename())))
-            files.push_back(entry.path());
-    std::sort(files.begin(), files.end());
+    // Port 2071 (tf2rotf-nx): a folder that cannot be read costs its own packages, not the game.
+    std::error_code walk_error;
+    if (const int unread = rex::filesystem::WalkTree(folder, walk_error, [&](const fs::directory_entry &entry) {
+            if (entry.is_regular_file(ec) && entry.path().filename() != kInstalledList &&
+                !rex::filesystem::HasOpusPcmSuffix(rex::path_to_utf8(entry.path().filename())))
+                files.push_back(entry.path());
+        }))
+        RNUT_WARN("DLC: {} folder(s) at {} could not be read to the end ({})", unread, rex::path_to_utf8(folder),
+                  walk_error.message());
+    rex::ColdSortWhole(files.begin(), files.end());
     if (files.empty())
         return;
 
@@ -220,10 +228,11 @@ void InstallPackages(rex::Runtime *runtime) {
         ++registered;
         if (!g_user_data_root.empty() && fs::is_directory(UnpackedFolder(title_id, file_name), ec)) {
             ++unpacked_folders;
-            for (const auto &f : fs::recursive_directory_iterator(UnpackedFolder(title_id, file_name),
-                                                                  fs::directory_options::skip_permission_denied, ec))
-                if (f.is_regular_file(ec))
-                    unpacked_bytes += f.file_size(ec);
+            rex::filesystem::WalkTree(UnpackedFolder(title_id, file_name), walk_error,
+                                      [&](const fs::directory_entry &f) {
+                                          if (f.is_regular_file(ec))
+                                              unpacked_bytes += rex::filesystem::FileSize(f.path());
+                                      });
         }
         const uintmax_t size = fs::file_size(path, ec);
         const std::string entry = ListEntry(file_name, size);

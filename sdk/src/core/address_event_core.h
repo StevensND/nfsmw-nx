@@ -35,7 +35,7 @@ enum class AddressWaitResult { kSignaled, kGranted, kInterrupted, kTimeout };
 template <typename Arbiter>
 class AddressEventCore {
  public:
-  // Port 404 (2026-11-30; thread_event_pulse_exact, off; before any wait): strict grants. Without it a released
+  // Port 404 (2026-11-30; thread_event_pulse_exact, off): strict grants. Without it a released
   // thread that runs takes any grant left (a grant is a count): a thread that started waiting after a Set, and wakes
   // before the thread the Set released (the 100 ms re-check, a spurious return), takes that thread's release and the
   // other sleeps on (tools/tests/pulse_event_test.cpp's ping-pong: both threads parked for ever). Strict, a thread
@@ -43,7 +43,19 @@ class AddressEventCore {
   // before the newest grant is a thread it could release), and a grant with more than one thread blocked wakes them
   // all (Horizon wakes the highest priority sleeper of an address, which may not be one it is for). Counts, not a
   // queue: of the threads that were waiting, which one is released is not first-come.
+  // Port 997 (thread_signal_wait_exact): or under the owner's mutex at any time. Every wait notes its start mark and every
+  // grant its own whether strict or not, and without strict grants a grant taken by a late thread only leaves more threads
+  // that waited before the newest grant than there are grants: whoever a grant left is for can still take it.
   void SetStrict(bool on) { strict_ = on; }
+
+  // Port 1671 (rex/thread/event_word.h): under the owner's mutex, the state an open word had when it was closed. There gen
+  // changes with a grant and with nothing else, so it is the newest grant's too. The threads blocked go on in Block, `resume`.
+  void Adopt(uint32_t gen, uint32_t blocked, uint32_t grants) {
+    gen_.store(gen, std::memory_order_relaxed);
+    last_grant_gen_ = gen;
+    blocked_ += blocked;
+    grants_ += grants;
+  }
 
   // Under the owner's mutex: a Set. Returns the threads to wake once the mutex is released (0, 1, or -1 for all).
   int32_t SetLocked(bool manual_reset, bool& signal) {
@@ -61,7 +73,7 @@ class AddressEventCore {
       __atomic_store_n(&signal, true, __ATOMIC_SEQ_CST);  // port 400 (sleeping-dogs-nx): ordered with the waiter's check
     }
     if (wake) {
-      gen_.fetch_add(1, std::memory_order_relaxed);
+      Bump();
       wake = NoteGrantLocked(wake);
     }
     return wake;
@@ -70,7 +82,7 @@ class AddressEventCore {
   // Under the owner's mutex: an alertable waiter's callback was queued. Every blocked thread re-checks.
   int32_t InterruptLocked() {
     if (!blocked_) return 0;
-    gen_.fetch_add(1, std::memory_order_relaxed);
+    Bump();
     return -1;
   }
 
@@ -90,7 +102,7 @@ class AddressEventCore {
       ++grants_;
       wake = 1;
     }
-    gen_.fetch_add(1, std::memory_order_relaxed);
+    Bump();
     return NoteGrantLocked(wake);
   }
 
@@ -112,6 +124,9 @@ class AddressEventCore {
   // An armed thread whose wait ends without blocking, after TakeGrantLocked found nothing for it (the grants left are
   // other blocked threads').
   void LeaveLocked() { --blocked_; }
+  // Port 997: an armed thread whose Block just ended with its timeout or an interrupt, before the lock is released: it
+  // waits on (an alertable wait's next slice), so it is counted again, with the mark it had. Nothing can have come between.
+  void RearmLocked() { ++blocked_; }
   // An armed thread that does not wait (its signal failed, or a user callback ran first) stops counting as blocked.
   // A grant it could have taken goes on: an auto-reset one becomes the signal (any waiter may take it; the blocked
   // ones are woken to look), a manual-reset one is dropped (every thread it was for has its own). Returns true when
@@ -130,7 +145,7 @@ class AddressEventCore {
     if (!pass_on || manual_reset) return false;
     __atomic_store_n(&signal, true, __ATOMIC_SEQ_CST);
     if (blocked_) {
-      gen_.fetch_add(1, std::memory_order_relaxed);
+      Bump();
       *wake = -1;
     }
     return true;
@@ -143,24 +158,29 @@ class AddressEventCore {
   // the lock. With strict grants it takes only a grant made after it started waiting (its arm, or here).
   // `late_grant` (port 405, optional): set when the grant it returns with was made before this thread began waiting
   // (possible only without strict grants: the case thread_event_pulse_exact fixes; the census counts it).
+  // `resume` (port 1671): the thread was asleep elsewhere and has just been woken: it looks before it sleeps.
   template <typename Lock, typename Clock = std::chrono::steady_clock>
-  AddressWaitResult Block(Lock& lock, const bool& signal, const std::atomic<bool>* interrupt, bool infinite,
+  [[gnu::always_inline]] AddressWaitResult Block(Lock& lock, const bool& signal, const std::atomic<bool>* interrupt, bool infinite,
                           typename Clock::time_point deadline, int64_t safety_ns, bool counted = false,
-                          uint32_t armed_gen = 0, bool* late_grant = nullptr) {
+                          uint32_t armed_gen = 0, bool* late_grant = nullptr, bool resume = false) {
     if (!counted) ++blocked_;
     const uint32_t start = counted ? armed_gen : gen_.load(std::memory_order_relaxed);
     for (;;) {
       const uint32_t seen = gen_.load(std::memory_order_relaxed);
-      lock.unlock();
-      int64_t ns = safety_ns;
-      if (!infinite) {
-        const auto now = Clock::now();
-        const int64_t left =
-            now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-        if (left < ns) ns = left;
+      bool woken = true;
+      if (!resume) [[likely]] {
+        lock.unlock();
+        int64_t ns = safety_ns;
+        if (!infinite) {
+          const auto now = Clock::now();
+          const int64_t left =
+              now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+          if (left < ns) ns = left;
+        }
+        woken = Arbiter::WaitIfEqual(&gen_, seen, ns);
+        lock.lock();
       }
-      const bool woken = Arbiter::WaitIfEqual(&gen_, seen, ns);
-      lock.lock();
+      resume = false;
       if (grants_ && GrantForLocked(start, strict_)) {
         if (late_grant) *late_grant = !GrantForLocked(start, true);  // port 405
         --grants_;
@@ -190,6 +210,9 @@ class AddressEventCore {
   static uint64_t safety_releases() { return safety_releases_.load(std::memory_order_relaxed); }
 
  private:
+  // Port 1464 (host code round, 2026-12-27; idea 6643): gen_ changes only under the owner's mutex, so a load and a store do (it
+  // was an exclusive pair); Block's readers and the kernel's compare see the old or the new value, as before.
+  void Bump() { gen_.store(gen_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
   static void NoteSafety() { safety_releases_.fetch_add(1, std::memory_order_relaxed); }
   // Port 404: a grant was made (gen_ bumped). Strict, with more than one thread blocked every one is woken.
   int32_t NoteGrantLocked(int32_t wake) {

@@ -1,8 +1,12 @@
 /**
  * @file    gpu/render/pipeline.cpp
  */
+#include "renut_engine/gpu/render/early_z_rule.h"  // port 1253 (tested: tools/tests/early_z_rule_test.cpp)
 #include "renut_engine/gpu/render/pipeline.h"
+#include "renut_engine/gpu/render/spec_word7_rule.h"  // port 2005 (tested: tools/tests/spec_word7_rule_test.py)
+#include "renut_engine/gpu/render/ps_state_probe.h"  // port 1317 (tested: tools/tests/ps_state_probe_test.cpp)
 #include "renut_engine/gpu/ultimate.h"  // port 44: PlainFetchesOn (sasrt_gpu_plain_fetches)
+#include "renut_interpolators.h"  // port 1148: RENUT_LOCATION_FOG0, _POINTCOORD (XenosRecomp's, as the geometry shaders)
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +28,7 @@
 #include <vector>
 
 #include <plume_render_interface_builders.h>
+#include <rex/chrono/raw_ticks.h>  // port 1699
 #include <rex/cvar.h>
 
 // banjo-nx (2026-10-17, deko3d renderer): every graphics pipeline's shaders and specialization constants, one line each,
@@ -40,12 +45,20 @@ REXCVAR_DEFINE_BOOL(sasrt_smaa_replaces_fxaa, true, "SASRT/Graphics",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 namespace banjo::renut_gpu {
 bool SmaaOn();  // banjo_renut_tuning.h
+int32_t AaModeAsked();
 }
 bool SasrtSmaaReplacesFxaa() {
-  static const bool on = REXCVAR_GET(sasrt_smaa_replaces_fxaa) && banjo::renut_gpu::SmaaOn();
+  static const bool on = REXCVAR_GET(sasrt_smaa_replaces_fxaa) && (banjo::renut_gpu::SmaaOn() || banjo::renut_gpu::AaModeAsked() == 3);  // (3: TAA)
   return on;
 }
 
+// Port 1317 (PES18-NX, JohnJames29, 2026-12-27): ps_state_probe.h.
+REXCVAR_DEFINE_STRING(renut_diag_ps_state, "", "Renut",
+                      "A measurement, NOT the same picture: \"HASH:bits,HASH:bits\" makes the pipelines with that pixel shader (hex hash) "
+                      "without 1 the depth writes, 2 the colour writes, 4 the stencil, 8 the depth test and its writes (added up); 0 "
+                      "only logs their state ([psstate]). The GPU's time with and without one says what part of the pass's cost it "
+                      "is. Empty: off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_variant_log, false, "Banjo/Renut",
                     "Write deko3d_variants.txt next to the executable: each graphics pipeline's vertex and pixel shader "
                     "and specialization constants (tools/deko3d_variant_cache.py builds the deko3d DKSH cache from it)");
@@ -71,6 +84,8 @@ extern "C" char *fake_heap_end;  // banjo-nx (2026-10-28): libnx: the end of the
 #endif
 
 #include "renut_engine/gpu/backend/backend.h"
+#include "renut_engine/gpu/render/blend_rule.h"  // port 1426 (tested: tools/tests/blend_rule_test.cpp)
+#include "renut_engine/gpu/render/export_words.h"  // port 1144
 #include "renut_engine/gpu/render/format.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/guest/resources.h"
@@ -125,13 +140,16 @@ struct PipelineMemo {
   uint8_t kind = 0;
 };
 // banjo-nx (2026-10-19, render-thread proposal 6): 512 sets of 2 ways (was 64 entries direct-mapped: the console binds
-// 450-1,050 pipelines a frame out of a few hundred keys, and the memo thrashed). Way 0 is the most recent.
+// 450-1,050 pipelines a frame out of a few hundred keys, and the memo thrashed).
 constexpr uint32_t kPipelineMemoSets = 512;
 PipelineMemo g_pipeline_memo[kPipelineMemoSets][2];
 
 // banjo-nx (2026-10-23, render-thread round): each way's key hash, apart from the ways: a lookup reads this line and
 // then only the way whose hash matches (the two keys were six lines read for a miss).
 uint64_t g_pipeline_memo_tags[kPipelineMemoSets][2];
+// Port 1426 (host code round, 2026-12-27): the way of each set used last (the other is the next to go): the ways stay where they
+// are. A hit in way 1 swapped the two entries, three copies of 600 bytes, and a new one moved way 0's into way 1 first.
+uint8_t g_pipeline_memo_last[kPipelineMemoSets];
 
 inline uint64_t PipelineMemoHash(const PipelineKey &key) {
   uint64_t w[8];
@@ -229,29 +247,10 @@ uint32_t BlendSkipMode(const PipelineKey &key) {
   default:
     return 0;  // float targets do not clamp; sRGB ones convert
   }
-  const plume::RenderBlendDesc b = BlendDesc(key.blend_control[0], key.color_mask);
-  if (!b.blendEnabled || (b.renderTargetWriteMask & 0xF) == 0)
-    return 0;
-  using B = plume::RenderBlend;
-  using Op = plume::RenderBlendOperation;
-  const bool rgb = (b.renderTargetWriteMask & 7) != 0, alpha = (b.renderTargetWriteMask & 8) != 0;
-  // Alpha: the source alpha is 0 in both modes, so its term is 0 whatever its factor; the destination's must be 1.
-  if (alpha && !(b.blendOpAlpha == Op::ADD && (b.dstBlendAlpha == B::ONE || b.dstBlendAlpha == B::INV_SRC_ALPHA)))
-    return 0;
-  if (!rgb)
-    return 1;
-  if (b.blendOp != Op::ADD)
-    return 0;
-  // Mode 1: only the alpha is 0 or less: the colour's source factor must be 0 at alpha 0.
-  const bool src_zero_at_alpha_zero =
-      b.srcBlend == B::ZERO || b.srcBlend == B::SRC_ALPHA || b.srcBlend == B::SRC_ALPHA_SAT;
-  const bool dst_one_at_alpha_zero = b.dstBlend == B::ONE || b.dstBlend == B::INV_SRC_ALPHA;
-  if (src_zero_at_alpha_zero && dst_one_at_alpha_zero)
-    return 1;
-  // Mode 2: the whole source is 0: its term is 0 for any factor; the destination's must be 1 at a zero source.
-  if (dst_one_at_alpha_zero || b.dstBlend == B::INV_SRC_COLOR)
-    return 2;
-  return 0;
+  // Port 1426 (host code round, 2026-12-27): asked of the Xenos factors themselves (blend_rule.h), not of a host description made
+  // for it: a UNORM target's source factor 0 at a source alpha of 0 and destination factor 1 there (mode 1), or 1 at a whole
+  // source of 0 (mode 2).
+  return blend_rule::SkipMode(key.blend_control[0], key.color_mask);
 }
 
 namespace {
@@ -279,16 +278,6 @@ uint32_t FormatChannels(plume::RenderFormat format) {
   }
 }
 
-bool BlendReadsSourceAlpha(plume::RenderBlend b) {
-  using B = plume::RenderBlend;
-  return b == B::SRC_ALPHA || b == B::INV_SRC_ALPHA || b == B::SRC_ALPHA_SAT;
-}
-
-bool BlendReadsSecondSource(plume::RenderBlend b) {
-  using B = plume::RenderBlend;
-  return b == B::SRC1_COLOR || b == B::INV_SRC1_COLOR || b == B::SRC1_ALPHA || b == B::INV_SRC1_ALPHA;
-}
-
 } // namespace
 
 // banjo-nx (banjo_gpu_output_trim). Vulkan writes a channel only where the write mask has it and the format has it;
@@ -297,26 +286,19 @@ bool BlendReadsSecondSource(plume::RenderBlend b) {
 uint32_t OutputTrimMask(const PipelineKey &key) {
   if (!key.pixel_shader)
     return 0;
-  uint32_t trim = 0;
-  for (uint32_t i = 0; i < d3d::kMaxRenderTargets; ++i) {
-    if (i >= key.color_count) {
-      trim |= 0xFu << (4 * i);  // no target: an output nothing receives
-      continue;
-    }
+  // Port 1426: one turn a bound target (nearly always one), not the four laid out one after the other.
+  constexpr uint32_t kTargets = d3d::kMaxRenderTargets;
+  uint32_t trim = (1u << (4 * kTargets)) - 1u;  // no target: an output nothing receives
+  const uint32_t count = std::min<uint32_t>(key.color_count, kTargets);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+  for (uint32_t i = 0; i < count; ++i) {
     const uint32_t write = (key.color_mask >> (4 * i)) & 0xF & FormatChannels(key.color_formats[i]);
-    uint32_t t = ~write & 0xF;
-    const plume::RenderBlendDesc b = BlendDesc(key.blend_control[i], key.color_mask >> (4 * i));
-    if (b.blendEnabled) {
-      if (BlendReadsSecondSource(b.srcBlend) || BlendReadsSecondSource(b.dstBlend) ||
-          BlendReadsSecondSource(b.srcBlendAlpha) || BlendReadsSecondSource(b.dstBlendAlpha))
-        t = 0;
-      // A written colour channel whose factors read the source alpha.
-      if ((write & 7) && (BlendReadsSourceAlpha(b.srcBlend) || BlendReadsSourceAlpha(b.dstBlend)))
-        t &= 7;
-    }
+    uint32_t t = blend_rule::Trim(key.blend_control[i], write);  // (port 1426: from the Xenos factors)
     if (i == 0 && key.alpha_to_coverage)
       t &= 7;
-    trim |= t << (4 * i);
+    trim ^= (t ^ 0xFu) << (4 * i);
   }
   return trim;
 }
@@ -417,6 +399,13 @@ void AddRawVertexInputs(const PipelineKey &key, const PipelineInputs &inputs, co
 }
 #endif
 
+// Port 2005: which of sasrt_words[7]'s older marks this run can set (draw.cpp SpecSwitchesMake asks the same keys).
+spec_word7::Marks SpecWord7Marks() {
+  static const spec_word7::Marks marks{REXCVAR_QUERY(bool, asura_renut_fixed16_bias) && banjo::renut_gpu::TargetBiasRgbOn(),
+                                       banjo::renut_gpu::DmcWideAlphaOn()};
+  return marks;
+}
+
 std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const PipelineInputs &inputs) {
   // banjo-nx (a test, banjo_renut_diag_build_delay_ms): console-slow compiles on the PC.
   if (const int delay = banjo::renut_gpu::DiagBuildDelayMs())
@@ -439,6 +428,18 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   if (key.point_sprite)
     desc.geometryShader = gs_no_clip && s.point_sprite_noclip_gs ? s.point_sprite_noclip_gs.get()
                                                                  : s.point_sprite_gs.get();
+#if defined(PLUME_DEKO3D)
+  // Port 1148 (gracemeria-nx, renut_point_lean_gs): the pixel shader reads the fog and the point coordinate at most (what it
+  // declares, in every variant): the sprite's corners carry nothing else. No pixel shader: nothing is read.
+  if (key.point_sprite && s.point_sprite_lean_gs &&
+      !(plume::Deko3DShaderInputMask(desc.pixelShader) &
+        ~((1u << RENUT_LOCATION_FOG0) | (1u << RENUT_LOCATION_POINTCOORD)))) {
+    if (desc.geometryShader == s.point_sprite_gs.get())
+      desc.geometryShader = s.point_sprite_lean_gs.get();
+    else if (s.point_sprite_lean_noclip_gs)
+      desc.geometryShader = s.point_sprite_lean_noclip_gs.get();
+  }
+#endif
   desc.primitiveTopology = key.topology;
 
   // PA_SU_SC_MODE_CNTL: cull front 0, cull back 1, front face clockwise 2.
@@ -515,6 +516,22 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     desc.renderTargetFormat[i] = key.color_formats[i];
     desc.renderTargetBlend[i] = BlendDesc(key.blend_control[i], key.color_mask >> (i * 4));
   }
+  if (static const std::string probe = REXCVAR_GET(renut_diag_ps_state); !probe.empty() && key.pixel_shader) [[unlikely]] {  // port 1317
+    const uint64_t hash = static_cast<const ShaderCacheEntry *>(key.pixel_shader)->hash;
+    if (const int bits = PsStateProbeBits(probe, hash); bits >= 0) {
+      RGPU_INFO("[psstate] PS {:016X}: depth test {} write {} func {}, stencil {} ref/masks {:08X}, colour mask {:X}, {} targets; "
+                "without {} (renut_diag_ps_state)", hash, desc.depthEnabled, desc.depthWriteEnabled, (dc >> 4) & 7,
+                desc.stencilEnabled, key.stencil_ref_mask, key.color_mask, key.color_count, bits);
+      if (bits & (kProbeDepthWrites | kProbeDepthTest))
+        desc.depthWriteEnabled = false;
+      if (bits & kProbeDepthTest)
+        desc.depthEnabled = false;
+      if (bits & kProbeStencil)
+        desc.stencilEnabled = false;
+      for (uint32_t i = 0; (bits & kProbeColourWrites) && i < key.color_count; ++i)
+        desc.renderTargetBlend[i].renderTargetWriteMask = 0;
+    }
+  }
   desc.multisampling = plume::RenderMultisampling(plume::RenderSampleCounts(key.samples));
   // banjo-nx (banjo_renut_alpha_to_mask_test, 2026-10-18): not on a single-sample target, where the draw's shared
   // constants make it an alpha test at 0.5 (draw.cpp). The key keeps the bit: the same keys and shader variants.
@@ -548,12 +565,18 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     // dmc_devil-nx (dmc_renut_target_wide_alpha): bits 4-7, the targets whose biased alpha stays unclamped (sasrt_words[7]
     // bits 24-27), beside bit 0; never with asura-nx's fixed16 value 2 (its GLSL pass compares 927 == 2), whose draw
     // keeps the clamp. The key off (bits 24-27 never set): the base's value.
-    if (banjo::renut_gpu::TargetBiasRgbOn() && banjo::renut_gpu::DmcWideAlphaOn() && !(key.sasrt_words[7] & 0x10000u) &&
-        (key.sasrt_words[7] & 0x0F000000u))
-      spec[spec_count++] = plume::RenderSpecConstant(927, 1u | (((key.sasrt_words[7] >> 24) & 0xFu) << 4));
-    else if (banjo::renut_gpu::TargetBiasRgbOn())
-      spec[spec_count++] = plume::RenderSpecConstant(927, (key.sasrt_words[7] & 0x10000u) ? 2u : 1u);  // asura-nx: 2
-                                                    // fixed16 (bit 16 is set only with asura_renut_fixed16_bias)
+    // Port 2005 (spec_word7_rule.h): each mark only with its key on: bits 11-26 are constant 1402's too.
+    if (banjo::renut_gpu::TargetBiasRgbOn())
+      spec[spec_count++] = plume::RenderSpecConstant(927, spec_word7::TargetBias(key.sasrt_words[7], SpecWord7Marks()));
+  }
+  // Port 1270 (MPayne3-nx, maafeu, 2026-12-26): both constants are read under __spirv__ only (shader_common.h banjoTrim): on
+  // D3D12 such a target gets neither its bias nor its gamma (Max Payne 3's HDR light came out at a quarter). Said once;
+  // the picture is as it was.
+  if (key.pixel_shader && (key.reserved >> 4) && !UsesVulkanBindings()) {
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true, std::memory_order_relaxed))
+      RGPU_WARN("[renut] the game draws to a target with {}: the D3D12 back end leaves that out and the colours are wrong; "
+                "the Vulkan back end has it", (key.reserved >> 8) ? "a colour exponent bias" : "gamma encoding");
   }
   // banjo-nx (banjo_gpu_output_trim): the colour channels the pixel shader leaves 0.
   if (key.output_trim) {
@@ -620,7 +643,9 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     }
     if (key.sasrt_words[8]) {  // sasrt-nx (2026-11-08, sasrt_gpu_export_format_spec)
       for (uint32_t k = 0; k < 4; ++k)
-        spec[spec_count++] = plume::RenderSpecConstant(940 + k, key.sasrt_words[8 + k]);
+        spec[spec_count++] = plume::RenderSpecConstant(940 + k, k == 1 ? export_words::FormatOf(key.sasrt_words[9]) : key.sasrt_words[8 + k]);
+      if (const uint32_t bank = export_words::BankOf(key.sasrt_words[9]))  // port 1144: which 32 registers 940 names
+        spec[spec_count++] = plume::RenderSpecConstant(946, bank);
     }
     if (key.sasrt_words[7] & 4u)  // sasrt-nx (2026-11-08, sasrt_gpu_export_window_ubo; the fourth round)
       spec[spec_count++] = plume::RenderSpecConstant(944, 1);
@@ -679,8 +704,8 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
       spec[spec_count++] = plume::RenderSpecConstant(1400, key.sasrt_words[34] >> 8);
     if (key.sasrt_words[35] >> 16)
       spec[spec_count++] = plume::RenderSpecConstant(1401, key.sasrt_words[35] >> 16);
-    if ((key.sasrt_words[7] >> 11) & 0xFFFFu)
-      spec[spec_count++] = plume::RenderSpecConstant(1402, (key.sasrt_words[7] >> 11) & 0xFFFFu);
+    if (const uint32_t known3d = spec_word7::Known3d(key.sasrt_words[7], spec_word7::Known3dMask(SpecWord7Marks())))  // port 2005
+      spec[spec_count++] = plume::RenderSpecConstant(1402, known3d);
     for (uint32_t b = 0; b < 6; ++b) {  // 1404-1406, 1407 (ssasr_gpu_sun_verify), 1408 (the preshader's second set),
                                          // 1409 (ssasr_diag_clamp_census)
       if (key.sasrt_words[35] & (4u << b))
@@ -715,7 +740,8 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // stencil (RB_DEPTHCONTROL bit 2 depth writes; as BlendSkipMode): constant 909 (tools/deko3d_glsl_opt.py earlyz;
   // shaders without a discard do not have it and get no define). 2026-10-20: a stencil test that writes nothing (write
   // mask 0, or every op of both faces KEEP: bits 11-19 front, 23-31 back with bit 7) counts as no stencil writes; the
-  // early tests only skip the shader for pixels the tests would have dropped after it (no occlusion queries here).
+  // early tests only skip the shader for pixels the tests would have dropped after it (port 1253: a draw inside an open
+  // occlusion query, which counts them, has the tests after it: render/early_z_rule.h).
   // Port 751 (Project G.E.C.K., its fo3_early_opaque; renut_early_depth_shaders): also where the draw writes depth, for
   // a listed pixel shader that cannot discard in this draw (render/draw.cpp EarlyDepthBit: sasrt_words[34] bit 5), with
   // none of the discards the shaders are given here: the alpha test off (alpha_func 8 is ALWAYS + 1; 0, not known, does
@@ -728,7 +754,9 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
 #endif
   // nfsmw-nx (2026-12-09): not while an NFSMW occlusion query is open (sasrt_words[34] bit 4, render/draw.cpp): it counts
   // the samples that pass, which a discard after the early test would not change (Deko3D-NFSMW's key.occlusion_query).
-  if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() && (!(dc & 4u) || early_listed) && !(key.sasrt_words[34] & 0x10u)) {
+  if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() &&
+      EarlyDepthTestAllowed((dc & 4u) != 0, early_listed, key.sasrt_words[kDepthTestWord]) &&
+      !(key.sasrt_words[kDepthTestWord] & 0x10u)) {
     const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc & 0x80) && ((dc >> 23) & 0x1FF) != 0);
     const bool stencil_writes = (dc & 1u) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0 && stencil_ops;
     if (!stencil_writes) {
@@ -1167,6 +1195,14 @@ struct PipelineList {
   std::mutex pending_mutex;
   std::vector<char> pending;  // records (size word, then the record) not yet written, in order
   bool writer_started = false;  // render thread
+  // Port 1261 (MPayne3-nx, maafeu, 2026-12-26): the writer could not be started (the kernel out of memory blocks): the game
+  // goes on, the records wait, and the start is tried again with a later one, 10 s apart. Before, the std::thread that
+  // came last threw and the game closed, for a list the next start reads. After kWriterStarts in vain this session's new
+  // pipelines are not listed, as when the file cannot be opened.
+  static constexpr int kWriterStarts = 6;
+  static constexpr auto kWriterStartAgain = std::chrono::seconds(10);
+  int writer_starts = 0;  // render thread
+  std::chrono::steady_clock::time_point writer_start_at{};
 
   void Append(const PipelineKey &key, uint64_t hash, const HostVertexLayout &layout) {
     if (failed.load(std::memory_order_relaxed) || !listed.insert(hash).second)
@@ -1181,8 +1217,18 @@ struct PipelineList {
       std::memcpy(pending.data() + at + sizeof(size), record.data(), record.size());
     }
     if (!writer_started) {
-      writer_started = true;
-      banjo::renut_gpu::StartLongLivedThread(PipelineListWriterMain, 128 * 1024);
+      const auto now = std::chrono::steady_clock::now();
+      if (writer_starts != 0 && now < writer_start_at)
+        return;
+      writer_started = banjo::renut_gpu::StartLongLivedThread(PipelineListWriterMain, 128 * 1024, /*optional=*/true);
+      if (writer_started)
+        return;
+      writer_start_at = std::chrono::steady_clock::now() + kWriterStartAgain;
+      if (++writer_starts >= kWriterStarts) {
+        failed.store(true, std::memory_order_relaxed);
+        std::lock_guard lock(pending_mutex);
+        std::vector<char>().swap(pending);
+      }
     }
   }
 
@@ -1234,9 +1280,8 @@ void PipelineListWriterMain() { g_list.WriterLoop(); }
 
 }  // namespace
 
-// banjo-nx (2026-10-20): the list's last records synced to the card a second after they were written, if no record
-// came after them (the render thread, once a frame). banjo-nx (2026-10-28, per-draw night): the writer thread's now.
-void SyncPipelineListLocked() {}
+// (Port 1699: SyncPipelineListLocked stood here, the list's last records synced to the card by the render thread once a frame. Empty since
+// 2026-10-28, when the writer thread took it over; its call and the lock taken for it are gone.)
 
 namespace {
 
@@ -1344,6 +1389,56 @@ std::vector<std::unique_ptr<Job>> LoadList() {
   return jobs;
 }
 
+// Port 1138 (tw2de_nx, recomp-nx's f9a20d83d, 2026-12-26): a release's own list beside the player's, the recorded list's name
+// with "_release" before its extension (pipeline_list_release.bin; the same form). Its pipelines are built ahead as the
+// recorded ones are, and count as listed, so they are not written to the player's list again. Only read: an update ships a new
+// one and leaves what the player's console recorded alone, which it overwrote before. One of another version is not used
+// (nor converted: a release's list is made with its build); no such file: nothing.
+REXCVAR_DEFINE_BOOL(renut_pipeline_list_release, true, "Renut",
+                    "Also builds ahead the pipelines of a list the release brought (renut_pipeline_list's name with _release "
+                    "before the extension: pipeline_list_release.bin), which is only read, so an update need not overwrite "
+                    "the list this console recorded. false: the recorded list alone")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+void AddReleaseList(std::vector<std::unique_ptr<Job>> &jobs) {
+  if (!REXCVAR_GET(renut_pipeline_list_release))
+    return;
+  std::filesystem::path path = banjo::renut_gpu::NextToExecutable(REXCVAR_GET(renut_pipeline_list));
+  path.replace_filename(path.stem().string() + "_release" + path.extension().string());
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return;
+  ListHeader header{};
+  if (!in.read(reinterpret_cast<char *>(&header), sizeof(header)) || std::memcmp(header.magic, kListMagic, 4) != 0 ||
+      header.version != kListVersion || header.key_size != sizeof(PipelineKey) || header.streams != kMaxVertexStreams) {
+    RGPU_WARN("Pipeline list {} (the release's): not a version {} list, not used", path.string(), kListVersion);
+    return;
+  }
+  // A record is the key, sixteen streams and at most 64 elements with their names (DecodeRecord): far below this.
+  constexpr u32 kMaxRecord = 64 * 1024;
+  std::vector<char> record;
+  size_t records = 0, added = 0, unread = 0;
+  u32 size = 0;
+  while (in.read(reinterpret_cast<char *>(&size), sizeof(size))) {
+    if (size < sizeof(PipelineKey) || size > kMaxRecord)
+      break;  // not a record: the rest cannot be found
+    record.resize(size);
+    if (!in.read(record.data(), std::streamsize(size)))
+      break;  // cut short
+    ++records;
+    auto job = std::make_unique<Job>();
+    if (!DecodeRecord(record.data(), record.size(), *job)) {
+      ++unread;  // a shader this build lacks
+      continue;
+    }
+    if (g_list.listed.insert(job->hash).second) {
+      jobs.push_back(std::move(job));
+      ++added;
+    }
+  }
+  RGPU_INFO("Pipeline list {} (the release's): {} of its {} pipelines are not in the recorded list ({} not read)",
+            path.string(), added, records, unread);
+}
+
 // ---------------------------------------------------------------------------
 // Building the listed pipelines ahead
 // ---------------------------------------------------------------------------
@@ -1414,7 +1509,15 @@ void PrebuildWorker() {
     // built with its own variants, compiled now on this thread (plume::Deko3DSetUrgentVariants); the draws use the generic
     // pipeline meanwhile. Queued in the background, a console run might never get to it (banjo-nx: one variant every 30-40 s).
     const bool fetch_urgent = FetchSpecialised(job.key);
-    static const bool round_urgent_on = REXCVAR_GET(ssasr_gpu_round_urgent);  // ssasr-nx (2026-11-25)
+    // Port 1132 (BAO-NX, renut_deko3d_draw_compiles_turn): with it these are queued as a draw's, which no longer wait out the
+    // background share's rests, and this one worker goes on to the pipelines whose variants are ready instead of waiting
+    // for each compile. The draws use the generic variants meanwhile either way.
+#if defined(PLUME_DEKO3D)
+    static const bool draws_turn = plume::Deko3DGetOptions().drawCompilesTurn;
+#else
+    static const bool draws_turn = false;
+#endif
+    static const bool round_urgent_on = REXCVAR_GET(ssasr_gpu_round_urgent) && !draws_turn;  // ssasr-nx (2026-11-25)
     const bool round_urgent = !fetch_urgent && round_urgent_on && job.for_draw && RoundSpecialised(job.key);
     const bool urgent = fetch_urgent || round_urgent;
     if (round_urgent)
@@ -1565,14 +1668,18 @@ REXCVAR_DEFINE_BOOL(asura_renut_generic_keeps_clamps, false, "Banjo/Renut",
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
 inline uint32_t AsuraGenericKeptWord7() {
   // dmc_devil-nx (dmc_renut_target_wide_alpha): bits 24-27 kept as well, with both keys on (0xF0010000 otherwise).
+  // Port 2005: a mark is kept with its own key on only (the bits are constant 1402's too).
   static const uint32_t keep = REXCVAR_GET(asura_renut_generic_keeps_clamps)
-                                   ? (0xF0010000u | (banjo::renut_gpu::DmcWideAlphaOn() ? 0x0F000000u : 0u))
+                                   ? (0xF0000000u | (SpecWord7Marks().fixed16 ? spec_word7::kFixed16 : 0u) |
+                                      (SpecWord7Marks().wide_alpha ? 0xFu << spec_word7::kWideAlphaShift : 0u))
                                    : 0u;
   return keep;
 }
 
 bool Specialised(const PipelineKey &key) {
   if (key.alpha_func || key.tess_kind || key.fetch_pad)  // port 44: fetch_pad, constant 926
+    return true;
+  if (key.sasrt_words[kDepthTestWord] & kLateDepthTestBit)  // port 1253: built aside, the draws take the usual pipeline until then
     return true;
   const uint32_t kept7 = AsuraGenericKeptWord7();  // asura-nx: 0 with the key off
   for (uint32_t i = 0; i < 20; ++i) {  // sasrt-nx (2026-11-08, the third round)
@@ -1779,12 +1886,18 @@ uint64_t PipelineLookupsLocked() { return g_pipeline_lookups; }
 bool g_last_lookup_provisional = false;
 bool LastPipelineProvisionalLocked() { return g_last_lookup_provisional; }
 
+std::unique_ptr<plume::RenderPipeline> BuildPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs) {
+  return Build(key, inputs);
+}
+
 plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs) {
   ++g_pipeline_lookups;  // banjo-nx (from sa2-nx, banjo_renut_chain_reuse)
   g_last_lookup_provisional = false;
-  if (g_last_pipeline && KeyEqual(g_last_key, key))
-    return g_last_pipeline;  // (a built one: g_last_* name built pipelines only)
   const bool memo_on = banjo::renut_gpu::PipelineMemoOn();
+  // Port 1426: only without the memo. g_last_* is the last answer of GetPipelineSlow, which the memo holds too (or the slow way
+  // finds again): with it, nearly every lookup compared a whole key with one that was not its own, and then the memo's.
+  if (!memo_on && g_last_pipeline && KeyEqual(g_last_key, key))
+    return g_last_pipeline;  // (a built one: g_last_* name built pipelines only)
   const uint64_t key_hash = PipelineMemoHash(key);
   const uint32_t set = PipelineMemoSet(key_hash);
   PipelineMemo *ways = g_pipeline_memo[set];
@@ -1799,12 +1912,8 @@ plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineI
         if (m.kind)
           banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kGeneric);
         g_last_lookup_provisional = m.kind == 1;  // banjo-nx (2026-10-28)
-        plume::RenderPipeline *hit = m.pipeline;
-        if (w) {
-          std::swap(ways[0], ways[1]);  // the most recent in way 0
-          std::swap(tags[0], tags[1]);
-        }
-        return hit;
+        g_pipeline_memo_last[set] = uint8_t(w);
+        return m.pipeline;
       }
     }
   }
@@ -1813,16 +1922,16 @@ plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineI
   plume::RenderPipeline *result = GetPipelineSlow(key, inputs, kind, memo_epoch);
   g_last_lookup_provisional = kind == 1;  // banjo-nx (2026-10-28)
   if (memo_on && result) {
-    // The least recent (way 1) goes; the new one takes way 0. (GetPipelineSlow may have filled this set for a generic
-    // key: both are kept.)
-    ways = g_pipeline_memo[set];
-    ways[1] = ways[0];
-    tags[1] = tags[0];
-    tags[0] = key_hash;
-    ways[0].key = key;
-    ways[0].pipeline = result;
-    ways[0].kind = kind;
-    ways[0].epoch = memo_epoch;
+    // The least recent goes. (GetPipelineSlow may have filled this set for a generic key: both are kept, that one being the
+    // last used now.)
+    const uint32_t w = g_pipeline_memo_last[set] ^ 1u;
+    g_pipeline_memo_last[set] = uint8_t(w);
+    tags[w] = key_hash;
+    PipelineMemo &m = ways[w];
+    m.key = key;
+    m.pipeline = result;
+    m.kind = kind;
+    m.epoch = memo_epoch;
   }
   return result;
 }
@@ -1952,6 +2061,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
 
 void StartPipelinePrebuild() {
   std::vector<std::unique_ptr<Job>> jobs = LoadList();
+  AddReleaseList(jobs);  // port 1138
   if (jobs.empty())
     return;
   std::lock_guard lock(g_prebuild.mutex);
@@ -2004,18 +2114,15 @@ void PipelineShaderLoaded(const ShaderCacheEntry *entry) {
 
 // banjo-nx (2026-10-28, the heap): see render/pipeline.h.
 std::atomic<uint64_t> g_prebuilt_released{0};
-void ReleaseIdlePrebuiltPipelines() {
-  static int64_t next_ms = 0;
+uint64_t ReleaseIdlePrebuiltPipelines(uint64_t now_ticks) {
+  static constinit uint64_t due = 0;
+  if (now_ticks < due)
+    return due;
   const uint32_t limit_s = banjo::renut_gpu::PrebuildReleaseSeconds();
   if (!limit_s)
-    return;
-  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch())
-                          .count();
-  if (now < next_ms)
-    return;
+    return due = UINT64_MAX;  // (the key is read at the start)
   const bool low = banjo::renut_gpu::MemoryLow();  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58)
-  next_ms = now + (low ? 5000 : 20000);
+  due = now_ticks + rex::chrono::RawTicksOfMs(low ? 5000 : 20000);
   // banjo-nx (2026-10-28, f7b): only when the heap is short: its room (what sbrk has not handed out yet, as
   // QueryGpuMemory's budget) below 256 MB. Given back with room to spare, a scene visited again rebuilt hundreds of them
   // at once. Off the Switch: never (no fixed heap).
@@ -2024,11 +2131,14 @@ void ReleaseIdlePrebuiltPipelines() {
     const char *top = static_cast<const char *>(sbrk(0));
     const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
     if (room >= (uint64_t(256) << 20) && !low)  // port 58: the governor's figure counts the GPU region too
-      return;
+      return due;
   }
 #else
-  return;
+  return due;
 #endif
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();  // (done_ms's clock)
   std::vector<std::unique_ptr<plume::RenderPipeline>> gone;
   {
     std::lock_guard lock(g_prebuild.mutex);
@@ -2042,6 +2152,7 @@ void ReleaseIdlePrebuiltPipelines() {
   }
   g_prebuilt_released.fetch_add(gone.size(), std::memory_order_relaxed);
   // (destroyed here, outside the prebuild lock: no draw ever bound them)
+  return due;
 }
 
 PipelineCounts PipelineCountsLocked() {

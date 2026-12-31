@@ -22,15 +22,28 @@ game's own: app/src/cpu/hot/prefetch_ahead.txt, a line a rule, by the address of
                                                   come in the same order frame after frame
     <address> trail                               the load's line goes into its thread's trail, and a helper thread on another core
                                                   asks for what came after it the last time (port 779, sdk/include/rex/trail.h)
+    <address> trail 1                             the same, on trial (port 1850): its words are marked, and the in-run A/B's target 688
+                                                  has the helper pass over them in its off half
     <address> fan <offset> ...                    the loaded pointer goes into the trail, and the helper asks for these places in the
                                                   objects that came after it (port 787): an object's lines without a prefetch on
                                                   the game's own core. At most 15 fans a game, 15 lines each
     <address> path2 <step> <f1> <f2> <offset> ... and so on from there: the pointer at <f2> behind the one at <f1>; path3 too
+    <function> entry <register> <offset> ...      port 1520: at the function's first instruction, the lines behind an argument (r3 to r10). An
+                                                  object handed over in a register is often read tens of accesses later, and no load of
+                                                  this function is there to hang a rule on. One rule a register
+    <function> native <place> <offset> ...        port 1857: a place inside the function's hand native (0 to 15), the lines behind the object that the
+                                                  native names there: REX_PF_NATIVE(0x<function>u, <place>, <object>) in its C++. A native
+                                                  runs in its function's place, so no rule at a load of that function ever asks; and hundreds of cycles of
+                                                  arithmetic are where asks cost nothing (see below)
 
 An offset with an f behind it (2032f) goes into the L2 cache only. The A57 has six line fill buffers for its L1 cache, and
 a prefetch that finds them full waits: of ten lines asked for at once, the last ones stood there for 3 % of Beautiful
 Katamari's main thread, a third of that when they went to the L2. So the lines an object needs first go into the L1, as
 many as the buffers take, the others into the L2, 20 cycles away when they are needed (idea 203).
+
+Port 1857: near or far, one core gets a line every 23 cycles (the console's probe, port 1540), and an ask that finds two or three others
+under way stands until its turn comes (the console's samples: nine in a row 175 cycles, alone 1 to 9). So no more than three at one
+place; the others where some 25 cycles a line have gone by.
 
 The statements go into the raw generated code right after the load (an array's right in front of it: the load may
 overwrite its own index, and it reads the page of the next entry either way), so the machine copies (tools/localize_native.py) have
@@ -63,6 +76,10 @@ import glob
 import os
 import re
 import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guest_count  # noqa: E402  port 1221
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RULES = os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', 'prefetch_ahead.txt')
@@ -73,8 +90,9 @@ LOAD = re.compile(r'^\t((?:ctx\.|l_|ll_)?r\d+)\.u64 = REX_LOAD(?P<d>_D)?_U32\((?
 FROM = re.compile(r'^\t[^/]*\bREX_LOAD(?P<d>_D)?_[UF](?:8|16|32|64)(?:_R)?\((?P<args>[^()]+(?:\([^()]*\)[^()]*)*)\)')
 # A vector's load (lvx, lvlx, lvrx, ...): the statement in front of it that works out its address.
 VECTOR = re.compile(r'^\t// lv\w+ ')
+ATOMIC = re.compile(r'^\t// l[wd]arx ')     # port 1856
 VECTOR_EA = re.compile(r'^\t(?:ea|temp\.u32) = (?P<ea>.+);\s*$')
-OURS = re.compile(r'^\tREX_PF_(?:LINES|AHEAD|TRAIL|FAN|LIST|LOG|LOGAT|ARRAY|REL|VIA|PATH2|PATH3)\(.*\);\s*$')
+OURS = re.compile(r'^\tREX_PF_(?:LINES|AHEAD|TRAIL|FAN|LIST|LOG|LOGAT|ARRAY|REL|VIA|PATH2|PATH3|RUN|ENTRY|WHEN)\(.*\);\s*$')
 MARKER = '// renut-ultimate: the lines a guest pointer\'s target is about to miss (tools/prefetch_ahead.py, game-code ideas 174-177)\n'
 END = '// (end of tools/prefetch_ahead.py)\n'
 BLOCK = MARKER + '''#if defined(RENUT_PREFETCH_AHEAD)
@@ -284,7 +302,7 @@ struct PPCContext;
 // post in both halves.
 extern "C" int rex_runahead_ab_off_;
 #undef REX_PF_RUN
-#define REX_PF_RUN(ea, site, ...) (rex_runahead_ab_off_ ? (void)0 : rex_pf_run_post_(ctx, (unsigned long long)(u32)(ea) | (unsigned long long)(rex_pf_run_(site) + 1) << 32))
+#define REX_PF_RUN(ea, site, ...) (rex_runahead_ab_off_ == 1 ? (void)0 : rex_pf_run_post_(ctx, (unsigned long long)(u32)(ea) | (unsigned long long)(rex_pf_run_(site) + 1) << 32))
 #endif
 #else
 #define REX_PF_RUN(ea, site, ...) ((void)0)
@@ -298,8 +316,41 @@ extern "C" int rex_pf_ab_off_;
 #else
 #define REX_PF_IF_(site, ...) (__VA_ARGS__)
 #endif
+// Port 1520: one rule of prefetch_ab.txt's "+<group>" and "-<group>" lines: a new one, not while the A/B has its group off, and the one it takes
+// the place of, only then. The same test in both halves. Without RENUT_PREFETCH_AB the new one alone.
+#if defined(RENUT_PREFETCH_AB)
+#define REX_PF_WHEN(g, ...) (((g) < 0) == (rex_pf_ab_off_ == ((g) < 0 ? -(g) : (g))) ? (void)(__VA_ARGS__) : (void)0)
+#else
+#define REX_PF_WHEN(g, ...) ((g) < 0 ? (void)0 : (void)(__VA_ARGS__))
+#endif
 #define REX_PF_LINES(p, site, ...) REX_PF_IF_(site, rex_pf_lines_(base, (p), __VA_ARGS__))
 #define REX_PF_AHEAD(ea, site, ...) REX_PF_IF_(site, rex_pf_lines_(base, (u32)(ea), __VA_ARGS__))
+// Port 1857 (2026-12-28): a place of its own in a hand native, which runs instead of its function's loads and their rules (`native`: the
+// function, the place's number, the object the native names there). A place without a rule asks for nothing. Two vectors behind it hold the
+// asks in their place, the last one made before it and the first one read behind it: nothing depends on a prefetch, and GCC put
+// all of a straight line's at its end, thirteen in a row (seen in Katamari's transform chain, port 1861's form).
+#if defined(__SWITCH__) && defined(__aarch64__) && !defined(RENUT_MISS_CENSUS) && !defined(RENUT_PREFETCH_AHEAD_L2) && !defined(RENUT_PREFETCH_NO_FAR)
+[[gnu::always_inline]] static inline void rex_pf_held_(const uint8_t* base, u32 p, int off, auto& before, auto& behind) {
+  const uint8_t* host = (const uint8_t*)REX_RAW_ADDR(p);
+  const bool far = off >= REX_PF_FAR / 2;
+  int at = (far ? off - REX_PF_FAR : off) & ~7;  // (what the instruction can say: a multiple of 8 up to 32,760)
+  if (!__builtin_constant_p(at) || at < 0 || at > 32760) host += at, at = 0;
+  if (far)
+    __asm__ __volatile__("prfm pldl2keep, [%2, %3]" : "+w"(before), "+w"(behind) : "r"(host), "i"(at));
+  else
+    __asm__ __volatile__("prfm pldl1keep, [%2, %3]" : "+w"(before), "+w"(behind) : "r"(host), "i"(at));
+}
+#else
+[[gnu::always_inline]] static inline void rex_pf_held_(const uint8_t* base, u32 p, int off, auto&, auto&) { rex_pf_lines_(base, p, off); }
+#endif
+[[gnu::always_inline]] static inline void rex_pf_held_(const uint8_t* base, u32 p, int off) { rex_pf_lines_(base, p, off); }
+template <u32 FUNCTION, int PLACE>
+struct RexPfNative {
+  [[gnu::always_inline]] static inline void Ask(const uint8_t*, u32, auto&...) {}
+};
+#define REX_PF_NATIVE(function, place, p, ...) RexPfNative<function, place>::Ask(base, (p)__VA_OPT__(, ) __VA_ARGS__)
+// Port 1520: the site is the function, reg the argument's number (only --retune reads it).
+#define REX_PF_ENTRY(p, site, reg, ...) REX_PF_IF_(site, rex_pf_lines_(base, (p), __VA_ARGS__))
 #define REX_PF_LIST(p, site, link, ...) REX_PF_IF_(site, rex_pf_list_(base, (p), (link), __VA_ARGS__))
 #define REX_PF_LOG(p, site, visits, bits, ...) REX_PF_IF_(site, rex_pf_log_<visits, bits>(base, rex_pf_log_##site, (p), __VA_ARGS__))
 #define REX_PF_LOGAT(ea, site, visits, bits, ...) REX_PF_IF_(site, rex_pf_log_<visits, bits>(base, rex_pf_log_##site, (u32)(ea), __VA_ARGS__))
@@ -309,6 +360,8 @@ extern "C" int rex_pf_ab_off_;
 #define REX_PF_PATH2(ea, site, step, f1, f2, ...) REX_PF_IF_(site, rex_pf_path2_(base, (u32)(ea), (u32)(step), (f1), (f2), __VA_ARGS__))
 #define REX_PF_PATH3(ea, site, step, f1, f2, f3, ...) REX_PF_IF_(site, rex_pf_path3_(base, (u32)(ea), (u32)(step), (f1), (f2), (f3), __VA_ARGS__))
 #else
+#define REX_PF_NATIVE(function, place, p, ...) ((void)(p))
+#define REX_PF_WHEN(g, ...) ((void)0)
 #define REX_PF_PATH2(ea, site, step, f1, f2, ...) ((void)0)
 #define REX_PF_PATH3(ea, site, step, f1, f2, f3, ...) ((void)0)
 #define REX_PF_TRAIL(ea, site, ...) ((void)0)
@@ -316,6 +369,7 @@ extern "C" int rex_pf_ab_off_;
 #define REX_PF_RUN(ea, site, ...) ((void)0)
 #define REX_PF_LINES(p, site, ...) ((void)0)
 #define REX_PF_AHEAD(ea, site, ...) ((void)0)
+#define REX_PF_ENTRY(p, site, reg, ...) ((void)0)
 #define REX_PF_LIST(p, site, link, ...) ((void)0)
 #define REX_PF_LOG(p, site, visits, bits, ...) ((void)0)
 #define REX_PF_LOGAT(ea, site, visits, bits, ...) ((void)0)
@@ -343,9 +397,13 @@ def number(x, far):
     return int(x, 0)
 
 
-def block(rules, groups=None):
+TRAIL_ENTRY = '#define REX_PF_TRAIL(ea, site, ...) rex_pf_trail_(ctx, (u32)(ea) >> 6)\n'
+
+
+def block(rules, groups=None, when={}):
     """The pch's text: the macros, and each rule's own for the hand natives (the first rule of an address that takes the
-    loaded pointer; an array's needs the address it was loaded from)."""
+    loaded pointer; an array's needs the address it was loaded from). `when`: the single rules' groups (single_rules(), whose rules these are
+    then): a native asks by them as the generated code does."""
     sites = []
     for at in sorted(rules):
         for kind, num in rules[at]:
@@ -364,12 +422,31 @@ def block(rules, groups=None):
     if any(kind in ('trail', 'fan') for l in rules.values() for kind, _ in l):      # (the app tells the helper so: rex::trail::GameWrites)
         sites += ['#if defined(RENUT_PREFETCH_AHEAD)\n', '#define REX_PF_HAS_TRAIL 1\n', '#endif\n']
     for at in sorted(rules):
-        for kind, num in rules[at]:
-            if kind not in IN_FRONT:
-                sites.append('#define REX_PF_SITE_%08X(p) REX_PF_%s((p), 0x%08Xu, %s)\n' % (at, kind.upper(), at, ', '.join(map(spell, num))))
-                break
+        own = [(when.get((at, kind, tuple(num)), 0), 'REX_PF_%s((p), 0x%08Xu, %s)' % (kind.upper(), at, ', '.join(map(spell, num))))
+               for kind, num in rules[at] if kind not in IN_FRONT and kind not in AT_FUNCTIONS]     # (a hand native has its arguments itself)
+        own = [x for x in own if x[0] >= 0][:1] + [x for x in own if x[0] < 0]     # the rule, and those that some took the place of
+        if own:
+            text = ', '.join('REX_PF_WHEN(%d, %s)' % x if x[0] else x[1] for x in own)
+            sites.append('#define REX_PF_SITE_%08X(p) %s\n' % (at, '(%s)' % text if len(own) > 1 else text))
     sites += ab_groups(groups or {})
-    return BLOCK[:-len(END)] + ''.join(sites) + END
+    places = {}      # port 1857: each place of a hand native, all it asks for (behind the groups, which it may test)
+    for at in sorted(rules):
+        for kind, num in rules[at]:
+            if kind == 'native':
+                g, ask = when.get((at, kind, tuple(num)), 0), 'REX_PF_IF_(0x%08Xu, (%s))' % (at, ', '.join('rex_pf_held_(base, p, %s, held...)' % spell(x) for x in num[1:]))
+                places.setdefault((at, num[0]), []).append('REX_PF_WHEN(%d, %s);' % (g, ask) if g else ask + ';')
+    if places:
+        sites += ['#if defined(RENUT_PREFETCH_AHEAD)\n'] + [
+            'template <>\nstruct RexPfNative<0x%08Xu, %d> {\n  [[gnu::always_inline]] static inline void Ask([[maybe_unused]] const uint8_t* base, [[maybe_unused]] u32 p, [[maybe_unused]] auto&... held) { %s }\n};\n'
+            % (at, place, ' '.join(asks)) for (at, place), asks in sorted(places.items())] + ['#endif\n']
+    text = BLOCK[:-len(END)]
+    if any(kind == 'trail' and num == [1] for l in rules.values() for kind, num in l):
+        # port 1850, `trail 1`, on trial: the statement is the same with a 1 at its end (so the later steps know it), the entry has the class
+        # rex::trail::kTrial; an address has no room for one (batch 10, 5452): there it is the last byte of the line
+        assert text.count(TRAIL_ENTRY) == 1
+        text = text.replace(TRAIL_ENTRY, TRAIL_ENTRY[:-2] + ' | REX_PF_TRIAL_(__VA_ARGS__))\n')
+        sites += ['#if defined(REX_PF_TRAIL_ADDRESSES)\n', '#define REX_PF_TRIAL_(n) ((n) ? 63u : 0u)\n', '#else\n', '#define REX_PF_TRIAL_(n) ((n) ? 63u << 26 : 0u)\n', '#endif\n']
+    return text + ''.join(sites) + END
 
 
 def load_groups(path):
@@ -380,7 +457,7 @@ def load_groups(path):
         return groups
     for n, line in enumerate(open(path, encoding='utf-8'), 1):
         line = line.split('#')[0].split()
-        if not line:
+        if not line or line[0][0] in '+-':     # (a single rule's: single_rules())
             continue
         g = int(line[0])
         if not 1 <= g <= 10 or len(line) < 2:
@@ -390,6 +467,33 @@ def load_groups(path):
             if groups.setdefault(at, g) != g:
                 raise SystemExit('%s:%d: %08X is in two groups' % (path, n, at))
     return groups
+
+
+AT_FUNCTIONS = ('entry', 'native')     # rules by a function's address, not a load's (ports 1520 and 1857)
+SINGLE = ('lines', 'ahead', 'list', 'array', 'rel', 'via', 'path2', 'path3', 'entry', 'native')     # (a trail, a run, a log: a table or a state goes with them)
+
+
+def single_rules(path, rules):
+    """Port 1520: prefetch_ab.txt's lines '+<group 11-17> <rule>', a rule of prefetch_ahead.txt that does not ask while the in-run A/B has
+    the group off, and '-<group> <rule>', the one it took the place of: it is no rule of the game any more, and asks only then (a
+    RENUT_PREFETCH_AB build's; nothing in another). {(address, kind, numbers): group}, and the rules with the old ones behind them."""
+    when, old = {}, {}
+    for n, line in enumerate(open(path, encoding='utf-8') if path and os.path.isfile(path) else (), 1):
+        line = line.split('#')[0].split()
+        if not line or line[0][0] not in '+-':
+            continue
+        with tempfile.TemporaryDirectory() as d:
+            one_line = os.path.join(d, os.path.basename(path))
+            open(one_line, 'w').write(' '.join(line[1:]) + '\n')
+            (at, ((kind, num),)), = load_rules(one_line).items()
+        key, new = (at, kind, tuple(num)), line[0][0] == '+'
+        there = any((k, tuple(v)) == key[1:] for k, v in rules.get(at, ()))
+        if not 11 <= int(line[0][1:]) <= 17 or kind not in SINGLE or new != there or key in when:
+            raise SystemExit('%s:%d: "+<group 11-17> <a rule of prefetch_ahead.txt>" or "-<group 11-17> <a rule that is not there>"' % (path, n))
+        when[key] = int(line[0])
+        if not new:
+            old.setdefault(at, []).append((kind, num))
+    return when, {at: rules.get(at, []) + old.get(at, []) for at in set(rules) | set(old)} if old else rules
 
 
 def ab_groups(groups):
@@ -433,14 +537,17 @@ def load_rules(path):
             continue
         try:
             at, kind = int(q[0], 16), q[1]
-            own = {'lines': 0, 'ahead': 0, 'trail': -1, 'fan': 0, 'list': 1, 'log': 2, 'logat': 2, 'array': 1, 'rel': 1, 'via': 2, 'path2': 3, 'path3': 4, 'run': 4}[kind]      # the numbers in front of the offsets
+            own = {'lines': 0, 'ahead': 0, 'trail': -1, 'fan': 0, 'list': 1, 'log': 2, 'logat': 2, 'array': 1, 'rel': 1, 'via': 2, 'path2': 3, 'path3': 4, 'run': 4, 'entry': 1, 'native': 1}[kind]      # the numbers in front of the offsets
             num = [number(x, k >= own and kind != 'fan') for k, x in enumerate(q[2:])]
             assert len(num) > own
+            assert kind != 'trail' or num in ([], [1])
             assert kind != 'fan' or fan_fits(num) and not any(q == 'fan' for q, _ in rules.get(at, ()))
             assert not kind.startswith('log') or 1 <= num[0] <= 16 and 6 <= num[1] <= 16
             assert not kind.startswith('log') or not any(q.startswith('log') for q, _ in rules.get(at, ()))     # one log an address
-            assert kind != 'run' or (1 <= num[1] <= 64 and 0 <= num[2] <= 64 and num[3] in (0, 1) and 1 <= len(num) - 4 <= 12
+            assert kind != 'run' or (1 <= num[1] <= (512 if num[3] == 0 else 64) and 0 <= num[2] <= 64 and num[3] in (0, 1) and 1 <= len(num) - 4 <= 12
                                      and not any(q == 'run' for q, _ in rules.get(at, ())))       # T14: one run an address
+            assert kind != 'entry' or 3 <= num[0] <= 10 and not any(q == 'entry' and x[0] == num[0] for q, x in rules.get(at, ()))
+            assert kind != 'native' or 0 <= num[0] <= 15 and not any(q == 'native' and x[0] == num[0] for q, x in rules.get(at, ()))
             assert all(-65536 < (x[0] if isinstance(x, tuple) else x) < 65536 for x in num)
         except (ValueError, IndexError, KeyError, AssertionError):
             sys.exit(f'prefetch_ahead: {os.path.basename(path)}:{n}: not a rule: {raw.strip()}')
@@ -482,6 +589,10 @@ def relative(lines):
             continue
         if l.startswith('loc_'):
             seen = []
+            k = guest_count.at_label(l, func, k) if func is not None else k  # port 1221
+            continue
+        if l.startswith('}'):
+            func = None
             continue
         m = INSN.match(l) if func is not None else None
         if not m:
@@ -539,6 +650,8 @@ def statement(kind, num, reg, ea, at, plus=None):
     n = ', '.join(spell(x) for x in num) or '0'
     if kind == 'rel':
         return f'\tREX_PF_REL({ea}, {plus[3]}.u32, {plus[2]}, 0x{at:08X}u, {n});'
+    if kind == 'entry':
+        return f'\tREX_PF_ENTRY(ctx.r{num[0]}.u32, 0x{at:08X}u, {n});'
     if kind in ('lines', 'fan'):
         return f'\tREX_PF_{kind.upper()}({reg}.u32, 0x{at:08X}u, {n});'
     if kind in ('list', 'log'):
@@ -546,8 +659,50 @@ def statement(kind, num, reg, ea, at, plus=None):
     return f'\tREX_PF_{kind.upper()}({ea}, 0x{at:08X}u, {n});'
 
 
-def one(text, rules, done, off):
-    out, func, k, note = [], None, 0, 0
+def at_loads(rules, who=''):
+    """The rules that hang on a load or a store. Port 1520's `entry` rules hang on a function, whose address may be its first load's too (port 1857's
+    `native` rules on a place in its native): the tools that give rules to tools/miss_replay.cpp by the load's number leave them out (it has no such
+    kind), and say so."""
+    for of in AT_FUNCTIONS:
+        n = sum(kind == of for l in rules.values() for kind, _ in l)
+        if n and who:
+            print('%s: %d `%s` rules are not in the replay: the lines they ask for count as misses there' % (who, n, of), file=sys.stderr)
+    out = {at: [r for r in l if r[0] not in AT_FUNCTIONS] for at, l in rules.items()}
+    return {at: l for at, l in out.items() if l}
+
+
+def entry_lines(path, but=''):
+    """A rules file's `entry` and `native` lines as they stand, for the tools that write such a file anew; not those of a function and a
+    register (or a place) that the file `but` has a rule for."""
+    def of(p):
+        return [(l.split('#')[0].split(), l.rstrip('\n') + '\n') for l in open(p, encoding='utf-8') if l.split('#')[0].split()[1:2] in (['entry'], ['native'])]
+    there = {(int(w[0], 16), w[1], w[2]) for w, _ in of(but)} if but else set()
+    return [l for w, l in of(path) if (int(w[0], 16), w[1], w[2]) not in there]
+
+
+def wanted(rules):
+    """What a rules file asks for: the address of a load, or ~ that of a function with `entry` rules (its first instruction may be a
+    load with rules of its own). one() adds to `done` what it found a place for. (`native` rules have no statement: no_native().)"""
+    return {~at if kind == 'entry' else at for at, l in rules.items() for kind, _ in l if kind != 'native'}
+
+
+def no_native(rules, folder):
+    """Port 1857: the `native` rules that no hand native asks for: no REX_PF_NATIVE(0x<function>u, <place>, ..) in the headers beside the rules file."""
+    there = set()
+    for path in glob.glob(os.path.join(folder, '*.h')) + glob.glob(os.path.join(folder, '*.inc')):
+        with open(path, encoding='utf-8', errors='replace') as f:
+            there |= {(int(at, 16), int(place)) for at, place in re.findall(r'\bREX_PF_NATIVE\(0x([0-9A-Fa-f]{8})u?, (\d+),', f.read())}
+    return sorted((at, num[0]) for at, l in rules.items() for kind, num in l if kind == 'native' and (at, num[0]) not in there)
+
+
+def one(text, rules, done, off, when={}):
+    def spelled(kind, num, reg, ea, at, plus=None):
+        new, g = statement(kind, num, reg, ea, at, plus), when.get((at, kind, tuple(num)))
+        return new if g is None else '\tREX_PF_WHEN(%d, %s);' % (g, new.strip()[:-1])
+
+    out, func, k, note, entry = [], None, 0, 0, None
+    entries = {at: [(kind, num) for kind, num in l if kind == 'entry'] for at, l in rules.items()}
+    rules = {at: l for at, l in ((at, [r for r in l if r[0] not in AT_FUNCTIONS]) for at, l in rules.items()) if l}
     sums = {} if off or not any(kind == 'rel' for l in rules.values() for kind, _ in l) else relative([l for l in text.split('\n') if not OURS.match(l)])
     for l in text.split('\n'):
         if OURS.match(l):
@@ -555,23 +710,38 @@ def one(text, rules, done, off):
         m = FUNC.match(l)
         if m:
             func, k = int(m.group(1), 16), 0
-        elif func is not None and NOTE.match(l):
+            entry = func if entries.get(func) and not off else None
+        elif l.startswith('}'):
+            func = entry = None
+        elif entry is not None and (NOTE.match(l) or l.startswith('loc_')):
+            # port 1520: behind the declarations, in front of the first instruction (and of its label, which a loop may come back to)
+            out += [spelled(kind, num, '', '', entry) for kind, num in entries[entry]]
+            done.add(~entry)
+            entry = None
+        if m or func is None:
+            pass
+        elif l.startswith('loc_'):
+            k = guest_count.at_label(l, func, k)  # port 1221
+        elif NOTE.match(l):
             k, note = k + 1, len(out)
         out.append(l)
         if func is None or off:
             continue
         at = func + 4 * (k - 1)
         if at in rules and at not in done:
-            if all(kind in ('ahead', 'trail', 'logat') for kind, _ in rules[at]):
+            # (port 1510: a run that steps over whole objects reads no pointer: any plain load tells where the loop is)
+            if all(kind in ('ahead', 'trail', 'logat') or (kind == 'run' and num[3] == 0) for kind, num in rules[at]):
                 m, reg = FROM.match(l), ''
             else:
                 m = LOAD.match(l)
                 reg = m.group(1) if m else ''
-            if not m and all(kind == 'trail' for kind, _ in rules[at]) and len(out) == note + 2 and VECTOR.match(out[note]):
+            # (port 1856: a lwarx loop has its address on the first line behind it, maybe with tools/interlocked.py's #if between)
+            if not m and all(kind == 'trail' for kind, _ in rules[at]) and (
+                    len(out) == note + 2 and VECTOR.match(out[note]) or len(out) <= note + 3 and ATOMIC.match(out[note])):
                 # in front of the whole instruction: the steps that join such loads look for its lines side by side
                 m = VECTOR_EA.match(l)
                 if m:
-                    out.insert(note, statement('trail', [], '', m.group('ea'), at))
+                    out.insert(note, statement('trail', rules[at][0][1], '', m.group('ea'), at))
                     done.add(at)
                 continue
             if not m:
@@ -585,7 +755,7 @@ def one(text, rules, done, off):
                 continue        # no sum there in this code: named at the end, as a rule without a plain load is
             # (those in front of the load first: after one behind it, `the last line` is not the load any more)
             for kind, num in sorted(rules[at], key=lambda r: r[0] not in IN_FRONT):
-                new = statement(kind, num, reg, ea, at, sums.get(at))
+                new = spelled(kind, num, reg, ea, at, sums.get(at))
                 if kind in IN_FRONT:     # in front of the load, which may overwrite its own index (lwzx r9,r9,r11)
                     out.insert(len(out) - 1, new)
                 else:
@@ -594,14 +764,17 @@ def one(text, rules, done, off):
     return '\n'.join(out)
 
 
-TUNE = re.compile(r'^(\t*REX_PF_(LINES|AHEAD|TRAIL|FAN|LIST|LOG|LOGAT|ARRAY|REL|VIA|PATH2|PATH3)\(.*?, 0x([0-9A-F]{8})u, )[^()]*\);\s*$')
+TUNE = re.compile(r'^(\t*REX_PF_(LINES|AHEAD|TRAIL|FAN|LIST|LOG|LOGAT|ARRAY|REL|VIA|PATH2|PATH3|RUN|ENTRY)\(.*?, 0x([0-9A-F]{8})u, )([^()]*)\);\s*$')
 
 
 def retune(gen, rules):
     """The numbers of the rules changed in code that is already processed (the copies too): a rule's statements get the
     rule's new offsets, or go when the rule is gone. A new address needs the whole of tools/post_codegen.py."""
+    files = sorted(glob.glob(os.path.join(gen, '*_recomp.*.cpp'))) + sorted(glob.glob(os.path.join(gen, 'hot', 'n_*.h')))
+    if any('REX_PF_WHEN(' in open(p, encoding='utf-8', newline='').read() for p in files):
+        raise SystemExit('prefetch_ahead: the code has rules with a group of their own (prefetch_ab.txt, "+11 ..."): run tools/post_codegen.py, --retune cannot tell them apart')
     seen, changed = set(), 0
-    for path in sorted(glob.glob(os.path.join(gen, '*_recomp.*.cpp'))) + sorted(glob.glob(os.path.join(gen, 'hot', 'n_*.h'))):
+    for path in files:
         old = open(path, encoding='utf-8', newline='').read()
         if 'REX_PF_' not in old:
             continue
@@ -612,6 +785,11 @@ def retune(gen, rules):
                 at = int(m.group(3), 16)
                 seen.add(at)
                 num = [n for k, n in rules.get(at, ()) if k.upper() == m.group(2)]
+                if m.group(2) == 'ENTRY':     # (by the register: the statement names it as well)
+                    num = [n for n in num if str(n[0]) == m.group(4).split(',')[0].strip()]
+                    if num:
+                        out.append(m.group(1) + ', '.join(map(spell, num[0])) + ');')
+                    continue
                 nth = met[at, m.group(2)] = met.get((at, m.group(2)), -1) + 1
                 if nth >= len(num):
                     continue
@@ -630,6 +808,42 @@ def retune(gen, rules):
     return 0
 
 
+ASKS = re.compile(r'\bREX_PF_(?!WHEN\b|SITE_)([A-Z0-9]+?)([234]?)((?:_D|_Q|_VIA|_KEPT)*)\([^;]*?0x([0-9A-F]{8})u')
+
+
+def placed(gen):
+    """Port 1856: the rules' statements in the hot copies, counted: {copy: ({address: n}, {address: n of the trails}, trails that stand in another's
+    statement (batch 8, i414: REX_PF_TRAIL2 to 4 name the first one's address alone))}"""
+    out = {}
+    for path in glob.glob(os.path.join(gen, 'hot', 'n_*.h')):
+        others, trails, joined = {}, {}, 0
+        with open(path, encoding='utf-8', errors='replace') as f:
+            asks = ''.join(l for l in f if 'REX_PF_' in l)
+        for kind, more, form, at in ASKS.findall(asks):
+            of, at = trails if kind == 'TRAIL' else others, int(at, 16)
+            of[at] = of.get(at, 0) + 1 + ('_VIA' in form)      # (port 1857: an `array` and a `via` of one load in one statement, batch 9's 5434)
+            joined += int(more) - 1 if kind == 'TRAIL' and more else 0
+        out[os.path.basename(path)] = others, trails, joined
+    return out
+
+
+def gone(before, after, path=RULES):
+    """Port 1856: what of placed() is not there any more, a line each. A step behind the copies may take a loop away that nobody reads (batch 9, 5800), and
+    the early fetch that hung on it goes with it, in silence: Beautiful Katamari's rule at 82317FA8 did, 387 objects a call."""
+    rules, out, trails = load_rules(path) if os.path.isfile(path) else {}, [], 0
+    for name, (others, visits, joined) in sorted(before.items()):
+        now = after.get(name, ({}, {}, 0))
+        for at, n in sorted(others.items()):
+            if now[0].get(at, 0) < n:
+                rule = '; '.join(' '.join([kind, *map(plain, num)]) for kind, num in rules.get(at, ()) if kind != 'trail')
+                out.append('%08X %s: %d of its %d statements in %s are gone' % (at, rule or '(no rule)', n - now[0].get(at, 0), n, name))
+        lost = {at: n - now[1].get(at, 0) for at, n in visits.items() if now[1].get(at, 0) < n}
+        if sum(visits.values()) + joined > sum(now[1].values()) + now[2]:
+            trails += sum(visits.values()) + joined - sum(now[1].values()) - now[2]
+            out.append('trail: %d in %s, of %s' % (sum(visits.values()) + joined - sum(now[1].values()) - now[2], name, ' '.join('%08X' % at for at in sorted(lost))))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--gen', required=True)
@@ -642,17 +856,24 @@ def main():
         return retune(a.gen, load_rules(a.rules))
     off = a.restore or os.environ.get('RENUT_PREFETCH_AHEAD', '1') == '0' or not os.path.isfile(a.rules)
     rules, done = {} if off else load_rules(a.rules), set()
+    when, placed = ({}, rules) if off else single_rules(os.path.join(os.path.dirname(a.rules), 'prefetch_ab.txt'), rules)
     for path in sorted(glob.glob(os.path.join(a.gen, '*_recomp.*.cpp'))):
         old = open(path, encoding='utf-8', newline='').read()
         if off and 'REX_PF_' not in old:
             continue
-        new = one(old, rules, done, off)
+        new = one(old, placed, done, off, when)
         if new != old and not a.check:
             open(path, 'w', encoding='utf-8', newline='').write(new)
-    write_pch(a.gen, '' if a.restore else block(rules, load_groups(os.path.join(os.path.dirname(a.rules), 'prefetch_ab.txt'))), a.check)
-    gone = sorted(set(rules) - done)
+    write_pch(a.gen, '' if a.restore else block(placed, load_groups(os.path.join(os.path.dirname(a.rules), 'prefetch_ab.txt')), when), a.check)
+    gone = sorted(x for x in wanted(placed) - done if x >= 0)
     if gone:
         print('prefetch_ahead: no plain load (a 32-bit one, but for ahead) at ' + ', '.join('%08X' % x for x in gone))
+    gone = sorted(~x for x in wanted(placed) - done if x < 0)
+    if gone:
+        print('prefetch_ahead: no such function: ' + ', '.join('%08X' % x for x in gone))
+    gone = no_native(placed, os.path.dirname(os.path.abspath(a.rules)))
+    if gone:
+        print('prefetch_ahead: no hand native asks (REX_PF_NATIVE) at ' + ', '.join('%08X place %d' % x for x in gone))
     print('prefetch_ahead: %s' % ('restored' if a.restore else 'no rules' if off else '%d rules in' % len(done)))
     return 0
 

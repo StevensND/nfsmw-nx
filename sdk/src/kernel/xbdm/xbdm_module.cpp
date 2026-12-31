@@ -13,6 +13,7 @@
 
 #include <rex/kernel/xbdm/module.h>
 #include <rex/kernel/xbdm/private.h>
+#include "../export_rows.h"  // port 1470
 #include <rex/math.h>
 #include <rex/hook.h>
 #include <rex/system/kernel_state.h>
@@ -41,22 +42,23 @@ rex::runtime::Export* RegisterExport_xbdm(rex::runtime::Export* export_entry) {
   return export_entry;
 }
 
+// Port 1470: export_table.inc as constants (export_rows.h).
+namespace {
+constexpr rex::kernel::ExportRow kXbdmRows[] = {
+#define XE_EXPORT(module, ordinal, name, type) {ordinal, rex::runtime::Export::Type::type, #name}
+#include "export_table.inc"
+#undef XE_EXPORT
+};
+constexpr auto kXbdmExports = rex::kernel::PackExports<kXbdmRows>();
+}  // namespace
+
 void XbdmModule::RegisterExportTable(rex::runtime::ExportResolver* export_resolver) {
   assert_not_null(export_resolver);
 
-// Build the export table used for resolution.
-#include "../export_table_pre.inc"
-  static rex::runtime::Export xbdm_export_table[] = {
-#include "export_table.inc"
-  };
-#include "../export_table_post.inc"
-  for (size_t i = 0; i < rex::countof(xbdm_export_table); ++i) {
-    auto& export_entry = xbdm_export_table[i];
-    assert_true(export_entry.ordinal < xbdm_exports.size());
-    if (!xbdm_exports[export_entry.ordinal]) {
-      xbdm_exports[export_entry.ordinal] = &export_entry;
-    }
-  }
+  // Build the export table used for resolution, once.
+  static bool built = false;
+  if (!built) rex::kernel::AddExports(kXbdmExports, xbdm_exports);
+  built = true;
   export_resolver->RegisterTable("xbdm.xex", &xbdm_exports);
 }
 

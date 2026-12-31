@@ -29,6 +29,7 @@
 #include <memory>
 #include <map>
 #include "uam_log.h" // SwitchWakerHD patch 4
+#include "codegen/nv50_ir_pool.h" // port 1186
 
 #ifndef NDEBUG
 # include <typeinfo>
@@ -36,6 +37,16 @@
 
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
+
+#include <stdlib.h>
+
+// Renut patch 29 (port 1495): an environment variable of the PC tool's tests (PATCHES.md, at the end). The console has no
+// environment: there it is "not set" when the file is compiled, and the tests' code is not in the program.
+#ifdef __SWITCH__
+static constexpr const char *uam_test_env(const char *) { return nullptr; }
+#else
+static inline const char *uam_test_env(const char *name) { return getenv(name); }
+#endif
 
 // SwitchWakerHD patch 3: errors reach the log callback in release builds too (debug_printf is DEBUG-only)
 #define ERROR(args...) _debug_printf("ERROR: " args)
@@ -153,6 +164,7 @@ public:
    {
    public:
       Item(void *priv) : next(this), prev(this), data(priv) { }
+      NV50_IR_POOLED_CLASS  // port 1186
 
    public:
       Item *next;

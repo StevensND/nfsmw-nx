@@ -258,7 +258,9 @@ public:
    }
 
 protected:
-   uint32_t chipset;
+   // Port 1495 (host code round, 2026-12-27; PATCHES.md 28): the Switch's GM20B, the one chip compiler_iface.cpp asks for and
+   // Target::create makes a target of: a constant, so what the passes do for other chips is not compiled.
+   static const uint32_t chipset = 0x12b; // NVISA_GM20B_CHIPSET
    uint32_t threads;
 
    DataFile nativeFileMap[DATA_FILE_COUNT];

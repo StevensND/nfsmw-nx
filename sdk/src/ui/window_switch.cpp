@@ -197,14 +197,14 @@ static_assert(kButtonA == HidNpadButton_A && kButtonB == HidNpadButton_B &&
                   kButtonRight == HidNpadButton_Right && kButtonBottom == HidNpadButton_Down,
               "switch_imgui_input.h: the bits do not match libnx HidNpadButton");
 
-void ReadUiEntry(UiEntry& output, float touch_to_logical_x, float touch_to_logical_y) {
-  // Only called by ImGuiDrawer::Draw, on the UI thread, so the state can be
-  // static. The PadState is our own: the game's input driver reads its own from
-  // the guest threads, and HID shared memory can be read from several threads at
-  // once.
-  static bool prepared = false;
-  static PadState gamepad{};
-  if (!prepared) {
+// Only called by ImGuiDrawer::Draw, on the UI thread, so the state can be
+// static. The PadState is our own: the game's input driver reads its own from
+// the guest threads, and HID shared memory can be read from several threads at
+// once.
+static PadState& UiGamepad() {
+  static constinit bool prepared = false;
+  static constinit PadState gamepad{};
+  if (!prepared) [[unlikely]] {
     // Reference-counted in libnx: the menu does not depend on the input driver
     // having started HID first.
     hidInitialize();
@@ -213,7 +213,17 @@ void ReadUiEntry(UiEntry& output, float touch_to_logical_x, float touch_to_logic
     padInitializeAny(&gamepad);
     prepared = true;
   }
+  return gamepad;
+}
 
+uint64_t ReadUiButtons() {
+  PadState& gamepad = UiGamepad();
+  padUpdate(&gamepad);
+  return padIsConnected(&gamepad) ? padGetButtons(&gamepad) : 0;
+}
+
+void ReadUiEntry(UiEntry& output, float touch_to_logical_x, float touch_to_logical_y) {
+  PadState& gamepad = UiGamepad();
   output = UiEntry{};
   output.per_position = REXCVAR_GET(input_xbox_layout);
   padUpdate(&gamepad);

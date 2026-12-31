@@ -61,6 +61,8 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import direct_calls  # noqa: E402  (port 1038)
+import guest_image  # noqa: E402  (port 1043)
 import reg_liveness as reg_liveness_mod  # noqa: E402  (sasrt-nx 2026-11-12, stage 1; port 121: tools/reg_liveness.py)
 # Port 833 (pes13-nx, 2026-12-12, GPL-3.0): the final tree's store-card runs (tools/gen_card_runs.py, game-code idea 16),
 # taken back when the index reads it (tools/switch_hot_bulk.py reads the final tree; post_codegen.py runs this tool on the
@@ -174,6 +176,7 @@ def reg_liveness():
                     'indirect': {int(k, 16): {row[0]: int(row[1], 16) for row in rows}
                                  for k, rows in data.get('indirect', {}).items()},
                     'exit_abi': {int(k, 16) for k in data.get('exit_abi', ())},  # game-code idea 68
+                    'originals': {int(k, 16): int(v, 16) for k, v in data.get('originals', {}).items()},
                     'cr_ctr': bool(data.get('cr_ctr')),  # game-code idea 89: its masks hold the CR fields and CTR
                     'xer': bool(data.get('xer'))}  # game-code idea 124: and XER's carry bit (its SO checked constant)
             except (OSError, ValueError, KeyError, AttributeError, TypeError):
@@ -404,7 +407,13 @@ CARD_RUNS = os.environ.get('SASRT_LOCALIZE_CARD_RUNS', '1') != '0'
 # a hint that cannot fault; CMake SASRT_HOT_PREFETCH=OFF compiles it out), so the node's line is on its way during the
 # rest of the iteration. SASRT_LOCALIZE_PREFETCH=0: not written.
 PREFETCH = os.environ.get('SASRT_LOCALIZE_PREFETCH', '1') != '0'
-CHASE_SRC = re.compile(r'^\t((?:ctx\.)?r\d+|ll_r\d+)\.u64 = REX_LOAD_D_U32\(\1\.u32, -?\d+\);$')
+CHASE_SRC = re.compile(r'^\t((?:ctx\.)?r\d+|ll_r\d+)\.u64 = REX_LOAD_D_U32\(\1\.u32, (-?\d+)\);$')
+# Port 1858 (2026-12-28): which line of the node. Idea 52 asks for its first one, but many loops never read there: in Beautiful
+# Katamari's levels 2,900 of the 3,000 asks a frame were for a line that nobody loaded, and each line keeps the core's way to the
+# memory busy for 23 cycles, in which the asks and loads that are needed wait (docs/memory-predictor.md). A loop without a load
+# at a constant distance of less than a line from the node asks for the line of the next link, which it reads in every turn.
+# RENUT_LOCALIZE_NODE_LINE=0: the first line always.
+NODE_LINE = os.environ.get('RENUT_LOCALIZE_NODE_LINE', '1') != '0'
 CHASE = re.compile(r'^\t(l{1,2}_r\d+|r\d+)\.u64 = REX_LOAD_D_U32\(\1\.u32, -?\d+\);$')
 # sasrt-nx (2026-11-11, port 74; its idea 60): tools/loop_barriers.py puts a compiler barrier at a loop header so a
 # polling loop's guest load is not hoisted out of it (a thread spinning forever); the barrier also keeps every invariant
@@ -419,7 +428,7 @@ LOOP_LABEL = re.compile(r'^(loc_[0-9A-F]+):\s*$')
 CTR_DEC = re.compile(r'^\t--(?:ctx\.)?ctr\.u64;$')
 CTR_BACK = re.compile(r'^\tif \((?:ctx\.)?ctr\.u32 != 0\) goto (loc_[0-9A-F]+);$')
 CTR_WRITE = re.compile(r'\b(?:ctx\.)?ctr\.(?:u|s)(?:32|64) = ')
-LOOP_STATS = [0, 0, 0]  # idea 52 prefetches, idea 60 barriers left out, M-19 rules applied
+LOOP_STATS = [0, 0, 0, 0]  # idea 52 prefetches, idea 60 barriers left out, M-19 rules applied, port 1858: the first at the link's line
 # blur-nx (2026-11-13, M-19 of docs/cpu-moonshots-50-1113.md and its audit): hand-named prefetches. Each line of
 # app/src/cpu/hot/prefetch_rules.txt, `<function> <label> <statement>`, puts the statement right after that label in
 # the copy's running form (and its logged twin, the same text; not in the original statements' form), written in the
@@ -453,14 +462,22 @@ CONST_ARGS = os.environ.get('SASRT_LOCALIZE_CONST_ARGS', '1') != '0'  # port 74,
 CONST_ARG_FORCED = [0]
 
 
+def reads_first_line(lines, reg):
+    """Port 1858: whether one of these lines loads at a constant distance of less than 64 bytes from this register. (Our own asks and stores
+    are no loads; a load with an index, or a callee that gets the node, says nothing about where it reads.)"""
+    at = re.compile(r'(?:\bREX_LOAD\w*\(|\bea = \(?)' + re.escape(reg) + r'\.u32(?:(?:, | \+ )(-?\d+)u?)?(?=[;)])')
+    return any(abs(int(m.group(1) or 0)) < 64 for l in lines for m in at.finditer(l))
+
+
 def loop_info(lines):
-    """(indices of loop-carried pointer loads, indices of the barrier lines of straight counted loops) of one function's lines."""
+    """({index of a loop-carried pointer load: distance of the line to ask for}, indices of the barrier lines of straight counted loops) of
+    one function's lines."""
     labels = {}
     for i, l in enumerate(lines):
         m = LOOP_LABEL.match(l)
         if m:
             labels.setdefault(m.group(1), i)
-    inside, drop, chase = set(), set(), set()
+    inside, drop, chase = set(), set(), {}
     backs = {}
     for j, l in enumerate(lines):
         for lab in re.findall(r'goto (loc_[0-9A-F]+);', l):
@@ -477,7 +494,9 @@ def loop_info(lines):
             reg = mc.group(1)
             defs = [q for q in range(i, end + 1) if re.match(r'^\t' + re.escape(reg) + r'\.[us](?:8|16|32|64) = ', lines[q])]
             if all(CHASE_SRC.match(lines[q]) and CHASE_SRC.match(lines[q]).group(1) == reg for q in defs):
-                chase.add(k)
+                far = NODE_LINE and not reads_first_line(lines[i:end + 1], reg)
+                line = int(mc.group(2)) // 8 * 8 if far else 0  # (a multiple of 8: one instruction)
+                chase[k] = line if chase.get(k, line) else 0  # a loop around this one that reads the first line: that one
         if not COUNTED_NO_BARRIER:
             continue
         if i + 1 >= len(lines) or lines[i + 1].strip() != 'REX_LOOP_BARRIER();':
@@ -553,6 +572,22 @@ CLOSURE_LEFT = []  # (2026-12-10) every (root, callee, why) of those, written to
 GUARD_SKIP_ALL_DEAD = os.environ.get('RENUT_GUARD_SKIP_ALL_DEAD', '1') != '0'  # (2026-12-10, b3poison's fix)
 # renut-ultimate (2026-12-17): the Calls_ structs of a copy header declared before any of them (see the hook's writer).
 CALLS_FORWARD = os.environ.get('RENUT_CALLS_FORWARD', '1') != '0'
+# Port 1040 (clos2-nx, from Dragon Age II, 2026-12-22): the registers the calling convention has a function put back are no longer on
+# the list of what a hand-written native may leave different: the original restores them, the native never touches them, so they are
+# equal and the guard compares them. On the list they were also filled with garbage by the poison runs (banjo_hot_poison_dead) while
+# the root's caller still used them: false faults. RENUT_GUARD_SKIP_KEPT=1: on the list, as before.
+GUARD_SKIP_KEPT = os.environ.get('RENUT_GUARD_SKIP_KEPT', '0') == '1'
+
+
+def callee_kept(r):
+    """Port 1040: does the convention have a function put this register back (r1, r2, r13-r31, f14-f31, v64-v127, cr2-cr4)?"""
+    m = re.fullmatch(r'(r|f|v|cr)(\d+)', r)
+    if not m:
+        return False  # (ctr, xer)
+    n = int(m.group(2))
+    return {'r': n in (1, 2) or n >= 13, 'f': n >= 14, 'v': n >= 64, 'cr': 2 <= n <= 4}[m.group(1)]
+
+
 GUARD_REGS = (['r%d' % k for k in range(32)] + ['f%d' % k for k in range(32)] + ['v%d' % k for k in range(128)] +
               ['cr%d' % k for k in range(8)] + ['ctr', 'xer'])  # (xer: game-code idea 124)
 # renut-ultimate (2026-12-10, game-code idea 113; blur-nx's #240, docs/game-code-ideas.md): a register that only guest
@@ -1043,6 +1078,10 @@ def hand_entries(path=HAND):
                 # natives measured nothing on its console (rc4 against rc5, per unit of work): see its notes.
                 entry['inexact'] = True
                 entry['prefetch'] = True
+            elif key == 'runs' and not value:
+                # Port 1567 (memory round 3, 2026-12-27): the native leaves cases that come up in play to the copy
+                # (native_copy_form). tools/cold_callers.py --hand says which from a console profile, and writes the word.
+                entry['runs'] = True
             elif key == 'calls':
                 # blur-nx (2026-11-16, the 15 ms batch): a native that calls guest functions (see calls_struct).
                 entry['calls'] = ['sub_' + c.upper() if re.fullmatch(r'[0-9A-Fa-f]{8}', c) else c
@@ -1051,6 +1090,13 @@ def hand_entries(path=HAND):
                 sys.exit(f'localize_native: hand.txt: {part!r} in the line of {name}')
         out[name] = entry
     return out
+
+
+def native_copy_form(entry):
+    """How the generated copy behind a hand-written native is declared. It runs when the native declines: out of line, so
+    that it takes no registers from the native's path, and cold, so for size. Port 1567: not cold when the native declines
+    in play (hand.txt runs): Katamari's sub_8275AA88 native leaves every call that writes over its input to the copy."""
+    return '[[gnu::noinline]] static' if entry.get('runs') else '[[gnu::noinline, gnu::cold]] static'
 
 
 def native_call(entry):
@@ -1163,12 +1209,7 @@ class Hooks:
     def __init__(self, natives):
         self.addresses = set()
         self.words = set()
-        # renut-ultimate (2026-11-16, port 144; tw2de_nx's): 83xxxxxx too when the game's code runs there (its function
-        # table has entries at 0x83000000 and above: TW2's sub_833C2518 ...); a tree without them reads as before.
-        addr_re = r'(?<![0-9A-Fa-f])(82[0-9A-Fa-f]{6})(?![0-9A-Fa-f])'
-        for p in glob.glob(os.path.join(GEN, '*_init.cpp')):
-            if re.search(r'\{ 0x83[0-9A-Fa-f]{6},', open(p, encoding='utf-8', errors='ignore').read()):
-                addr_re = r'(?<![0-9A-Fa-f])(8[23][0-9A-Fa-f]{6})(?![0-9A-Fa-f])'
+        addr_re = direct_calls.code_address_re(GEN)  # (ports 144 and 1043)
         roots = [os.path.join(APP, 'src'), os.path.join(ROOT, 'sdk', 'src'), os.path.join(ROOT, 'sdk', 'include')]
         # sasrt-nx (2026-11-11, port 74; its idea 29): not app/config/renut_gpu_funcs.toml any more. It is a game's map of
         # Direct3D's names (a reference: no code hooks through it; this base's Renut hooks Direct3D by address,
@@ -1187,6 +1228,8 @@ class Hooks:
                     if fn.endswith(('.cpp', '.h', '.inc', '.hpp', '.c')):
                         paths.append((os.path.join(d, fn), False))
         for path, toml in paths:
+            if direct_calls.names_only(path):  # port 1038
+                continue
             try:
                 text = open(path, encoding='utf-8', errors='ignore').read()
             except OSError:
@@ -1365,6 +1408,50 @@ def import_reach(written):
     return _IMPORTS_ALL_REACH.get(written)
 
 
+def raw_hook_reach(text):
+    """{'sub_X': (mention, change)} for the raw Renut hooks (BANJO_RENUT_HOOK_RAW(sub_X) { body }) whose own text shows their reach.
+
+    renut-ultimate (2026-12-27, batch 9, idea 5332): D3DResource_AddRef and _Release became raw hooks (A/B 717), and a raw
+    hook was unknown here: the copies handed over and took back every register round each call of the two. A body that
+    names the context only as `ctx.rN.field` / `ctx.fN.field` and hands `ctx` itself to nobody reads and writes just those;
+    what it calls gets values, as a typed hook's function does, and with Renut's renderer not chosen the game's original
+    runs, as for the typed ones (idea 115 above: r1 handed over, r3 and f1 taken back). A body that does anything else
+    with ctx (hands it on, takes an address or a reference, captures by reference) stays unknown, and so does an address
+    that two hooks name. The text is read at every run: nothing to keep up when a hook changes."""
+    out, seen = {}, set()
+    code = re.sub(r'//[^\n]*|/\*.*?\*/', '', text, flags=re.S)
+    for m in re.finditer(r'(?m)^[ \t]*BANJO_RENUT_HOOK_RAW\(\s*(sub_[0-9A-F]{8})\s*\)\s*\{', code):
+        depth, k = 1, m.end()
+        while k < len(code) and depth:
+            depth += {'{': 1, '}': -1}.get(code[k], 0)
+            k += 1
+        name, body = m.group(1), code[m.end():k - 1]
+        if name in seen:
+            out.pop(name, None)
+            continue
+        seen.add(name)
+        reads, writes, known = set(), set(), depth == 0 and '#' not in body
+        for c in re.finditer(r'(&\s*)?\bctx\b(?:\.([rf]\d{1,2})\.(\w+)\b)?(\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)|\s*(?:\+\+|--|\.|\[))?', body):
+            before = body[:c.start()].rstrip()
+            if not c.group(2) or (c.group(1) and not before.endswith('&') and not re.search(r'[\w)\]]$', before)):
+                known = False
+            elif before.endswith(('++', '--')) or re.search(r'&\s*\w+\s*=$', before):
+                known = False
+            elif c.group(4) is None:
+                reads.add(c.group(2))
+            elif c.group(4).strip() == '=':
+                writes.add(c.group(2))
+                if c.group(3) not in ('u64', 's64', 'f64'):
+                    reads.add(c.group(2))
+            else:
+                known = False
+        if known and not any(r in ('r1', 'r2', 'r13') or int(r[1:]) >= 14 for r in writes):
+            regs = reads | writes | {'r1', 'r3', 'f1'}
+            out[name] = (sorted(regs, key=lambda r: (r[0], int(r[1:]))),
+                         sorted(writes | {'r3', 'f1'}, key=lambda r: (r[0], int(r[1:]))))
+    return out
+
+
 def pure_hook_reach():
     """{'sub_X': (mention, change)} for the hooks of PURE_HOOK_FAMILIES (app/src/renut_engine/gpu/d3d/hooks)."""
     global _PURE_HOOK_REACH
@@ -1417,7 +1504,40 @@ def pure_hook_reach():
             regs = set(got[0]) | {'r1', 'r3', 'f1'}  # (f1 handed over: it is taken back as a possible result)
             _PURE_HOOK_REACH[name] = (sorted(regs, key=lambda r: (r[0], int(r[1:]))), ['r3', 'f1'])
             PURE_HOOKS_ALL_STATS[0] += 1
+        # Raw hooks by their own text (idea 5332, raw_hook_reach). RENUT_LOCALIZE_RAW_HOOKS=0: unknown, as before.
+        if os.environ.get('RENUT_LOCALIZE_RAW_HOOKS', '1') != '0':
+            elsewhere = set(re.findall(r'\b(?:REX_HOOK_RAW|BANJO_RENUT_HOOK_SHARED|BANJO_RENUT_HOOK_RAW_SHARED)'
+                                       r'\(\s*(sub_[0-9A-F]{8})\b', all_src)) | typed
+            for name, got in sorted(raw_hook_reach(all_src).items()):
+                if name not in elsewhere and name not in _PURE_HOOK_REACH:
+                    _PURE_HOOK_REACH[name] = got
+                    PURE_HOOKS_ALL_STATS[0] += 1
     return _PURE_HOOK_REACH
+
+
+# renut-ultimate (2026-12-27, batch 9): the arguments of a pure hook were the parameters of its C++ function alone. While
+# Renut's renderer is not chosen the hook runs the game's original, which may take more: D3DDevice_SetTexture's r6 and
+# D3DDevice_SetStreamSource's r8 (a mask of dirty state) were not handed over, and the original read what the context
+# held. So what the original and its direct callees read before anything wrote it counts too (the 'originals' table of
+# tools/reg_liveness.py; without the table: every argument register the original mentions).
+# On Beautiful Katamari 16 of the 319 pure hooks hand over more. Read by the original itself: SetTexture (824D2640) r6,
+# SetStreamSource (824DDFE0) r8. Only by an import on a rare path below it (KeBugCheckEx or RtlRaiseException in the
+# allocator, DbgPrint in the GPU wait), up to r10: 824D0290, 824D0368, 824D0598, 824D23F8, 824D4C50, 824D6010, 824D6120,
+# 824DB028, 824DB698, 824DB7C0, 824DFC48, 824E0518, 824E05E8, 824E1B50.
+# RENUT_LOCALIZE_HOOK_ORIGINALS=0: the parameters alone, as before.
+HOOK_ORIGINALS = os.environ.get('RENUT_LOCALIZE_HOOK_ORIGINALS', '1') != '0'
+ARGUMENTS = tuple('%s%d' % (b, n) for b, first, last in (('r', 3, 10), ('f', 1, 13), ('v', 1, 13)) for n in range(first, last + 1))
+
+
+def original_arguments(name, funcs):
+    """The argument registers the guest original of the hooked function `name` takes from its caller."""
+    if not HOOK_ORIGINALS:
+        return set()
+    mask = reg_liveness().get('originals', {}).get(int(name[4:], 16))
+    if mask is not None:
+        return {r for r in ARGUMENTS if mask >> reg_bit(r) & 1}
+    f = funcs.get(name)
+    return set(ARGUMENTS) & set(f['regs']) if f else set()
 
 
 class Reach:
@@ -1437,7 +1557,7 @@ class Reach:
             return set(known[0]), set(known[1]), ()
         pure = None if imp else pure_hook_reach().get(base)
         if pure is not None:  # ssasr-nx (2026-11-27, batch 5 H61): a pure host hook reaches its arguments alone
-            return set(pure[0]), set(pure[1]), ()
+            return set(pure[0]) | original_arguments(base, self.funcs), set(pure[1]), ()
         f = self.funcs.get(base)
         if f is None or f['unknown'] or (not imp and self.hooks.replaced(base)):
             return ALL, ALL, ()
@@ -1548,6 +1668,38 @@ def line_writes(line):
     return out
 
 
+# Port 1035 (Enslaved-NX, BanhMi93P's port, 2026-12-26; the rule is the base's own). A promoted call line has several targets,
+# one of which runs, so a local equals its context register after the line only where EVERY target stored it. Game-code idea 122
+# took the registers its one target stores (a reference member with a rest: all but its references) as stored whatever else
+# stood on the line. Beside a target that takes references and stores nothing, or a real call that stores only what its callee
+# reads, the locals of the other path were taken as clean and the next call handed over stale registers: Unreal's ProcessEvent
+# lost r24, r26, r29 and r31 and stopped with a call of address 0. Only copies in place show it (the PC guard stops at real
+# calls). Beautiful Katamari has 32 such lines in 1,588 copies. Safe: a register too many in the dirty set is stored once more,
+# and a line with one target, or with the indirect fallback (which stores everything) beside it, gives the set it gave.
+# RENUT_LOCALIZE_DIRTY_TARGETS=0: as before.
+DIRTY_TARGETS = os.environ.get('RENUT_LOCALIZE_DIRTY_TARGETS', '1') != '0'
+
+
+def every_target_stores(line, mentions, dirty):
+    """Port 1035: the registers of `dirty` that every target of this line's calls stores before it runs. mentions, in the calls'
+    order: ('refs', changed) a member taking references (it stores nothing), followed by ('refsctx', references) when its call
+    stores the rest; ALL; or the set a real call hands over. A call behind a condition of its own stores nothing for the path
+    around it."""
+    text = line.lstrip('\t')
+    if text.startswith('if (') and not text.startswith('if (REX_PROMOTED_IS('):
+        return set()
+    stores = []  # one set for each target
+    for mention in mentions:
+        kind = mention[0] if isinstance(mention, tuple) and mention else None
+        if kind == 'refs':
+            stores.append(set())
+        elif kind == 'refsctx':
+            stores[-1:] = [{r for r in dirty if r not in mention[1]}]
+        else:
+            stores.append(set(dirty) if mention is ALL else {r for r in dirty if r in mention})
+    return set.intersection(*stores) if stores else set()
+
+
 def dirty_sets(name, lines, call_mentions, entry=frozenset()):
     """For every statement: the registers whose local can differ from the context when the statement starts (changed
     on some path since the function's entry or since the last call that stored them). A return stores only those, a
@@ -1603,6 +1755,9 @@ def dirty_sets(name, lines, call_mentions, entry=frozenset()):
         refs_changed = set()
         any_refs = False
         ctx_rest = None  # game-code idea 122: a reference member whose call stores (and takes back) all but these
+        targets_store = None  # port 1035: what every target of the line stores (None: no reference member with a rest)
+        if DIRTY_TARGETS and any(isinstance(x, tuple) and x and x[0] == 'refsctx' for x in mentions or ()):
+            targets_store = every_target_stores(lines[i], mentions, d)
         for mention in mentions or ():
             if isinstance(mention, tuple) and mention and mention[0] == 'refs':
                 refs_changed |= mention[1]
@@ -1610,7 +1765,9 @@ def dirty_sets(name, lines, call_mentions, entry=frozenset()):
             elif isinstance(mention, tuple) and mention and mention[0] == 'refsctx':
                 ctx_rest = mention[1]
         mentions = [x for x in (mentions or ()) if not (isinstance(x, tuple) and x and x[0] in ('refs', 'refsctx'))]
-        if ctx_rest is not None:
+        if targets_store is not None:
+            d -= targets_store
+        elif ctx_rest is not None:
             d = {r for r in d if r in ctx_rest}  # (the rest stored before the call, taken back after it: clean)
         # (A reference call stores nothing, and alternative calls store only what all of them store: with one on the
         # line, e.g. a promoted call whose target takes references and whose indirect fallback hands over through the
@@ -3150,11 +3307,13 @@ def localize(index, hooks, reach, root, what, opts, out_dir, quiet=False, hand=N
                 if localized and PREFETCH and at in in_loop:
                     mc = CHASE.match(l)
                     if mc:
-                        body.append((f'\tREX_PREFETCH_GUEST({mc.group(1)}.u32);', block))  # port 74, its idea 52
+                        more = ' + %d' % in_loop[at] if in_loop[at] > 0 else ' - %d' % -in_loop[at] if in_loop[at] else ''  # port 1858
+                        body.append((f'\tREX_PREFETCH_GUEST({mc.group(1)}.u32{more});', block))  # port 74, its idea 52
                         LOOP_STATS[0] += 1
+                        LOOP_STATS[3] += bool(more)
             if localized:
                 how = ('[[gnu::always_inline]] static inline' if name in forced
-                       else '[[gnu::noinline, gnu::cold]] static' if name in hand and not hand[name].get('prefetch')
+                       else native_copy_form(hand[name]) if name in hand and not hand[name].get('prefetch')
                        # game-code idea 20: the root inline into its Native in place (banjo_hot_guest.h)
                        else 'BANJO_HOT_ROOT_SPEC static' if (ROOT_SPEC and name == root and name not in hand and
                                                              not reaches_itself(name))
@@ -3201,11 +3360,15 @@ def localize(index, hooks, reach, root, what, opts, out_dir, quiet=False, hand=N
     if image is None:
         sys.exit('localize_native: out/renut_image.bin is missing (the code generator writes it: tools\\pc_env.bat)')
     ranges = []
+    image_base = guest_image.gen_image_base(index.gen) or IMAGE_BASE  # port 1043: the generated code's own
     h = 0xCBF29CE484222325
     for name in members:
         a, n = addr[name]
         ranges.append((a, n))
-        h = fnv1a64(image[a - IMAGE_BASE:a - IMAGE_BASE + n], h)
+        code = image[a - image_base:a - image_base + n] if a >= image_base else b''
+        if len(code) != n:  # port 1043 (Street12-NX F7): a hash of nothing switched the copy off at its first call, unsaid
+            sys.exit('localize_native: %s (%08X, %d bytes) is not in the image dump (loaded at %08X)' % (name, a, n, image_base))
+        h = fnv1a64(code, h)
     rid = identifier(root)
     callees = [m for m in members[1:]]
     # The registers the hand-written natives in this header leave as they found them where the original changes them.
@@ -3231,7 +3394,7 @@ def localize(index, hooks, reach, root, what, opts, out_dir, quiet=False, hand=N
 
     for m in hand_members:
         if not hand[m].get('inexact'):
-            skip |= tree_written(m) - hand[m]['exact']
+            skip |= {r for r in tree_written(m) - hand[m]['exact'] if GUARD_SKIP_KEPT or not callee_kept(r)}  # port 1040
     # sasrt-nx (2026-11-11, port 74; its idea 37): the registers the hook may leave different from the original: those
     # dead after the root returns (its LiveOut). A member's dropped write-back of a register live after the root is
     # rewritten before the root's exit (or LiveOut would have kept it): still compared (sasrt-nx's round A audit,
@@ -3401,14 +3564,29 @@ def write_list(entries, out_dir, bulk=()):
             pinned = [e for e in sorted(bulk, key=lambda e: -act.get(e[0], 0)) if act.get(e[0], 0) > 0][:PGO_SHARD]
         except (OSError, ValueError):
             pinned = []
+    # Port 1268 (MPayne3-nx, maafeu, 2026-12-26; tools/bulk_shard_map.py): a copy stays in the shard the profile was trained
+    # with, or an optimised build has no profile for it. Only with pgo-inplace/bulk_shards.txt. RENUT_LOCALIZE_PGO_LAYOUT=0:
+    # not read.
+    kept = {}
+    if os.environ.get('RENUT_LOCALIZE_PGO_LAYOUT', '1') != '0':
+        import bulk_shard_map
+        kept = {n: k for n, k in bulk_shard_map.load(PGO_DIR).items() if k < SHARDS}
+    if kept:
+        pinned = [e for e in pinned if e[0] not in kept]
     pinned_roots = {e[0] for e in pinned}
     rest = sorted((e for e in bulk if e[0] not in pinned_roots),
                   key=lambda e: -os.path.getsize(os.path.join(out_dir, f'n_{identifier(e[0])}.h')))
     if pinned:
         print(f'localize_native: the {len(pinned)} busiest copies of the PGO run in shard 0 (game-code idea 80)')
+    if kept:
+        in_profile = [e for e in rest if e[0] in kept]
+        rest = in_profile + [e for e in rest if e[0] not in kept]  # (the others fill up the lightest)
+        print(f'localize_native: {len(in_profile)} copies in the shard of their PGO profile (port 1268)')
     for k_order, (root, opts, what) in enumerate(pinned + rest):
         rid = identifier(root)
         shard = shards[0] if k_order < len(pinned) else min(shards, key=lambda s: s[0])
+        if root in kept:
+            shard = shards[kept[root]]
         shard[0] += os.path.getsize(os.path.join(out_dir, f'n_{rid}.h'))
         desc = ('Bulk localized copy of %s: %s' % (root, what)).replace('\\', '/').replace('"', "'")
         shard[1] += [f'#include "n_{rid}.h"',
@@ -3503,9 +3681,14 @@ def main():
     lost = sorted({e[0] for e in bulk_all if e[0] in hand and e[0] not in listed})
     if lost:
         print(f'localize_native: WARNING: {len(lost)} hand.txt functions are on the bulk list but not in localized.txt: '
-              + ', '.join(lost[:12]) + (' ...' if len(lost) > 12 else '') + ' (the bulk list leaves hand.txt functions '
+              + ', '.join(lost) + ' (the bulk list leaves hand.txt functions '
               'out: no copy and no hook of their own, their native only inside their callers\' copies); give each a '
               'localized.txt line')
+    # Port 1040 (clos2-nx: 632 of its 674 memcpy callers went past the native that way): those in neither list, said once.
+    unhooked = sorted(h for h in hand if h not in listed and h not in lost)
+    if unhooked:
+        print(f'localize_native: note: {len(unhooked)} hand.txt functions have no localized.txt line, so their native runs only '
+              'inside their callers\' copies and every other call runs the generated function: ' + ', '.join(unhooked))
     # A bulk function is a native too: its copy touches no more than its original (and it is not an app hook).
     # Port 686 (prototype-nx, 2026-11-29): a `replaced` line is no native: the function's hook is the app's hand-written
     # one (REX_HOOK_RAW in app/src). Counting it as a native hid that hook from the copies of its callers, which then
@@ -3555,7 +3738,8 @@ def main():
         print(f'localize_native: {EXTRA_TARGETS_STATS[0]} calls of second and third promoted targets by their own masks (game-code idea '
               f'252{"" if EXTRA_TARGETS else ": OFF"})')
         print(f'localize_native: {LOOP_STATS[0]} pointer-chase prefetches (idea 52), {LOOP_STATS[1]} counted loops\' '
-              f'barriers left out (idea 60), {LOOP_STATS[2]} hand-named prefetches (M-19, prefetch_rules.txt)')
+              f'barriers left out (idea 60), {LOOP_STATS[2]} hand-named prefetches (M-19, prefetch_rules.txt); '
+              f'{LOOP_STATS[3]} of the first ask for the next link\'s line (port 1858)')
         print(f'localize_native: {CONST_ARG_FORCED[0]} members with a constant argument forced inline (idea 34)')
         print(f'localize_native: {ABI_SKIPPED[1]} non-volatile register reloads left out after {ABI_SKIPPED[0]} real '
               f'calls (#232, ABI trust{"" if ABI_TRUST else ": OFF"})')

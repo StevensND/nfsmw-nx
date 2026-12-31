@@ -31,7 +31,6 @@ Target *getTargetNV50(unsigned int chipset)
 
 TargetNV50::TargetNV50(unsigned int card) : Target(true, true, false)
 {
-   chipset = card;
 
    wposMask = 0;
    for (unsigned int i = 0; i <= SV_LAST; ++i)

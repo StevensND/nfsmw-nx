@@ -32,7 +32,7 @@ class AchievementToastDialog : public AchievementNotificationDialog {
                          rex::Runtime* runtime);
   ~AchievementToastDialog() override;
 
-  // Thread-safe: safe to call from any thread, including guest threads.
+  // From the UI thread (rex_app.cpp queues it there): port 1220 puts the dialog back into the drawer here.
   void Push(const rex::system::AchievementEvent& event) override;
 
  protected:

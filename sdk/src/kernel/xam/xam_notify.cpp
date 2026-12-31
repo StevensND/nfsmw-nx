@@ -62,6 +62,10 @@ u32 XNotifyGetNext_entry(u32 handle, u32 match_id, mapped_u32 id_ptr, mapped_u32
   }
   *id_ptr = 0;
 
+  if (XNotifyListener::NothingAnywhere()) [[likely]] {  // port 1694
+    return 0;
+  }
+
   // Grab listener.
   auto listener = REX_KERNEL_OBJECTS()->LookupObject<XNotifyListener>(handle);
   if (!listener) {

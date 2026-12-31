@@ -27,6 +27,22 @@
 
 #include <xxhash.h>
 
+#include <rex/cvar.h>
+
+#include "renut_engine/gpu/latched_key.h"
+
+// Port 1446 (host code round, 2026-12-27): keys read at a draw, a transition or a submit whose reader below was a call of three
+// instructions: read in line (as they are at that moment, as before: a change by the menu or the console acts at once).
+REXCVAR_DECLARE(bool, banjo_deko3d_latency_trim);
+REXCVAR_DECLARE(bool, banjo_deko3d_eager_kicks);         // port 1699
+REXCVAR_DECLARE(bool, banjo_deko3d_progressive_submit);  // port 1699
+REXCVAR_DECLARE(bool, banjo_deko3d_barrier_lean);
+REXCVAR_DECLARE(int32_t, banjo_renut_composite_min_width);
+REXCVAR_DECLARE(int32_t, banjo_renut_fur_shells);
+REXCVAR_DECLARE(int32_t, banjo_renut_portrait_fur_shells);
+REXCVAR_DECLARE(int32_t, banjo_renut_fur_shells_percent);
+REXCVAR_DECLARE(int32_t, banjo_renut_portrait_fur_shells_percent);
+
 namespace plume {
 struct RenderDevice;
 struct RenderPipeline;
@@ -39,82 +55,84 @@ extern "C" const bool g_banjo_card_groups;
 
 namespace banjo::renut_gpu {
 
+[[gnu::cold, gnu::noinline]] void LatchTuning();
 // banjo-nx (2026-10-19, CPU proposal 5): the switches the render thread reads per draw, read inline (they were
 // out-of-line functions with a static guard each).
 struct Latched {
-  // banjo-nx (2026-11-20, render-thread batch #3): set last by LatchTuning; Latch tests it here, on the line it reads
-  // anyway, not the separate g_latched_ready (a load the compiler could not merge at each of the switches a draw reads).
-  bool ready = false;
+  // Port 1441 (host code round, 2026-12-27): each switch says itself whether it was latched (latched_key.h), so a read is
+  // one load and one test; there was a 'ready' flag to load and test first. Off: the keys that are false by default.
+  using On = ::renut::gpu::LatchedKey<&LatchTuning>;
+  using Off = ::renut::gpu::LatchedKey<&LatchTuning, false>;
   // banjo-nx (2026-11-20, render-thread batch #4): the 10 s report's per-draw counts (logs on): off with log_level
   // "off", the release's default, where nothing reads them.
-  bool counts = true;
-  bool bool_spec = false;
-  bool tess_grid = false;
-  bool depth_only = false;
-  bool output_trim = false;
-  bool depth_words_view = false;
-  bool tess_spec = false;
-  bool fetch_spec = false;
-  bool alpha_spec = false;
-  bool draw_resolves = false;
-  bool resolve_skip = false;
-  bool depth_words_lazy = false;
-  bool depth_handover = false;
-  bool depth24 = false;
-  bool push_constants = false;
-  bool kick_submit = false;
-  bool late_input = false;
-  bool ring_cleaner = false;
-  bool push_constants_verify = false;
-  bool diag_gpu_shaders = false;
-  bool diag_trim_poison = false;
-  bool half_pixel_offset = false;
-  bool point_minmax_radius = false;
-  bool depth_words_stencil = false;
-  bool alpha_to_mask_test = false;
-  bool blend_skip = false;
-  bool exact_streams = false;
-  bool keep_gpu_written = false;
-  bool poison_slots = false;
-  bool shared_dedupe = false;
-  bool queue_notify_idle = false;
-  bool neon_swap = false;
-  bool capture_pool = false;
-  bool push_point_only = false;
-  bool pipeline_memo = false;
-  bool cpu_memos = false;
-  bool store_cards = false;
-  bool store_cards_verify = false;
+  Off counts;
+  On bool_spec;
+  On tess_grid;
+  On depth_only;
+  On output_trim;
+  On depth_words_view;
+  On tess_spec;
+  On fetch_spec;
+  On alpha_spec;
+  On draw_resolves;
+  On resolve_skip;
+  On depth_words_lazy;
+  On depth_handover;
+  On depth24;
+  On push_constants;
+  On kick_submit;
+  On late_input;
+  On ring_cleaner;
+  Off push_constants_verify;
+  Off diag_gpu_shaders;
+  Off diag_trim_poison;
+  On half_pixel_offset;
+  On point_minmax_radius;
+  On depth_words_stencil;
+  On alpha_to_mask_test;
+  Off blend_skip;
+  On exact_streams;
+  On keep_gpu_written;
+  Off poison_slots;
+  On shared_dedupe;
+  On queue_notify_idle;
+  On neon_swap;
+  On capture_pool;
+  On push_point_only;
+  On pipeline_memo;
+  On cpu_memos;
+  On store_cards;
+  Off store_cards_verify;
   // bangaio-nx (2026-10-29, the v4 console profile: a load-acquire of a function static's guard for each switch
   // CaptureDelta read, every draw on the game thread): the delta chain's switches (backend/queued.cpp).
-  bool deltas_narrow = false;
-  bool deltas_verify = false;
-  bool neon_compare = false;
-  bool capture_batches = false;
-  bool small_captures = false;
-  bool delta_masks = false;
-  bool delta_prefetch = false;  // bangaio-nx (2026-10-29, v6)
-  bool color_handover = false;
-  bool expand_alias = false;
-  bool resolve_keep_dest = false;
-  bool occlusion_queries = false;
-  bool stack_surface_headers = false;
-  bool sample_grid_resolve = false;
-  bool surface_size_guard = false;
-  bool wipe_overwritten = false;
-  bool resolve_exp_bias = false;
-  bool depth_slices = false;
-  bool ms_slice_resolve = false;
-  bool edram_inherit = false;
-  bool scanout_handover = false;
-  bool depth_handover_sampled = false;
-  bool depth_read_layout = false;
-  bool resolve_keeps_target = false;
-  bool present_no_pow = false;
-  bool present_texel_load = false;
-  bool gamma_upload_once = false;
-  bool depth_handover_readonly = false;
-  bool depth_resolve_skip_unread = false;
+  On deltas_narrow;
+  Off deltas_verify;
+  On neon_compare;
+  On capture_batches;
+  On small_captures;
+  On delta_masks;
+  On delta_prefetch;  // bangaio-nx (2026-10-29, v6)
+  On color_handover;
+  On expand_alias;
+  On resolve_keep_dest;
+  On occlusion_queries;
+  On stack_surface_headers;
+  On sample_grid_resolve;
+  On surface_size_guard;
+  Off wipe_overwritten;
+  On resolve_exp_bias;
+  Off depth_slices;
+  On ms_slice_resolve;
+  Off edram_inherit;
+  On scanout_handover;
+  On depth_handover_sampled;
+  On depth_read_layout;
+  On resolve_keeps_target;
+  On present_no_pow;
+  On present_texel_load;
+  On gamma_upload_once;
+  On depth_handover_readonly;
+  Off depth_resolve_skip_unread;
 };
 extern Latched g_latched;
 extern std::atomic<bool> g_latched_ready;
@@ -128,6 +146,13 @@ extern std::atomic<int> g_ab_off;
 // the render thread): the draw path's checks read this one, which the compiler can keep in a register between them.
 extern int g_ab_off_plain;
 #endif
+// tabletennis-nx (2026-12-29): the targets of this port's keys (from 100000 up, banjo_renut_ab_target's rule): whether key n's part is on in the half
+// that runs. Target 100000 has all of them off at once, one that ends in 00 its hundred: 1001xx textures and passes, 1002xx issuing draws,
+// 1003xx vertex data, 1004xx draw records, 1005xx Direct3D's calls. The word is asked again in each half where a key is a bit of a switch word.
+[[gnu::always_inline]] inline bool TtAbOn(int n) {
+  const int off = g_ab_off_plain;
+  return off < 100000 || (off != 100000 && off != n && off != n / 100 * 100);
+}
 // pgr4-nx (2026-12-09, the 20 ms goal; renut_draw_switch_table, A/B 544): the draw path's fixed switches (a key read once,
 // with the A/B half) as a byte each in one 128-byte table: 0 not asked yet in this half, 1 off, 2 on. Each kept its own
 // function-local static (its value and its guard), ~40 of them over ~11 MB of the data segment: a line apiece that a
@@ -235,7 +260,7 @@ enum DrawSwitchId : uint8_t {
   kDsDepthWordsCensusOn,
   // The third batch (A/B 547): the hot functions' own local switch statics, and two more switch functions.
   kDsBatch3First,
-  kDsFdlConfig = kDsBatch3First,  // FastDrawLocked's cfg: 1 | on << 1 | draw_log << 2 | census << 3 | verify << 4
+  kDsFdlConfig = kDsBatch3First,  // FastDrawVerifyOn's: 1 | verify << 4 (FdlWordMake)
   kDsFdlWholeVerify,
   kDsFdlShadowCensus,
   kDsMohWholeVerify,
@@ -322,13 +347,20 @@ enum DrawSwitchId : uint8_t {
   kDsPgr3ViewportSkip,  // pgr3-nx (A/B 428)
   kDsPgr3RingL2,        // pgr3-nx (A/B 430)
   kDsPgr3DiagNofill,    // pgr3-nx (A/B 432)
+  kDsCardGroupSpans,  // port 1102: renut_card_group_direct_spans
   kDsCount,
   // renut_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
   // the table's last byte (192 bytes now: 127 entries filled its first two lines).
   kDsTableOn = 191
 };
+// Port 1421 (host code round, 2026-12-27): and words of answers, a bit each, of the functions that ask many of them at a draw
+// (render/draw.cpp FdlWord): 0 is "not made in this half", as a byte's 0; cleared with the bytes.
+enum DrawSwitchWord : unsigned { kDwFastDraw, kDwPagesClean, kDwFastDrawTail, kDwSpecWords, kDwMesh, kDwFill, kDwEntry,
+                                 kDwPass,  // port 1621 (render/draw.cpp PassWord)
+                                 kDwCount = 8 };
 struct alignas(64) DrawSwitchTable {
   uint8_t v[192];
+  uint64_t w[kDwCount];
 };
 static_assert(kDsCount <= kDsTableOn);
 extern DrawSwitchTable g_draw_switches;
@@ -346,33 +378,41 @@ void ResetDrawSwitches();  // AbApply: every switch asked again in the new half
          (g_ab_off_plain != 555 || id < kDsBatch6First || id >= kDsBatch7First) &&
          (g_ab_off_plain != 557 || id < kDsBatch7First || id >= kDsBatch8First);
 }
-[[gnu::always_inline]] inline bool DrawSwitchFill(unsigned id, bool value) {
-  if (DrawSwitchAllowed(id))
-    g_draw_switches.v[id] = value ? 2 : 1;
-  return value;
+// Port 1420 (host code round, 2026-12-27): one function out of line and cold (banjo_renut_tuning.cpp). It runs once a switch
+// in an A/B half, and its tests stood inline, about 100 bytes, at every place that reads a switch, between the hot blocks.
+// With renut_draw_switch_table off, or in A/B 544's off half, every read still asks its switch's own function, as before.
+[[gnu::cold, gnu::noinline]] bool DrawSwitchFill(unsigned id, bool value);
+template <typename F>
+[[gnu::cold, gnu::noinline]] bool DrawSwitchAsk(unsigned id, F value) {
+  return DrawSwitchFill(id, value());
 }
 // pgr4-nx (2026-12-09, A/B 548): a latched switch read through the table at its hot sites: the table's answer, else
 // value (read as before) kept for the half. Only for answers fixed within an A/B half (a key, a latched struct's field,
 // the GPU round's or the host batch's answer, which AbApply makes again before it clears the table); one with an A/B
 // dependence only where the render thread reads it.
+// (Port 1420: a byte is 0, 1 or 2, so bit 1 alone says "on", one test and branch; "not asked yet" is looked at after it, and
+// what asks is a cold call.)
 template <typename F>
-[[gnu::always_inline]] inline bool DrawSwitchValue(unsigned id, F &&value) {
-  if (const uint8_t v = g_draw_switches.v[id])
-    return v == 2;
-  return DrawSwitchFill(id, value());
+[[gnu::always_inline]] inline bool DrawSwitchValue(unsigned id, F value) {
+  const uint8_t v = g_draw_switches.v[id];
+  if (v & 2)
+    return true;
+  if (v) [[likely]]
+    return false;
+  return DrawSwitchAsk(id, value);
 }
 // A local switch static of a hot function from the table (A/B 547): NAME = RENUT_DRAW_SWITCH_LOCAL(id, expression).
 #define RENUT_DRAW_SWITCH_LOCAL(id, expr)                                             \
-  [] {                                                                                \
-    if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])          \
-      return renut_ds_ == 2;                                                          \
+  ::banjo::renut_gpu::DrawSwitchValue(id, [] {                                        \
     static const bool renut_ds_v_ = (expr);                                           \
-    return ::banjo::renut_gpu::DrawSwitchFill(id, renut_ds_v_);                       \
-  }()
+    return renut_ds_v_;                                                               \
+  })
 // A switch function's first line: its answer from the table when this half has one.
 #define RENUT_DRAW_SWITCH_KNOWN(id)                                                     \
-  if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])            \
-  return renut_ds_ == 2
+  if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id]; renut_ds_ & 2) \
+    return true;                                                                      \
+  else if (renut_ds_) [[likely]]                                                      \
+  return false
 // pgr4-nx (2026-12-09, the inlining pass; the user: inlining on purpose is allowed): a switch function as two parts:
 // NAME, always inline, the table's answer (a byte load and a compare); NAME##_slow_, cold and out of line, the
 // function's old body (its static, its fill). Whole switch functions grew past GCC's inlining limits in draw.cpp (17
@@ -381,29 +421,38 @@ template <typename F>
 #define RENUT_SWITCH_HOT(NAME, ID)                                                      \
   [[gnu::cold, gnu::noinline]] bool NAME##_slow_();                                   \
   [[gnu::always_inline]] inline bool NAME() {                                         \
-    if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[ID])           \
-      return renut_ds_ == 2;                                                           \
+    const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[ID];              \
+    if (renut_ds_ & 2)                                                                \
+      return true;                                                                    \
+    if (renut_ds_) [[likely]]                                                         \
+      return false;                                                                   \
     return NAME##_slow_();                                                            \
   }
-// Port 659 (the base's hardening of pgr4-nx's third round): one key for its seven exact keeps that came with an in-run
+// Port 659 (the base's hardening of pgr4-nx's third round): one key for its six exact keeps that came with an in-run
 // A/B but no key: the aliased-colour call only with the depth restore (550), FastForceFields only with a window given
 // (553), the entry test's diagnostics flags only when one is configured (555), the ring run's later lines prefetched
-// (556), the fetch section's spec-line snapshot only when the section runs (561), the vertex shader's texture sampling
+// (556), the vertex shader's texture sampling
 // kept with the fast state (567), the give-back's sizes read before the draw (570). renut_draw_round3_keeps = false:
 // each as before (each still has its own A/B too). The switch table's batches, 564, 566 and 572 change only where an
 // answer is kept (the same answers), as the table of port 654 does: no key.
 RENUT_SWITCH_HOT(DrawRound3KeepsOn, kDsRound3Keeps)
-[[gnu::cold, gnu::noinline]] void LatchTuning();
 // banjo-nx (2026-10-19, render-thread proposal 11): always inline (it was emitted out of line and called 7 times a draw).
 // banjo-nx (2026-10-27, render thread night): a plain load of the flag, not a load-acquire: an LDAR at each of the
 // switches a draw reads kept the A57 from starting the draw's later loads early (0.3-0.4 % of the render thread at
 // each site in the setters2 console profile). The values come from the configuration only, the render thread latches
 // them as it starts (OnRenderThreadStart), before any draw; a thread that finds the flag unset latches them itself.
-[[gnu::always_inline]] inline const Latched &Latch() {
-  if (!g_latched.ready) [[unlikely]]
-    LatchTuning();
-  return g_latched;
-}
+// Port 1441: nothing to test here: the switch that is read does it (struct Latched).
+[[gnu::always_inline]] inline const Latched &Latch() { return g_latched; }
+// Port 1444 (host code round, 2026-12-27): a count of the 10 s report made at a draw, a bind, a resolve or a kick: skipped in line
+// where nothing reads it (Latch().counts: banjo_renut_draw_counts, and the report's lines logged at all), as CountSharedConstants
+// and its like are since batch #4 (2026-11-20). These were a call each, with its loads and stores, in a release too. The body
+// asks once more (counts not latched yet: MaybeOn).
+#define RENUT_COUNTED(NAME, PARAMS, ARGS)              \
+  [[gnu::cold, gnu::noinline]] void NAME##Now PARAMS;  \
+  [[gnu::always_inline]] inline void NAME PARAMS {     \
+    if (Latch().counts.MaybeOn()) [[unlikely]]         \
+      NAME##Now ARGS;                                  \
+  }
 
 // A relative path from a key (renut_pipeline_list) next to the executable rather than in the working directory, which
 // the Switch's loader does not promise to be the NRO's folder (banjo-nx's own caches live there too).
@@ -412,7 +461,7 @@ std::filesystem::path NextToExecutable(const std::string &path);
 // Starts 'fn' on a thread that is never joined: a std::thread elsewhere, a pthread with 'stack_bytes' of stack on the
 // Switch (std::thread::detach throws there, and std::thread cannot choose its stack). Port 680 (prototype-nx,
 // renut_thread_start_fallback): false when no thread could be made on the Switch (logged, never a throw); a caller whose
-// thread is a helper (`optional`, which no caller passes yet) goes on without it; any other caller gets the old
+// thread is a helper (`optional`: the pipeline list's writer, port 1261) goes on without it; any other caller gets the old
 // std::thread fallback after the retries and the libnx attempt, so a missing essential thread never goes unnoticed.
 bool StartLongLivedThread(void (*fn)(), size_t stack_bytes, bool optional = false);
 
@@ -422,6 +471,7 @@ bool StartLongLivedThread(void (*fn)(), size_t stack_bytes, bool optional = fals
 void NameHostThread(const char *name);
 // On the render thread, as it starts (backend/render_thread.cpp).
 void OnRenderThreadStart();
+void OnDirectStart();  // port 1800: in its place without a render thread
 // ssasr-nx (2026-11-27, the thread batch T1): on the submit worker, as it starts: the render thread's priority, pinned
 // to 'core' (ssasr_submit_worker_core; -1: not pinned).
 void OnSubmitWorkerStart(int32_t core);
@@ -471,10 +521,11 @@ inline void CountCards(uint64_t bytes, bool clean) {
 void CountCardsMissed(uint64_t bytes);
 // banjo-nx (2026-10-23, batch 6, banjo_renut_kick_reuse): an earlier kick's fetch copy (kind 0) or converted stream (1)
 // of this frame drawn again instead of a new one; kind 2: verify mode found its bytes stale (not used).
-void CountKickReuse(int kind, uint64_t bytes);
+RENUT_COUNTED(CountKickReuse, (int kind, uint64_t bytes), (kind, bytes))
 // banjo-nx (2026-10-19, render-thread proposal 1): texture checks answered by the cards (bytes not hashed), hashed,
 // dynamic re-uploads not made, and (verify mode) textures changed under clean cards.
-void CountTextureCards(uint64_t bytes, int what);
+RENUT_COUNTED(CountTextureCards, (uint64_t bytes, int what), (bytes, what))
+RENUT_COUNTED(CountTextureCardsClean, (uint64_t textures, uint64_t bytes), (textures, bytes))  // port 1613: 'what' 0 of several
 // banjo_renut_capture_pool: draw captures from a pool (backend/queued.cpp).
 [[gnu::always_inline]] inline bool CapturePoolOn() { return Latch().capture_pool && g_ab_off_plain != 5; }
 // banjo_renut_neon_swap (ARM): the vertex conversion's byte swaps 16 bytes at a time (render/vertex_format.cpp).
@@ -509,14 +560,14 @@ extern uint64_t g_ab_draws;
 // enhancement but the exact rule: no master switch. Counted for the [renut] report: checks, bytes hashed, stale copies
 // caught (and, with the key off, the ones Renut's background check found after the fact).
 [[gnu::always_inline]] inline bool ExactStreamsOn() { return Latch().exact_streams && g_ab_off_plain != 6; }
-void CountExactCheck(uint64_t bytes, bool stale, bool repeat_in_frame);
-void CountKick();        // a KickOff reached the render thread (FlushVertexFillsLocked)
-void CountDrawKind(bool depth_only, bool depth_only_plain, bool writes_nothing, bool partial_mask);  // package 28
+RENUT_COUNTED(CountExactCheck, (uint64_t bytes, bool stale, bool repeat_in_frame), (bytes, stale, repeat_in_frame))
+RENUT_COUNTED(CountKick, (), ())        // a KickOff reached the render thread (FlushVertexFillsLocked)
+RENUT_COUNTED(CountDrawKind, (bool depth_only, bool depth_only_plain, bool writes_nothing, bool partial_mask), (depth_only, depth_only_plain, writes_nothing, partial_mask))  // package 28
 // blur-nx (2026-11-13, #47 of Blur's docs/cpu-near-exact-50-1113.md): a draw's shaders that index their float
 // constants (their masks hold every register: all of them uploaded), and the registers the others upload.
-void CountConstantUse(bool vs_indexed, bool ps_indexed, uint32_t registers);
-void CountExactMemoHit(uint64_t bytes);  // a check answered by the interval memo (no bytes read)
-void CountFenceQuery();  // the game asked whether a fence is done (BlockOnFence / IsFencePending)
+RENUT_COUNTED(CountConstantUse, (bool vs_indexed, bool ps_indexed, uint32_t registers), (vs_indexed, ps_indexed, registers))
+RENUT_COUNTED(CountExactMemoHit, (uint64_t bytes), (bytes))  // a check answered by the interval memo (no bytes read)
+RENUT_COUNTED(CountFenceQuery, (), ())  // the game asked whether a fence is done (BlockOnFence / IsFencePending)
 void CountLateStale(uint64_t copies);
 // banjo_renut_stream_cache_pressure (2026-10-23): copies refused at the stream cache's cap, and the bytes the pressure
 // pass dropped (render/draw.cpp, every 60 frames).
@@ -589,7 +640,7 @@ void ControlNvkLocked();
 // banjo_gpu_depth_only under Renut's renderer (package 28): depth-only draws without their pixel shader
 // (DrawsWithoutPixelShader in render/draw.cpp). In-run A/B target 11. Counted for the [renut] report.
 [[gnu::always_inline]] inline bool DepthOnlyOn() { return Latch().depth_only && g_ab_off_plain != 11; }
-void CountDepthOnly();
+RENUT_COUNTED(CountDepthOnly, (), ())
 // banjo_gpu_output_trim under Renut's renderer (package 28; Vulkan): the colour channels a pipeline never uses are 0
 // from the pixel shader's exits on (OutputTrimMask in render/pipeline.cpp, banjoTrim in shader_common.h). A/B 12.
 [[gnu::always_inline]] inline bool OutputTrimOn() { return Latch().output_trim && g_ab_off_plain != 12; }
@@ -617,7 +668,8 @@ extern std::atomic<uint64_t> g_words_viewed, g_words_copied;
 [[gnu::always_inline]] inline bool DepthResolveSkipUnreadOn() {
   return Latch().depth_resolve_skip_unread && g_ab_off_plain != 156;
 }
-void CountDepthResolveSkip(int what);
+bool DepthResolveSkipUnread1xOn();  // port 1075 (nfsmw-nx): the same for single-sampled targets, off
+RENUT_COUNTED(CountDepthResolveSkip, (int what), (what))
 // banjo_deko3d_draw_resolves (2026-10-18): colour resolves drawn instead of copied on deko3d.
 [[gnu::always_inline]] inline bool DrawResolvesOn() { return Latch().draw_resolves; }
 // 2026-10-18, a census: binds of a depth resolve's float (R32F) target, not its words. banjo-nx (2026-11-20, batch #31):
@@ -638,7 +690,7 @@ bool Deko3DStripRestartOn();
 bool Deko3DGpuRegionOn();  // banjo-nx (2026-10-28, h10): banjo_deko3d_gpu_region
 // banjo_deko3d_barrier_merge / _lean (2026-10-19, GPU): fewer pipeline drains and texture cache invalidations.
 bool Deko3DBarrierMergeOn();
-bool Deko3DBarrierLeanOn();
+[[gnu::always_inline]] inline bool Deko3DBarrierLeanOn() { return REXCVAR_GET(banjo_deko3d_barrier_lean); }
 bool DepthWriteAfterReadIdleOn();  // port 587 (ds2-nx 4a53af4): ds2_depth_write_after_read_idle
 bool Deko3DVtxDedupeOn();  // banjo-nx (2026-10-26)
 bool Deko3DTextureSkipOn();  // banjo-nx (2026-10-27)
@@ -673,16 +725,37 @@ bool LightBranchOn();
 bool SkinOnceOn();
 // banjo_deko3d_eager_kicks (2026-10-20, input latency A/B): kick lists of 100 draws, up to 6 a frame, each submitted at
 // its own kick (backend/video.cpp KickLocked); false in the off half of the in-run A/B (target 18).
-bool EagerKicksOn();
-bool ProgressiveSubmitOn();  // port 164 (banjo_deko3d_progressive_submit)
+// Port 1699 (host code round, 2026-12-27): in line, both are asked at a kick (8 to 20 a frame), each on a line of code of its own.
+[[gnu::always_inline]] inline bool EagerKicksOn() { return REXCVAR_GET(banjo_deko3d_eager_kicks) && g_ab_off_plain != 18; }
+[[gnu::always_inline]] inline bool ProgressiveSubmitOn() { return REXCVAR_GET(banjo_deko3d_progressive_submit); }  // port 164 (kInitOnly)
 // banjo_renut_smaa (2026-10-21): SMAA on the final composite (render/smaa.cpp); false in the off half of the in-run A/B
 // (target 19). Its preset (1 medium, 2 high), luma threshold and the composite's pixel shaders (hex, comma separated).
-bool SmaaOn();
 // pgr4-nx (2026-12-11): each console mode's anti-aliasing (renut_aa_handheld / _docked: Off, SMAA, FXAA; unset: SMAA's
 // keys), worked out once a frame with the console's mode (NoteConsoleMode). SmaaOn and FxaaOn answer from it.
-constexpr int32_t kAaOff = 0, kAaSmaa = 1, kAaFxaa = 2;
-int32_t AaMode();
-bool FxaaOn();  // FXAA on the final composite (render/fxaa.cpp)
+constexpr int32_t kAaOff = 0, kAaSmaa = 1, kAaFxaa = 2, kAaTaa = 3, kAaCmaa2 = 4;  // (3: port 1866; 4: port 2060)
+extern std::atomic<int32_t> g_bench_aa, g_aa_mode;  // the bench cycle's (-1: none), the frame's (-1: before the first)
+int32_t AaModeAsked();
+inline int32_t AaMode() {  // port 1446: in line, with SmaaOn and FxaaOn (asked at every composite and resolve)
+  if (const int32_t b = g_bench_aa.load(std::memory_order_relaxed); b >= 0) [[unlikely]]
+    return b;  // renut_diag_bench_cycle
+  if (const int32_t m = g_aa_mode.load(std::memory_order_relaxed); m >= 0) [[likely]]
+    return m;
+  return AaModeAsked();
+}
+inline bool FxaaOn() { return AaMode() == kAaFxaa; }  // FXAA on the final composite (render/fxaa.cpp)
+// SMAA: pgr4-nx (2026-12-11): from the per-frame anti-aliasing mode (renut_aa_*; SMAA's keys where those are unset).
+// Port 2060 (CMAA2; render/cmaa2.cpp): it runs where SMAA does and by its rules (in place, on the composite, before the upscale), and SMAA stands in where it
+// cannot: what asks for SMAA means either. Cmaa2Chosen: which of the two. (In-run A/B 1360: no anti-aliasing in the off half.)
+inline bool Cmaa2Chosen() { return AaMode() == kAaCmaa2; }
+inline bool SmaaOn() {
+  const int32_t mode = AaMode();
+  return (mode == kAaSmaa && g_ab_off_plain != 19) || (mode == kAaCmaa2 && g_ab_off_plain != 1360);
+}
+// Port 1866 (TAA; render/taa.cpp): the choice, and whether it runs (in-run A/B 1028: no anti-aliasing in the off half). TaaSmaaElse: SMAA stands
+// in where it cannot (renut_taa_smaa_else).
+inline bool TaaChosen() { return AaMode() == kAaTaa; }
+inline bool TaaOn() { return TaaChosen() && g_ab_off_plain != 1028; }
+bool TaaSmaaElse();
 // pgr4-nx (2026-12-11, renut_fxaa_fused): FXAA folded into the bilinear upscale (render/ui_scale.cpp).
 bool FxaaFusedOn();
 // pgr4-nx (2026-12-11, renut_smaa_fused): SMAA's blend folded into the bilinear upscale (render/ui_scale.cpp).
@@ -718,12 +791,12 @@ std::string SmaaAfterPsList();
 // The user (2026-12-18, Katamari): banjo_renut_composite_after_ps's pairs and banjo_renut_ui_follow_ps's list.
 std::string CompositeAfterPsList();
 std::string UiFollowPsList();
-int32_t CompositeMinWidth();  // port 821: banjo_renut_composite_min_width
+[[gnu::always_inline]] inline int32_t CompositeMinWidth() { return REXCVAR_GET(banjo_renut_composite_min_width); }  // port 821: banjo_renut_composite_min_width
 std::string SmaaAlsoAfterPsList();  // ssasr-nx (2026-12-01): banjo_renut_smaa_also_after_ps
 int32_t SmaaCompareSeconds();  // banjo_renut_diag_smaa_compare_s
 void CountSkinOnce(uint32_t kind);
 // 2026-10-20: a texture bind whose fetch constant has an exponent adjust (not applied by Renut).
-void CountExpAdjust(int adjust);
+RENUT_COUNTED(CountExpAdjust, (int adjust), (adjust))
 // A write that missed an entry of the same shader and size: bit 0 vertex data, 1 bone data, 2 indices, 3 first
 // vertex, 4 shared constants differed.
 void CountSkinMiss(uint32_t fields);
@@ -734,36 +807,38 @@ bool NullPsOn();
 bool DeviceSwizzleOn();
 // banjo_deko3d_latency_trim (2026-10-20, input latency): hold the render thread after a present until the GPU has
 // finished all but the frame's last part (backend/video.cpp).
-bool LatencyTrimOn();
+[[gnu::always_inline]] inline bool LatencyTrimOn() { return REXCVAR_GET(banjo_deko3d_latency_trim); }
 // Counts a bind through the device's swizzle in frame 'frame' (the periodic report's "[flash] device swizzle" line).
-void CountDeviceSwizzle(uint32_t frame);
+RENUT_COUNTED(CountDeviceSwizzle, (uint32_t frame), (frame))
 // Counts a bind whose texture header describes the same data as the device fetch constant but differs in the
 // masked dwords set in 'dwords' (bit i = dword i): the "[flash] header vs device" line.
-void CountHeaderDescDiffer(uint32_t dwords);
+RENUT_COUNTED(CountHeaderDescDiffer, (uint32_t dwords), (dwords))
 // banjo_renut_fur_shells (2026-10-20, NOT exact): 1 every fur shell drawn; N every Nth of a mesh's run of shells.
-uint32_t FurShellEvery();
+[[gnu::always_inline]] inline uint32_t FurShellEvery() { return uint32_t(REXCVAR_GET(banjo_renut_fur_shells)); }
 // banjo_renut_portrait_fur_shells: the same for targets of 128 x 128 or less (the dialogue portrait).
-uint32_t PortraitFurShellEvery();
+[[gnu::always_inline]] inline uint32_t PortraitFurShellEvery() { return uint32_t(REXCVAR_GET(banjo_renut_portrait_fur_shells)); }
 // banjo_renut_fur_shells_percent (2026-10-21, NOT exact): the share of each fur part's shells drawn (100 = all).
-uint32_t FurShellPercent();
+[[gnu::always_inline]] inline uint32_t FurShellPercent() { return uint32_t(REXCVAR_GET(banjo_renut_fur_shells_percent)); }
 // banjo_renut_portrait_fur_shells_percent / banjo_renut_portrait_msaa_samples (2026-10-21, NOT exact): the dialogue
 // portrait (targets of 128 x 128 or less): its fur shells' share (100 = as the rest) and its MSAA samples (0 = the
 // game's, 1 = none, 2 = 2x).
-uint32_t PortraitFurShellPercent();
+[[gnu::always_inline]] inline uint32_t PortraitFurShellPercent() { return uint32_t(REXCVAR_GET(banjo_renut_portrait_fur_shells_percent)); }
 uint32_t PortraitMsaaSamples();
-// msaa_level (2026-11-02, katamari-nx, the player's setting): the most samples any target gets: 4 (the game's), 2 or 1.
+// msaa_level (2026-11-02, katamari-nx, the player's setting): the most samples any target gets: 4 (the game's), 2 or 1;
+// 8 (port 1974): every target the game makes with MSAA gets eight.
 uint32_t MsaaLevel();
-void CountFurShell(bool drawn);
+RENUT_COUNTED(CountFurShell, (bool drawn), (drawn))
 // banjo-nx (2026-10-23): banjo_renut_chain_reuse's answer for one draw (what: 0 targets, 1 textures, 2 viewport,
 // 3 pipeline key, 4 pipeline), for the "[renut] chain reuse" line.
 void CountChainReuse(int what, bool reused);
 // banjo-nx (2026-10-26): many answers at once ([what][0] draws, [what][1] reused), from the render thread's own counts.
-void CountChainReuseN(const uint64_t counts[5][2]);
+RENUT_COUNTED(CountChainReuseN, (const uint64_t counts[5][2]), (counts))
 // uam's banjo flags (banjo_deko3d_uam_prmt, banjo_deko3d_uam_gvn, banjo_deko3d_uam_uniform_branches,
 // banjo_deko3d_uam_wide_rows); 1471 by default.
 unsigned Deko3DUamFlags();
 // Port 794: uam's second word of switches (1: dFdy as Mesa had it, renut_deko3d_uam_dfdy_exact = false; 4: no colour-output
-// check, renut_deko3d_uam_final_check = false); 0 by default.
+// check, renut_deko3d_uam_final_check = false; 8 to 512, 2048 and 4096: ports 1203, 1204, 1208 and 1209 undone; 1024: port 1205
+// on); 0 by default.
 unsigned Deko3DUamFlags2();
 // banjo_background_compile_core / banjo_deko3d_compile_priority (2026-10-18): the uam thread's core and priority.
 int Deko3DCompileCore();
@@ -782,6 +857,8 @@ void CountSmaa();  // banjo_renut_smaa: a frame done
 int32_t RenderHeightHandheld();
 int32_t RenderHeightDocked();
 int32_t DisplayHeightDocked();
+bool ShrinksPlain(int32_t lines, int32_t display);  // port 1997 (renut_shrink_plain): an image of 'lines' for a display of 'display' is made smaller by the linear pass
+bool PictureShrinksPlain();                         // so is the console's mode's fixed resolution, as set
 int UpscaleFilter();
 // pgr4-nx (2026-12-11, renut_diag_bench_cycle): at each GPU profile report, the next phase after N reports (render
 // thread); the current phase's text, "" when off (the report line names it).
@@ -791,12 +868,12 @@ bool HostMipsOn();  // banjo_renut_host_mips (read at start)
 void CountUiUpscale(bool scaled);
 // A UI depth target filled (true), or a draw that kept a depth target smaller than its colour target (false).
 void CountUiDepth(bool filled);
-// 2026-10-20 (the Renut CPU port from sa2-nx): where the render thread's draws come from: 0 immediate (a whole device
-// copy queued by the game thread), 1 replayed from a recorded command buffer (device deltas).
-// pgr4-nx (2026-12-09, the inlining pass): inline (a 28-byte call, 0.19 % of PGR4's line-bench render thread in e95).
-extern std::atomic<uint64_t> g_draw_source[2];
-inline void CountDrawSource(int source, uint64_t draws = 1) {
-  g_draw_source[source].store(g_draw_source[source].load(std::memory_order_relaxed) + draws, std::memory_order_relaxed);
+// 2026-10-20 (the Renut CPU port from sa2-nx): where the render thread's draws come from: immediate (a whole device
+// copy queued by the game thread: render/draw.h CountImmediateDraw since port 1814), or replayed from a recorded command
+// buffer (device deltas): these.
+extern std::atomic<uint64_t> g_draws_replayed;
+inline void CountReplayedDraws(uint64_t draws) {
+  g_draws_replayed.store(g_draws_replayed.load(std::memory_order_relaxed) + draws, std::memory_order_relaxed);
 }
 // banjo_renut_resolve_skip (2026-10-19): a resolve whose source and destination are as at the same resolve before is
 // not done again (render/draw.cpp ResolveStateLocked); counted per kind.
@@ -804,9 +881,9 @@ inline void CountDrawSource(int source, uint64_t draws = 1) {
 // banjo_renut_depth_words_lazy (2026-10-19): depth resolve words only where read; counted 0 a resolve without them,
 // 1 written late, 2 read stale (the source had changed).
 [[gnu::always_inline]] inline bool DepthWordsLazyOn() { return Latch().depth_words_lazy; }
-void CountLazyWords(int what);
+RENUT_COUNTED(CountLazyWords, (int what), (what))
 // 2026-10-20: a draw's fetch data checked for the 16-byte alignment the aw4 shader pass relies on.
-void CountFetchAlignment(bool aligned);
+RENUT_COUNTED(CountFetchAlignment, (bool aligned), (aligned))
 // banjo_deko3d_depth_handover (2026-10-19, GPU): depth resolves left in their target's image (render/draw.cpp, "Depth
 // hand-over"). Counted: 0 resolves handed over, 1 binds of a target's image, 2 images taken at a whole clear,
 // 3 resolves done after all (the target bound or gone, or the destination needed in its texture), 4 of them from a
@@ -839,10 +916,10 @@ void CountFetchAlignment(bool aligned);
 [[gnu::always_inline]] inline bool GammaUploadOnceOn() { return Latch().gamma_upload_once; }
 // The colour hand-over's counts, as CountHandOver's: 0 not drawn, 1 binds of an image, 2 taken at a whole clear, 3 drawn after
 // all, 4 of them from a taken image, 5 lost, 7 drawn for a draw writing the target, 8 for a draw sampling it, 9 other.
-void CountColorHandOver(int what);
+RENUT_COUNTED(CountColorHandOver, (int what), (what))
 // Why a colour resolve was drawn: 0 smaller than the target, into a texture of another size; 1 part of a target into a
 // texture of its size; 2 whole, but the texture is another size or scale; 3 the texture has levels; 4 format or kind.
-void CountColorNotLeft(int why);
+RENUT_COUNTED(CountColorNotLeft, (int why), (why))
 // banjo_deko3d_depth24 (2026-10-19, GPU): D24S8 depth targets as 24-bit unorm (render/format.cpp).
 [[gnu::always_inline]] inline bool Depth24On() { return Latch().depth24; }
 // banjo_deko3d_push_constants (2026-10-19, render-thread proposals 2 and 5): the float constants and SharedConstants
@@ -856,7 +933,7 @@ void CountColorNotLeft(int why);
 // banjo_late_input (2026-10-19, input latency): backend/render_thread.cpp.
 [[gnu::always_inline]] inline bool LateInputOn() { return Latch().late_input; }
 [[gnu::always_inline]] inline bool RingCleanerOn() { return Latch().ring_cleaner; }
-void CountKickSubmit(int what);
+RENUT_COUNTED(CountKickSubmit, (int what), (what))
 [[gnu::always_inline]] inline bool PushConstantsVerifyOn() {  // pgr4-nx (A/B 548)
   return DrawSwitchValue(kDsPushConstantsVerify, [] { return Latch().push_constants_verify; });
 }
@@ -868,20 +945,29 @@ extern std::atomic<uint64_t> g_pushed[4];
   g_pushed[what].store(g_pushed[what].load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
 }
 // banjo-nx (2026-10-19, render-thread proposal 23): upload ring bytes cleaned at the submits.
-void CountRingPublished(uint64_t bytes);
-void CountHandOver(int what);
-void CountSkippedResolve(bool depth);
+RENUT_COUNTED(CountRingPublished, (uint64_t bytes), (bytes))
+RENUT_COUNTED(CountHandOver, (int what), (what))
+RENUT_COUNTED(CountSkippedResolve, (bool depth), (depth))
 // banjo_renut_cache_save_quiet (package 28): a pipeline was built (render/pipeline.cpp Build, any thread).
 void NotePipelineBuilt();
 // banjo_gpu_tess_grid under Renut's renderer (package 27): tessellated draws indexed by grid vertex, so the vertex
 // shader runs once per grid vertex instead of once per triangle corner (TessellationGridFor in render/draw.cpp). In-run
 // A/B target 9. Counted: corners drawn and grid vertices, for the [renut] report.
 [[gnu::always_inline]] inline bool TessGridOn() { return Latch().tess_grid && g_ab_off_plain != 9; }
-void CountTessGrid(uint64_t corners, uint64_t vertices);
+RENUT_COUNTED(CountTessGrid, (uint64_t corners, uint64_t vertices), (corners, vertices))
 enum class BoolSpecEvent { kDraw, kGeneric, kBuilt };
-void CountBoolSpec(BoolSpecEvent event);
+RENUT_COUNTED(CountBoolSpec, (BoolSpecEvent event), (event))
 void ReportNvk();
-void BeforePipelineBind(plume::RenderPipeline *pipeline);
+#if REX_PLATFORM_SWITCH
+extern bool g_nvk_preload;
+void PreloadPipeline(plume::RenderPipeline *pipeline);
+#endif
+inline void BeforePipelineBind([[maybe_unused]] plume::RenderPipeline *pipeline) {  // port 1446: one test a bind
+#if REX_PLATFORM_SWITCH
+  if (g_nvk_preload) [[unlikely]]
+    PreloadPipeline(pipeline);
+#endif
+}
 // banjo_renut_diag_poison_slots (a test): a descriptor slot given back points at a magenta texture instead of the null
 // one, so a draw that still samples a released texture shows magenta in the captures (backend/video.cpp).
 [[gnu::always_inline]] inline bool PoisonSlotsOn() { return Latch().poison_slots; }
@@ -902,7 +988,7 @@ void BeforeDeviceDestroyed();
 // target, its part switched off and on every banjo_renut_ab_s seconds and the two halves' figures in a
 // "[renut A/B]" line. Targets: 1 precise barriers, 2 the render thread's pin to banjo_ring_core (the Switch),
 // 3 SharedConstants reuse, 4 the push constant skip, 5 the capture pool, 6 banjo_renut_exact_streams (its cost).
-void StatsGameFrame();                     // a D3DDevice_Swap (game thread)
+void StatsGameFrame(std::chrono::steady_clock::time_point now);  // a D3DDevice_Swap (game thread); port 1691: when it came
 void StatsRenderThreadFrame(double busy_ms);  // the render thread's frame (render thread)
 void StatsGpuFrame(double ms);             // a frame's GPU time
 

@@ -71,6 +71,9 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from named_functions import Copies  # noqa: E402
+
 # ---------------------------------------------------------------------------------------------------------------------------
 # The tree: every file read once, every edit works on the text in memory, the changed files written at the end
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -103,6 +106,7 @@ class Tree:
         self._orig = {}
         self._cur = {}
         self._journal = None
+        self._names = Copies(self.gen)  # the edits know a function by sub_<address>: a hot copy is in memory with the addresses, on disk with the names
 
     def hot(self, pattern):
         """The hot copies' files, in the order the batch's scripts walked them."""
@@ -115,6 +119,8 @@ class Tree:
         if path not in self._cur:
             with open(path, encoding='utf-8', newline='') as f:
                 s = f.read()
+            if os.path.basename(os.path.dirname(path)) == 'hot':
+                s = self._names.by_address(s.encode('utf-8')).decode('utf-8')
             self._orig[path] = s
             self._cur[path] = s
         return self._cur[path]
@@ -141,12 +147,16 @@ class Tree:
             self._cur[path] = old
         self._journal = None
 
+    def on_disk(self, path):
+        """The file's text as flush() writes it."""
+        return self._names.by_name(self.raw(path).encode('utf-8'))
+
     def flush(self):
         n = 0
         for path, s in self._cur.items():
             if s != self._orig[path]:
-                with open(path, 'w', encoding='utf-8', newline='') as f:
-                    f.write(s)
+                with open(path, 'wb') as f:
+                    f.write(self.on_disk(path))
                 n += 1
         return n
 
@@ -1512,6 +1522,17 @@ def i380_site_word_key_low(t):
     return n
 
 
+def sdk_anchor_on_a_page():
+    """Port 1041: does the sdk's definition of RexSiteAnchor (sdk/src/system/function_dispatcher.cpp) start on a page?"""
+    path = os.path.join(os.environ.get('REXSDK_DIR') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'sdk'),
+                        'src', 'system', 'function_dispatcher.cpp')
+    try:
+        text = open(path, encoding='utf-8').read()
+    except OSError:
+        return False
+    return bool(re.search(r'__attribute__\(\([^;{]*\baligned\(4096\)[^;{]*\)\)\s*void RexSiteAnchor\(PPCContext& ctx, uint8_t\* base\) \{', text))
+
+
 @edit(381, 'i381_anchor_page', 'RexSiteAnchor on a page of its own, the function address by one adrp')
 def i381_anchor_page(t):
     """RexSiteAnchor on a page of its own and the function address made as `adrp page + offset` (one instruction) instead of
@@ -1528,8 +1549,10 @@ def i381_anchor_page(t):
     head, s, tail = sp
     anchor_old = '#if defined(REX_INDIRECT_SHARED)\n[[gnu::noinline, gnu::used]] inline void RexSiteAnchor(PPCContext& ctx, uint8_t* base) {'
     if anchor_old not in head:
-        log('i381: RexSiteAnchor not found in the pch, skipped')
-        return 0
+        # Port 1041: the pch only declares it; the program's one definition is the sdk's, which has to be on a page of its own.
+        if 'extern "C" __attribute__((visibility("hidden"))) void RexSiteAnchor(' not in head or not sdk_anchor_on_a_page():
+            log('i381: no page-aligned RexSiteAnchor in the pch or the sdk, skipped')
+            return 0
     head = head.replace(anchor_old, '#if defined(REX_INDIRECT_SHARED)\n[[gnu::noinline, gnu::used, gnu::aligned(4096)]] inline void RexSiteAnchor(PPCContext& ctx, uint8_t* base) {', 1)
     old = '[[gnu::always_inline]] static inline PPCFunc* rex_word_function_(uint64_t word) {'
     n = s.count('(intptr_t)&RexSiteAnchor +')
@@ -1887,6 +1910,8 @@ def _trail_pch(t):
     if 'rex_pf_trail2_' in s:
         return True
     a = '#define REX_PF_TRAIL(ea, site, ...) rex_pf_trail_(ctx, (u32)(ea) >> 6)\n'
+    if s.count(a) == 0:  # (port 1850: with rules on trial the entry has their mark; a visit on trial, `.., 1)`, is not merged)
+        a = a.replace(')\n', ' | REX_PF_TRIAL_(__VA_ARGS__))\n')
     b = '#define REX_PF_TRAIL(ea, site, ...) ((void)0)\n'
     if s.count(a) != 1 or s.count(b) != 1:
         return False
@@ -2224,7 +2249,7 @@ def _digest(t):
     h = hashlib.sha256()
     for p in [t.pch] + t.hot('*.h'):
         if os.path.isfile(p):
-            h.update(os.path.basename(p).encode() + b'\0' + t.raw(p).encode('utf-8') + b'\0')
+            h.update(os.path.basename(p).encode() + b'\0' + t.on_disk(p) + b'\0')
     return h.hexdigest()
 
 

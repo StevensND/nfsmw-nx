@@ -61,16 +61,15 @@ std::string Report(double seconds);
 
 namespace ssasr::host50 {
 
-Switches g_switches;
-std::atomic<bool> g_ready{false};
+constinit Switches g_switches;
 std::atomic<uint64_t> g_count[kCountCount];
 std::atomic<bool> g_marks_failed{false};
 
 void LatchSwitches() {
-  Switches s;
+  bool s_on[kItems] = {};
   const bool all = REXCVAR_GET(ssasr_renut_host50);
   for (int i = 1; i < kItems; ++i)
-    s.on[i] = all;
+    s_on[i] = all;
   const std::string off = REXCVAR_GET(ssasr_renut_host50_off);
   for (size_t at = 0; at < off.size();) {
     char *end = nullptr;
@@ -80,18 +79,24 @@ void LatchSwitches() {
       continue;
     }
     if (v > 0 && v < kItems)
-      s.on[v] = false;
+      s_on[v] = false;
     at = size_t(end - off.c_str());
   }
-  s.verify = REXCVAR_GET(ssasr_renut_host50_verify);
-  s.census = REXCVAR_GET(ssasr_renut_host50_census);
-  s.mark_check = REXCVAR_GET(ssasr_renut_host50_mark_check);
+  const bool census = REXCVAR_GET(ssasr_renut_host50_census);
+  const int mark_check = REXCVAR_GET(ssasr_renut_host50_mark_check);
 #if defined(__SWITCH__) && !defined(RENUT_DIAG_CENSUS_OFF)
   // H27 (only in a census build: a shipping one compiles the census out, and its report with it)
-  ssasr_alloc_census::g_on.store(s.census, std::memory_order_relaxed);
+  ssasr_alloc_census::g_on.store(census, std::memory_order_relaxed);
 #endif
-  g_switches = s;
-  g_ready.store(true, std::memory_order_release);
+  // Port 1441: the values are complete before the first byte is written: a reader between two writes gets a switch's
+  // value or its 0 (then it latches the same values itself).
+  g_switches.mark_check = mark_check;
+  std::atomic_thread_fence(std::memory_order_release);
+  for (int i = 0; i < kItems; ++i)
+    g_switches.on[i] = s_on[i];
+  g_switches.verify = REXCVAR_GET(ssasr_renut_host50_verify);
+  g_switches.census = census;
+  g_switches.marks_checked = mark_check > 0;
 }
 
 
@@ -157,7 +162,7 @@ void NoteTags(uint64_t states, uint64_t fetch, uint64_t misc, uint64_t unmarked_
 namespace {
 // The census's N13 part: the deltas with a tag, then the bits by count (word.bit), each with the chunks seen (the
 // chunk sets are cumulative: kept from the start).
-std::string TagReport() {
+[[gnu::cold]] std::string TagReport() {
   const uint64_t with = g_tag_deltas.exchange(0, std::memory_order_relaxed);
   const uint64_t without = g_tag_free.exchange(0, std::memory_order_relaxed);
   uint64_t n[192];
@@ -187,7 +192,7 @@ std::string TagReport() {
 }
 }  // namespace
 
-std::string Report(double seconds) {
+[[gnu::cold]] std::string Report(double seconds) {
   if (!CensusOn() || seconds <= 0.0)
     return {};
   uint64_t c[kCountCount];

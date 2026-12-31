@@ -16,7 +16,10 @@
 #include <vector>
 
 #include <fmt/format.h>  // blur-nx (2026-11-13): WaitReport
+#include <rex/cvar.h>  // tt_hitch_ms
+#include <rex/made_at_start.h>  // port 1691
 #include <rex/platform.h>
+#include <rex/sys_counters.h>  // port 1696: ReportIsWritten
 
 // Counter 0 of the console profiler: presented frames, which the Status Monitor overlay's FPS (SaltyNX) and the
 // profiler's "game N fps" are made from (sdk/src/ui/switch_perf.cpp; a stub on the PC, me_pc_stubs.cpp).
@@ -24,6 +27,12 @@ extern "C" void RexSwitchPerfCount(unsigned id);
 // asura-nx: a game frame over 45 ms, its interval in system ticks, to the stack profile's "during the hitches"
 // section (sdk/src/ui/switch_perf.cpp; only Mass Effect's native renderer reported them before; a stub on the PC).
 extern "C" void RexSwitchPerfHitch(uint64_t start, uint64_t end);
+// tabletennis-nx (2026-12-29): the length is a setting: at 60 fps a frame of 30 ms is a hitch too.
+REXCVAR_DEFINE_DOUBLE(tt_hitch_ms, 45.0, "Tabletennis",
+                      "[Switch] A game frame longer than this many ms is a hitch: the stack profile (switch_profile_stacks) lists what each "
+                      "thread did in those of its interval, under 'during the hitches'. Diagnostics. Read at start")
+    .range(17.0, 1000.0)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #if REX_PLATFORM_SWITCH
 static inline uint64_t ReadSystemTick() {
   uint64_t tick;
@@ -132,10 +141,11 @@ struct FrameSample {
   float gpu_ms = 0.0f;
 };
 constexpr int kPacingHistory = 256;
+static_assert(Snapshot::kHistory <= kPacingHistory);  // port 1691: Get() takes its frame lengths from the ring
 
 struct State {
   std::mutex mutex;
-  Snapshot snap;
+  Numbers snap;
   Clock::time_point last_frame{};
   uint64_t last_frame_tick = 0;  // asura-nx (RexSwitchPerfHitch)
   Clock::time_point window_start{};
@@ -163,10 +173,9 @@ struct State {
   int pacing_count = 0;
 };
 
-State& S() {
-  static State s;
-  return s;
-}
+// Port 1691: made with the program (no test at each use whether it is).
+rex::MadeAtStart<State> g_state;
+State& S() { return g_state; }
 
 std::atomic<uint64_t> g_game_frames{0};  // port 593: GameFrames
 
@@ -183,39 +192,40 @@ namespace renut::frame_stats {
 #endif
 
 void OnGameFrame() {
-  g_game_frames.fetch_add(1, std::memory_order_relaxed);  // port 593
+  // Port 1691 (host code round, 2026-12-27): one look at the clock for the four that want to know when this frame came. The game's
+  // frame lengths are kept once, in the pacing ring: a second list of 180 was moved along by one place at every frame (12 lines read
+  // and written), and nobody but Get() reads it.
+  const auto now = Clock::now();
 #if defined(NFSMW_MOTOR_BASE)
   ::nfsmw::contador::FotogramaJuego();  // nfsmw-nx (2026-12-09): the FPS counter, Status Monitor's, the 30 FPS guard
 #endif
-  banjo::renut_gpu::StatsGameFrame();
-  banjo::profiler::FrameBoundaryAtSwap();  // blur-nx (2026-11-18): the profiler's frame marks, for a game without Present
+  banjo::renut_gpu::StatsGameFrame(now);
+  banjo::profiler::FrameBoundaryAtSwap(now);  // blur-nx (2026-11-18): the profiler's frame marks, for a game without Present
   // culdcept-nx (2026-11-19): banjo_renderdoc_game_s's frame tick. Its only caller was N&B's appMainDraw hook
   // (renut_engine/FPS.cpp, not built since katamari-nx), so the key captured nothing; the Swap is every port's frame.
   banjo::renderdoc::GameFrame();
   State& s = S();
   std::lock_guard lock(s.mutex);
-  const auto now = Clock::now();
+  g_game_frames.store(g_game_frames.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // port 593 (under the lock)
 #if REX_PLATFORM_SWITCH
   const uint64_t now_tick = ReadSystemTick();
 #endif
   if (s.last_frame != Clock::time_point{}) {
     const double ms = std::chrono::duration<double, std::milli>(now - s.last_frame).count();
 #if REX_PLATFORM_SWITCH
-    if (s.last_frame_tick != 0 && ms > 45.0) {
+    static const double hitch_ms = REXCVAR_GET(tt_hitch_ms);
+    if (s.last_frame_tick != 0 && ms > hitch_ms) {
       RexSwitchPerfHitch(s.last_frame_tick, now_tick);
     }
 #endif
-    Snapshot& snap = s.snap;
-    if (snap.history_count < Snapshot::kHistory) {
-      snap.history[snap.history_count++] = float(ms);
-    } else {
-      std::copy(snap.history + 1, snap.history + Snapshot::kHistory, snap.history);
-      snap.history[Snapshot::kHistory - 1] = float(ms);
-    }
     s.window_worst = std::max(s.window_worst, ms);
     ++s.window_frames;
     // blur-nx (2026-11-18, the frame pacing): the frame to the histogram, and to the slowest kept (longest first).
-    s.game.Add(ms);
+    // Port 1696 (host code round, 2026-12-27): the histograms (2 KB each, a line of its own a frame) and the slowest frames are
+    // PacingReport's alone: not kept where no report is written. Here, in OnGpuFrame and in OnRenderThreadFrame.
+    const bool reports = rex::syscount::ReportIsWritten();
+    if (reports)
+      s.game.Add(ms);
     {
       FrameSample fs;
       fs.frame_ms = float(ms);
@@ -225,10 +235,10 @@ void OnGameFrame() {
       fs.render_ms = float(s.frame_render);
       fs.gpu_ms = float(s.frame_gpu);
       s.pacing_ring[s.pacing_head] = fs;
-      s.pacing_head = (s.pacing_head + 1) % kPacingHistory;
+      s.pacing_head = int(unsigned(s.pacing_head + 1) % unsigned(kPacingHistory));
       s.pacing_count = std::min(s.pacing_count + 1, kPacingHistory);
     }
-    if (s.slow_n < kSlowKept || ms > s.slow[s.slow_n - 1].ms) {
+    if (reports && (s.slow_n < kSlowKept || ms > s.slow[s.slow_n - 1].ms)) {
       SlowFrame f;
       f.ms = ms;
       f.at_s = std::chrono::duration<double>(now - s.first_frame).count();
@@ -252,9 +262,9 @@ void OnGameFrame() {
   s.game_thread = std::this_thread::get_id();
   std::fill(s.frame_wait, s.frame_wait + 4, 0.0);
   s.frame_render = s.frame_gpu = 0.0;
-  const double window = std::chrono::duration<double>(now - s.window_start).count();
-  if (window >= 1.0 && s.window_frames) {
-    Snapshot& snap = s.snap;
+  if (now - s.window_start >= std::chrono::seconds(1) && s.window_frames) [[unlikely]] {
+    const double window = std::chrono::duration<double>(now - s.window_start).count();
+    Numbers& snap = s.snap;
     snap.fps = s.window_frames / window;
     snap.frame_ms = window * 1000.0 / s.window_frames;
     snap.worst_ms = s.window_worst;
@@ -282,7 +292,8 @@ void OnGpuFrame(double ms) {
   std::lock_guard lock(s.mutex);
   s.gpu_sum += ms;
   ++s.gpu_n;
-  s.gpu.Add(ms);  // blur-nx (2026-11-18, the frame pacing)
+  if (rex::syscount::ReportIsWritten())
+    s.gpu.Add(ms);  // blur-nx (2026-11-18, the frame pacing)
   s.frame_gpu = std::max(s.frame_gpu, ms);
 }
 
@@ -299,7 +310,8 @@ void OnRenderThreadFrame(double busy_ms) {
   std::lock_guard lock(s.mutex);
   s.render_sum += busy_ms;
   ++s.render_n;
-  s.render.Add(busy_ms);  // blur-nx (2026-11-18, the frame pacing)
+  if (rex::syscount::ReportIsWritten())
+    s.render.Add(busy_ms);  // blur-nx (2026-11-18, the frame pacing)
   s.frame_render = std::max(s.frame_render, busy_ms);
 }
 
@@ -378,10 +390,21 @@ std::string PacingReport() {
   return out;
 }
 
-Snapshot Get() {
+Numbers GetNumbers() {
   State& s = S();
   std::lock_guard lock(s.mutex);
   return s.snap;
+}
+
+Snapshot Get() {
+  Snapshot out;
+  State& s = S();
+  std::lock_guard lock(s.mutex);
+  static_cast<Numbers&>(out) = s.snap;
+  out.history_count = std::min(s.pacing_count, Snapshot::kHistory);  // port 1691: the last ones of the ring, oldest first
+  int at = (s.pacing_head + kPacingHistory - out.history_count) % kPacingHistory;
+  for (int i = 0; i < out.history_count; ++i, at = (at + 1) % kPacingHistory) out.history[i] = s.pacing_ring[at].frame_ms;
+  return out;
 }
 
 PacingSnapshot GetPacingSnapshot() {

@@ -22,6 +22,7 @@
 
 #include <plume_render_interface.h>
 
+#include "renut_engine/gpu/render/draw_epochs.h"  // port 1600: g_texture_slot_dims_epoch
 #include "renut_engine/gpu/render/upload_ring.h"
 
 namespace renut::gpu {
@@ -49,7 +50,8 @@ constexpr uint32_t kPointClampSamplerSlot = 1;
 // vivapinata-nx (2026-11-03): each sampler made takes this many consecutive slots (render/textures.cpp SamplerSlotUncached), and a
 // shader may add up to 4 to a word. The words of an empty texture slot are the fixed samplers above, so the slots up to 5 are filled.
 constexpr uint32_t kSamplerVariants = 5;
-constexpr uint32_t kFirstDynamicSamplerSlot = 6;
+constexpr uint32_t kLinearBorderSamplerSlot = 6;  // port 1866: linear, 0 outside the picture (TAA's history)
+constexpr uint32_t kFirstDynamicSamplerSlot = 7;
 
 // Depth resolve outputs (shaders/host/depth_resolve.hlsli): the destination
 // texture, and the guest words for 8_8_8_8 textures over its memory.
@@ -94,6 +96,19 @@ struct FetchCopyPush {
 };
 static_assert(sizeof(FetchCopyPush) == 16);
 constexpr uint32_t kFetchCopyBuffers = 4;
+// Port 1187 (mf2_nx, renut_gpu_untile): matches GuestUntilePush in shaders/host/guest_untile_cs.hlsl; its set: the upload
+// chunk, the slot's rows buffer.
+struct GuestUntilePush {
+  uint32_t source_offset;
+  uint32_t dest_offset;
+  uint32_t blocks_w;
+  uint32_t blocks_h;
+  uint32_t pitch_blocks;
+  uint32_t origin;
+  uint32_t row_pitch;
+  uint32_t format;
+};
+static_assert(sizeof(GuestUntilePush) == 32);
 // stream_convert_cs: the export buffers of the slots come first in its set.
 constexpr uint32_t kStreamConvertBuffers = kFramesInFlight + 1;
 constexpr uint32_t kStreamConvertMaxStrideWords = 255;
@@ -127,6 +142,8 @@ using OverlayHook = std::function<void(plume::RenderCommandList *, plume::Render
                                        uint32_t width, uint32_t height)>;
 
 struct VideoState {
+  [[gnu::cold]] VideoState();   // port 1447: both in video.cpp, made for size (they run once)
+  [[gnu::cold]] ~VideoState();
   std::unique_ptr<plume::RenderInterface> render_interface;
   std::unique_ptr<plume::RenderDevice> device;
   std::unique_ptr<plume::RenderCommandQueue> queue;
@@ -184,7 +201,9 @@ struct VideoState {
   // (texture_slot_dims_epoch: g_texture_slot_dims_epoch since 2026-12-09)
   // pgr4-nx (2026-12-08, A/B 503): per slot, whether its width and height are known and at most 16384 (the texel step
   // words' test at scale code 0), kept with the sizes (TextureSlotDimsOk: one byte read instead of a call a word).
-  std::vector<uint8_t> texture_slot_dims_ok;
+  // Port 1617 (host code round 2, 2026-12-27): a bit a slot (8,192 slots in 16 cache lines), not a byte (128 lines, one read cold by
+  // most draws with another texture).
+  std::vector<uint64_t> texture_slot_dims_ok;
   std::vector<bool> sampler_slot_used;
   std::unique_ptr<plume::RenderTexture> null_texture;
   std::unique_ptr<plume::RenderTextureView> null_texture_view;
@@ -205,6 +224,7 @@ struct VideoState {
   std::unique_ptr<plume::RenderBuffer> rcp_mantissa_buffer;
   std::unique_ptr<plume::RenderDescriptorSet> rcp_mantissa_set;
   std::unique_ptr<plume::RenderSampler> linear_clamp_sampler;
+  std::unique_ptr<plume::RenderSampler> linear_border_sampler;
   std::unique_ptr<plume::RenderSampler> point_clamp_sampler;
 
   // Renderer-owned pipelines (overlay, present).
@@ -225,7 +245,7 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> stencil_from_colour_ps;  // port 550: EdramStencilFromColourLocked
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> resolve_copy_pipelines;  // by format
   // Port 752 (renut_ms_resolve_draw; made only with it): [0] 2x, [1] 4x; the pipelines by format * 2 + (1 for 2x).
-  std::unique_ptr<plume::RenderShader> resolve_ms_ps[2];
+  std::unique_ptr<plume::RenderShader> resolve_ms_ps[4];  // 2, 4 and (port 1974) 8 samples; 3: 8 by the filter (port 1982)
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> resolve_ms_pipelines;
   // halo3-nx (2026-11-03): SyncColorViewLocked's, by the target's format.
   std::unique_ptr<plume::RenderShader> view_fp10_encode_ps;
@@ -259,6 +279,9 @@ struct VideoState {
   // shader (depth_resolve_float_ps).
   std::unique_ptr<plume::RenderShader> sasrt_depth_float_ps;
   std::unique_ptr<plume::RenderPipeline> sasrt_depth_float_pipeline;
+  std::unique_ptr<plume::RenderShader> depth_float_ms_ps;  // port 1290 (renut_depth_resolve_ms_float_ps): multisampled
+  std::unique_ptr<plume::RenderPipeline> depth_float_ms_pipeline;
+  std::unique_ptr<plume::RenderPipeline> depth_float_ms_only_pipeline;  // port 1531 (renut_depth_resolve_ms_one_target): one target
   // dmc_devil-nx (e3cbf45e, its A/B 261): the same with one target, the float alone (a framebuffer of the destination
   // only, no words target bound). Made only with dmc_gpu_depth_resolve_float_only_fb on (render/draw.cpp's
   // ResolveDepth); null otherwise, which leaves every depth resolve as before.
@@ -276,6 +299,10 @@ struct VideoState {
   // shader writes none (pipeline.cpp); null when the key is off or without geometry shader support.
   std::unique_ptr<plume::RenderShader> rectangle_list_noclip_gs;
   std::unique_ptr<plume::RenderShader> point_sprite_noclip_gs;
+  // Port 1148 (gracemeria-nx, renut_point_lean_gs): point sprites with the fog and the point coordinate alone, for pixel
+  // shaders that read no other interpolator (pipeline.cpp); null when the key is off or not on deko3d.
+  std::unique_ptr<plume::RenderShader> point_sprite_lean_gs;
+  std::unique_ptr<plume::RenderShader> point_sprite_lean_noclip_gs;
 
   // Layout of the recompiled guest shaders (see pipeline.h).
   std::unique_ptr<plume::RenderPipelineLayout> draw_layout;
@@ -313,6 +340,22 @@ struct VideoState {
   std::unique_ptr<plume::RenderDescriptorSet> readback_copy_set[kFramesInFlight];  // sasrt_gpu_readback_compute
   const plume::RenderBuffer *readback_copy_set_buffers[kFramesInFlight][kFetchCopyBuffers] = {};
   const plume::RenderBuffer *seed_copy_set_buffers[kFramesInFlight][kFetchCopyBuffers] = {};
+  std::unique_ptr<plume::RenderDescriptorSet> pending_copy_set[kFramesInFlight];  // port 1145: renut_gpu_pending_seed_compute
+  const plume::RenderBuffer *pending_copy_set_buffers[kFramesInFlight][kFetchCopyBuffers] = {};
+  uint64_t pending_copy_set_sizes[kFramesInFlight][kFramesInFlight] = {};
+  // Port 1187 (mf2_nx, renut_gpu_untile; render/gpu_untile.cpp; deko3d only, null with the key off): the untile's pipeline,
+  // each slot's set (replaced, never rewritten), its rows buffer and, for the verify, that buffer's readback.
+  std::unique_ptr<plume::RenderPipelineLayout> guest_untile_layout;
+  std::unique_ptr<plume::RenderShader> guest_untile_cs;
+  std::unique_ptr<plume::RenderPipeline> guest_untile_pipeline;
+  std::unique_ptr<plume::RenderDescriptorSet> guest_untile_set[kFramesInFlight];
+  const plume::RenderBuffer *guest_untile_set_buffers[kFramesInFlight][2] = {};
+  std::unique_ptr<plume::RenderBuffer> guest_untile_rows[kFramesInFlight];
+  uint64_t guest_untile_rows_bytes[kFramesInFlight] = {};
+  uint64_t guest_untile_rows_used[kFramesInFlight] = {};
+  uint32_t guest_untile_idle[kFramesInFlight] = {};
+  std::unique_ptr<plume::RenderBuffer> guest_untile_readback[kFramesInFlight];
+  uint64_t guest_untile_readback_bytes[kFramesInFlight] = {};
   std::unique_ptr<plume::RenderBuffer> exported_streams[kFramesInFlight];
   uint64_t exported_streams_capacity[kFramesInFlight] = {};
   uint64_t exported_streams_used[kFramesInFlight] = {};
@@ -397,21 +440,32 @@ struct VideoState {
 };
 
 // The renderer's state (constructed on first use). banjo-nx (2026-10-19): inline, a pointer load after the first call.
+// Port 1443 (host code round, 2026-12-27): the first call's part cold, so that every user's code goes straight on.
 extern VideoState *g_state;
-VideoState &StateSlow();
+[[gnu::cold, gnu::noinline]] VideoState &StateSlow();
 inline VideoState &State() {
   VideoState *s = g_state;
-  return s ? *s : StateSlow();
+  if (s) [[likely]]
+    return *s;
+  return StateSlow();
 }
 
 // pgr4-nx (2026-12-09): the slots' dims epoch (Video::TextureSlotDimsEpochLocked): moved by any slot's size change;
 // never reset (a new VideoState keeps counting), so a kept answer never meets an old number again.
-extern uint64_t g_texture_slot_dims_epoch;
 // pgr3-nx (2026-12-02, the per-draw batch's #119, pgr3_fills_off_thread): 'work' (guest reads that write upload memory:
 // the kick's vertex conversions) run on the ring cleaner's thread, ahead of the upload ranges handed to it after this
 // call (those are cleaned only once it is done). Returns its number for render_thread::NoteDeferredReads; 0 (nothing
 // queued: the caller runs it) without the ring cleaner.
 uint64_t QueueBackgroundReads(std::function<void()> &&work);
+// tabletennis-nx (2026-12-29, tt_kick_one_wake): around a kick's flush and Video::KickLocked, under State().mutex: the ring cleaner's thread is
+// woken once for what they hand over.
+struct KickHandOver {
+  KickHandOver();
+  ~KickHandOver();
+  KickHandOver(const KickHandOver &) = delete;
+  KickHandOver &operator=(const KickHandOver &) = delete;
+  bool on = true;
+};
 // renut-ultimate (audit, 2026-12-15): returns once every work handed to QueueBackgroundReads is done (those not started are
 // run here). Before the render thread itself writes guest memory they may read (a memory export's results), or frees
 // host memory they may read (the kept exports).
@@ -449,6 +503,9 @@ public:
   // pgr4-nx (2026-12-07, renut_present_cpu_acquire; backend/present.cpp): the render thread's waits at its presents, the
   // 10 s line (atomics: any thread; empty with no present).
   static std::string PresentWaitReport();
+  // Port 1821 (renut_direct_wait_outside): until the display has the next present's image ready, without the renderer's lock or turn (the
+  // Swap's thread in the direct mode, before the frame's present). Takes nothing: the present asks for the image as ever.
+  static void WaitForDisplay();
   // banjo-nx (2026-10-19, latency batch 3, renut_engine/display_sync.cpp): the guest presents so far, and whether the
   // GPU has finished the frame of the 'index'-th (1-based): 1 yes, 0 not yet, -1 unknown (no such present, or a back
   // end without fence copies). Any thread; PresentDone never waits.
@@ -468,12 +525,23 @@ public:
   // --- Callers must hold State().mutex for everything below. ---
 
   // Opens the current frame's command list if it is not open yet.
-  static bool EnsureCommandListLocked();
+  // Port 1443: the open list is the usual answer, in line (asked at every draw, clear, copy and upload).
+  static bool EnsureCommandListLocked() {
+    if (State().list_open) [[likely]]
+      return true;
+    return OpenCommandListLocked();
+  }
+  static bool OpenCommandListLocked();
   // banjo-nx (2026-10-19, banjo_deko3d_kick_submit / banjo_deko3d_ring_cleaner): the game kicked its ring and its
   // fills are done (QueueKickFlush): the upload ring written so far goes to the cleaner, the list ended at the last
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.
-  static void KickLocked();
-  static void NoteDrawLocked();
+  // Port 1885, 'leaves': a kick that sends and ends no list leaves a little of what was written to the next one.
+  static void KickLocked(bool leaves = false);
+  static void NoteDrawLocked() {  // port 1443: in line (two counts)
+    auto &s = State();
+    ++s.list_draws;
+    ++s.frame_draws;  // port 164
+  }
   // pgr4-nx (2026-12-09, the inlining pass): both inline (State() is; they were calls into video.cpp).
   static plume::RenderCommandList *CommandListLocked() { return State().command_list; }
   static UploadRing &UploadsLocked() {
@@ -497,9 +565,9 @@ public:
   // ssasr-nx (2026-12-01): slot's level-0 query size as the shaders' texture size buffer has it (3 words; zeros for a
   // slot out of range or off deko3d), and a count that changes whenever any slot's size does.
   static const uint32_t *TextureSlotDimsLocked(uint32_t slot);
-  // pgr4-nx (2026-12-08, A/B 503): the slots' TextureSlotDimsOk bytes and their count (render thread; valid once the
-  // null textures are made).
-  static const uint8_t *TextureSlotDimsOkLocked(uint32_t &count);
+  // pgr4-nx (2026-12-08, A/B 503): the slots' TextureSlotDimsOk bits (port 1617: slot s is bit s % 64 of word s / 64) and the
+  // slots' count (render thread; valid once the null textures are made).
+  static const uint64_t *TextureSlotDimsOkLocked(uint32_t &count);
   // pgr4-nx (2026-12-09, the inlining pass): inline, g_texture_slot_dims_epoch (above the class): the fast draw's
   // spec test called into video.cpp for it at every draw (152 bytes with State()'s guard; 563 measured
   // -0.77 % for the call left out by another route).

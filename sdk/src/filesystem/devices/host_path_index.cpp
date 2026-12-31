@@ -382,6 +382,14 @@ bool BuildDirectory(Context& ctx, Reader& r, HostPathEntry* dir, int depth,
   return true;
 }
 
+[[gnu::noinline]] std::vector<const Key*> SortedKeys(const std::vector<Key>& keys) {
+  std::vector<const Key*> sorted;
+  sorted.reserve(keys.size());
+  for (const Key& key : keys) sorted.push_back(&key);
+  std::sort(sorted.begin(), sorted.end(), [](const Key* l, const Key* r) { return *l < *r; });
+  return sorted;
+}
+
 // Compares one directory of the rebuilt tree with what the SD lists now, then its subdirectories.
 bool ValidateDirectory(HostPathEntry* dir, uint64_t* directories, std::string* reason) {
   ++*directories;
@@ -412,18 +420,15 @@ bool ValidateDirectory(HostPathEntry* dir, uint64_t* directories, std::string* r
     b.emplace_back(rex::path_to_utf8(child->host_path().filename()), is_dir,
                    is_dir ? 0 : child->disk_size());  // the SD's size, a stand-in's own (port 264)
   }
-  std::sort(a.begin(), a.end());
-  std::sort(b.begin(), b.end());
-  if (a != b) {
-    for (size_t i = 0; i < a.size(); ++i) {
-      if (a[i] != b[i]) {
-        *reason = fmt::format("{}: '{}' ({} bytes) on the SD, '{}' ({} bytes) in the index", path,
-                              std::get<0>(a[i]), std::get<2>(a[i]), std::get<0>(b[i]),
-                              std::get<2>(b[i]));
-        break;
-      }
+  // Port 1477: both lists in order by pointers (the keys, with their strings, were moved about: twice the code and more work).
+  const std::vector<const Key*> on_sd = SortedKeys(a), in_index = SortedKeys(b);
+  for (size_t i = 0; i < on_sd.size(); ++i) {
+    const Key &x = *on_sd[i], &y = *in_index[i];
+    if (x != y) {
+      *reason = fmt::format("{}: '{}' ({} bytes) on the SD, '{}' ({} bytes) in the index", path, std::get<0>(x), std::get<2>(x),
+                            std::get<0>(y), std::get<2>(y));
+      return false;
     }
-    return false;
   }
   // A non-empty directory the full scan read is always marked complete; keep that invariant.
   if (dir->children_complete() != !dir->children().empty()) {

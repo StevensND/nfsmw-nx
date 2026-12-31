@@ -23,9 +23,10 @@ constexpr T PickByMode(bool split, bool docked, T single, T handheld, T docked_v
   return !split ? single : docked ? docked_value : handheld;
 }
 
-// A sample count as the renderer takes it: 4 or more is 4 (the game's own), 2 or 3 is 2, anything else (0, negative) 1.
+// A sample count as the renderer takes it: 8 or more is 8 (port 1974: more than any game's own), 4 to 7 is 4 (the game's own), 2 or 3
+// is 2, anything else (0, negative) 1.
 constexpr uint32_t MsaaSamples(int32_t level) {
-  return level >= 4 ? 4u : level >= 2 ? 2u : 1u;
+  return level >= 8 ? 8u : level >= 4 ? 4u : level >= 2 ? 2u : 1u;
 }
 
 }  // namespace renut::gpu

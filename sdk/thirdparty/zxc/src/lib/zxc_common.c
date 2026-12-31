@@ -17,6 +17,7 @@
 #include "../../include/zxc_buffer.h"
 #include "../../include/zxc_error.h"
 #include "zxc_internal.h"
+#include "zxc_pivco_tables.h"
 
 // ============================================================================
 // CONTEXT MANAGEMENT
@@ -247,6 +248,9 @@ int zxc_cctx_init_in_workspace(zxc_cctx_t* RESTRICT ctx, void* RESTRICT workspac
         compute_cctx_layout(chunk_size, mode, level, dict_size, defer_entropy_scratch);
     if (UNLIKELY(workspace_size < layout.total)) return ZXC_ERROR_DST_TOO_SMALL;
 
+#ifdef RENUT_ZXC_SMALL
+    zxc_pivco_make_idxb();  // port 1923
+#endif
     ZXC_MEMSET(ctx, 0, sizeof(zxc_cctx_t));
     ctx->checksum_enabled = checksum_enabled;
     ctx->chunk_size = chunk_size;

@@ -15,7 +15,6 @@
 #include "pe/pe_image.h"
 
 #include <algorithm>
-#include <unordered_map>
 
 #include <fmt/format.h>
 
@@ -71,8 +70,27 @@ static const uint8_t xe_xex2_retail_key[16] = {0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x2
 static const uint8_t xe_xex2_devkit_key[16] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                                                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
-void aes_decrypt_buffer_sw(const uint8_t* session_key, const uint8_t* input_buffer, const size_t input_size,
-                           uint8_t* output_buffer, const size_t output_size);
+// Port 1468 (host code round, 2026-12-27; idea 6667): these run a few times at the start and never again. One body each: they
+// were set into every caller (four times into ApplyPatch alone), and the loop over a buffer was written out twice.
+[[gnu::noinline]] void aes_decrypt_buffer_sw(const uint8_t* session_key, const uint8_t* input_buffer,
+                                             const size_t input_size, uint8_t* output_buffer, const size_t output_size);
+[[gnu::noinline]] void aes_decrypt_buffer(const uint8_t* session_key, const uint8_t* input_buffer,
+                                          const size_t input_size, uint8_t* output_buffer, const size_t output_size);
+
+// AES-128 CBC over `size` bytes (whole blocks of 16 are read and written), going on from `ivec`.
+[[gnu::noinline]] static void AesCbcDecrypt(const uint32_t* rk, int32_t Nr, uint8_t* ivec, const uint8_t* ct, uint8_t* pt,
+                                            size_t size) {
+  for (size_t n = 0; n < size; n += 16, ct += 16, pt += 16) {
+    // Decrypt 16 uint8_ts from input -> output.
+    rijndaelDecrypt(rk, Nr, ct, pt);
+    for (size_t i = 0; i < 16; i++) {
+      // XOR with previous.
+      pt[i] ^= ivec[i];
+      // Set previous.
+      ivec[i] = ct[i];
+    }
+  }
+}
 
 #if defined(__SWITCH__)
 // Port 395: whether libnx's AES-CBC and SHA-1 give the software forms' bytes, on a fixed 64-byte block (once).
@@ -121,18 +139,7 @@ void aes_decrypt_buffer_sw(const uint8_t* session_key, const uint8_t* input_buff
   uint32_t rk[4 * (MAXNR + 1)];
   uint8_t ivec[16] = {0};
   int32_t Nr = rijndaelKeySetupDec(rk, session_key, 128);
-  const uint8_t* ct = input_buffer;
-  uint8_t* pt = output_buffer;
-  for (size_t n = 0; n < input_size; n += 16, ct += 16, pt += 16) {
-    // Decrypt 16 uint8_ts from input -> output.
-    rijndaelDecrypt(rk, Nr, ct, pt);
-    for (size_t i = 0; i < 16; i++) {
-      // XOR with previous.
-      pt[i] ^= ivec[i];
-      // Set previous.
-      ivec[i] = ct[i];
-    }
-  }
+  AesCbcDecrypt(rk, Nr, ivec, input_buffer, output_buffer, input_size);
 }
 
 namespace rex::runtime {
@@ -734,20 +741,9 @@ int XexModule::ReadImageBasicCompressed(const void* xex_addr, size_t xex_length)
         }
         memcpy(d, p, data_size);
         break;
-      case XEX_ENCRYPTION_NORMAL: {
-        const uint8_t* ct = p;
-        uint8_t* pt = d;
-        for (size_t m = 0; m < data_size; m += 16, ct += 16, pt += 16) {
-          // Decrypt 16 uint8_ts from input -> output.
-          rijndaelDecrypt(rk, Nr, ct, pt);
-          for (size_t i = 0; i < 16; i++) {
-            // XOR with previous.
-            pt[i] ^= ivec[i];
-            // Set previous.
-            ivec[i] = ct[i];
-          }
-        }
-      } break;
+      case XEX_ENCRYPTION_NORMAL:
+        AesCbcDecrypt(rk, Nr, ivec, p, d, data_size);
+        break;
       default:
         assert_always();
         return 1;
@@ -1250,7 +1246,11 @@ bool XexModule::LoadContinue() {
   }
 
   // Populate binary introspection data
+#if !REX_PLATFORM_SWITCH
+  // The sections and import symbols by name: only the code generator asks for them (sdk/src/codegen), and it runs on a
+  // computer. (Port 1468, host code round, 2026-12-27; idea 6664: a text made for every import at each start.)
   PopulateBinaryData();
+#endif
 
   return true;
 }
@@ -1290,10 +1290,12 @@ bool XexModule::SetupLibraryImports(const std::string_view name,
   library_info.version.value = library->version().value;
   library_info.min_version.value = library->version_min().value;
 
-  // Use a map to properly pair type 0 (variable) and type 1 (thunk) records by ordinal.
+  // Pair type 0 (variable) and type 1 (thunk) records by ordinal.
   // Import table entries alternate: type 0 has ordinal info, type 1 has thunk address.
   // They may not come in immediate succession, so we pair by ordinal.
-  std::unordered_map<uint16_t, ImportLibraryFn> import_map;
+  // Port 1468 (host code round, 2026-12-27; idea 6668): in the list itself, kept in the order of the ordinals, where a hash
+  // table was filled, its keys copied out and sorted, and every one looked up again.
+  std::vector<ImportLibraryFn>& imports = library_info.imports;
 
   for (uint32_t i = 0; i < library->count; i++) {
     uint32_t record_addr = library->import_table[i];
@@ -1306,7 +1308,14 @@ bool XexModule::SetupLibraryImports(const std::string_view name,
     uint16_t record_type = (record_value & 0xFF000000) >> 24;
     uint16_t ordinal = record_value & 0xFFFF;
 
-    auto& import_info = import_map[ordinal];
+    size_t at = imports.size();  // (from the end: tables are mostly in order, and a pair lies together)
+    while (at && imports[at - 1].ordinal > ordinal)
+      --at;
+    if (at && imports[at - 1].ordinal == ordinal)
+      --at;
+    else
+      imports.insert(imports.begin() + at, ImportLibraryFn{});
+    auto& import_info = imports[at];
     import_info.ordinal = ordinal;
 
     if (record_type == 0) {
@@ -1337,21 +1346,8 @@ bool XexModule::SetupLibraryImports(const std::string_view name,
     }
   }
 
-  // Convert map to vector (sorted by ordinal for consistent output)
-  std::vector<uint16_t> ordinals;
-  ordinals.reserve(import_map.size());
-  for (const auto& [ordinal, _] : import_map) {
-    ordinals.push_back(ordinal);
-  }
-  std::sort(ordinals.begin(), ordinals.end());
-
-  for (uint16_t ordinal : ordinals) {
-    library_info.imports.push_back(import_map[ordinal]);
-  }
-
-  import_libs_.push_back(library_info);
-  REXLOG_DEBUG("created symbols for import library {} with {} imports", base_name,
-               library_info.imports.size());
+  REXLOG_DEBUG("created symbols for import library {} with {} imports", base_name, imports.size());
+  import_libs_.push_back(std::move(library_info));
 
   return true;
 }
