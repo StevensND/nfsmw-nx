@@ -250,7 +250,9 @@ the game for the code generator. The whole process is in [docs/building.md](docs
 - **[masterspike52](https://github.com/masterspike52/reNut)** — reNut, the renderer it comes from.
 - **[depende3000](https://github.com/depende3000)** — help with the [first versions of the deko3d renderer](https://github.com/StevensND/nfsmw-nx/pull/27).
 - **[soaresden](https://github.com/soaresden)** — the [scripts that turn the game into French](https://github.com/StevensND/nfsmw-nx/pull/28): texts, movies and voices.
-- **[RandomTask-1](https://github.com/RandomTask-1)** — the [left stick settings](https://github.com/StevensND/nfsmw-nx/pulls?q=is%3Apr+state%3Aclosed+author%3ARandomTask-1): dead zone and steering response.
+- **[RandomTask-1](https://github.com/RandomTask-1)** — the [left stick settings](https://github.com/StevensND/nfsmw-nx/pulls?q=is%3Apr+state%3Aclosed+author%3ARandomTask-1): dead zone and steering response, and the
+  [fork with a cheat menu](https://github.com/RandomTask-1/nfsmw-nx).
+- **[koren699](https://github.com/koren699)** — [NFS Save Lab NX](https://github.com/koren699/NFS-Save-Lab-NX), the save editor.
 - **[Tom Clay](https://github.com/rexglue/rexglue-sdk)** — the ReXGlue SDK, built on the work of the
   **[Xenia](https://xenia.jp)** team.
 - **[hedge-dev](https://github.com/hedge-dev/XenosRecomp)** — XenosRecomp, the Xenos shader translator.
