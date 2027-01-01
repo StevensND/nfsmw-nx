@@ -174,6 +174,16 @@ For this port:
 - [Switch Frame Tap](https://github.com/TomasUribe/switch-frame-tap) can show the game on a computer, with sound
   ([what a port has to do for it](docs/switch-frame-tap.md)).
 
+## Community projects
+
+Made by other people and not part of this port. Please report their problems in their own repositories.
+
+- **[NFS Save Lab NX](https://github.com/koren699/NFS-Save-Lab-NX)** by koren699: a save editor that runs on the console. It
+  changes the cash and bounty of your career. Close the game before using it and keep a copy of your
+  `sdmc:/switch/nfsmw-nx/saves` folder.
+- **[nfsmw-nx with cheats](https://github.com/RandomTask-1/nfsmw-nx)** by RandomTask-1: a fork of this port with a cheat menu
+  (**L + R + Left**) for pursuits, your car and your career. It has its own downloads and its own updates.
+
 ## How it works
 
 - **The game's code is translated, not emulated.** [ReXGlue](https://github.com/rexglue/rexglue-sdk) translates every
